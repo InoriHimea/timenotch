@@ -1,0 +1,67 @@
+# TODO-m（已完成任务与当月证据）
+
+> 约定（2026-12-02）：本文件保留 2026-12 当月已完成事项与可核查证据；跨月按月轮转至 `TODO-m-YYYY-MM.md`；不设手工目录，`grep '^## '` 是唯一索引。
+
+## [已完成／本地已验证] TN-INIT-20261202 — 全局更名 TimeNotch、P0 缺陷修复、CrossWatch 风格多主题 UI、核心单测与容器模板（2026-12-02）
+
+- 全局更名：将 `SegmentHub` 全面更名为 **TimeNotch**（`TimeNotch.sln`、`src/TimeNotch.*`、`src/Plugins/TimeNotch.*`、`tests/TimeNotch.Tests`、`TIMENOTCH_*` 环境变量、`timenotch.db`、`timenotch-registry` 及 49 个源码/配置/文档文件），全仓 `grep -rni "segmenthub\|segment-hub"` 确认零残留。
+- 后端 P0 修复：
+  - `BuiltInStoragePlugin.cs` 支持注入共享 `ISecretProtector`，修复自定义 `TIMENOTCH_DATA_DIR` 下 SMB 凭据与主密钥错配问题。
+  - `Program.cs` 新增静态导出无尾斜杠路由重写中间件（`/library` → `/library/`）、手动保存 404 校验、密钥清除标记（`ClearCredentials` / `ClearAuthSecret` / `ClearAccessToken`）、`ASPNETCORE_URLS` 默认回退（移除 `appsettings.json` 硬编码 `Urls` 覆盖）与移除无效 `selfhosted.local` 链接。
+  - `TimeNotchEngine.cs` 修复批处理内 `DurationMs` 滞后刷新，并将同批次已检出候选透传给下游派生分析器，确保 `AnimePreviewDeriverAnalyzer` 首轮扫描即可工作。
+- 前端 CrossWatch 风格重构与 P0 修复：
+  - 新增 `web/src/components/ThemeProvider.tsx`，支持**深色控制塔 / 明亮极简**双模与 **6 套实时主题色**（CrossWatch 冰青、Jellyfin 幻紫、Silo 翡翠、胶片琥珀、珊瑚脉冲、Tofa 绯樱），经 `layout.tsx` 内联脚本消除首屏闪烁并移除外网 Google Fonts 依赖。
+  - 重构 `AppShell`（分段胶囊导航、自定义 TimeNotch SVG 标徽、主题切换 Popover、移动端底部 Dock、扫描 `warnings[]` 告警展示与 `timenotch:scan-completed` 跨页刷新事件）及全部 5 页 + `Workbench`。
+  - 修复前端 P0：动态 `API_BASE` 与 JSON 错误解析、搜索框连续回车清空 Bug、打开工作台重复拉取 `/files`、切至 0 片段文件残留时间码、300ms 防抖抽帧与失败占位、删除二次确认与 `edlActionCode` 默认值对齐（`2`）、密钥占位替换与清除选项、7 轴真实实现计数。
+- 核心单元测试与部署模板：
+  - 新建 4 组 xUnit 测试文件（`ProvenanceArbiterTests.cs`、`DeliveryPolicyAndConnectorsTests.cs`、`EdlAndNfoAndPathRemapperTests.cs`、`GitHubRegistryAndEngineIntegrationTests.cs`），覆盖 5 级血缘仲裁、墓碑/人工锁、时长容差隔离、Silo `ED→recap`、首集策略、EDL 托管保护与逆偏移还原、NFO 多平台 ID、Git 脱敏分桶、CJK 预告字幕与 SQLite 端到端。
+  - 新增 `deploy/Dockerfile`（多阶段 Node 22 + .NET 10 + FFmpeg/fpcalc/cifs/nfs + 健康检查）与 `deploy/docker-compose.unraid.yml`。
+- 本地验证证据（2026-12-02）：
+  - 工具链：安装 `.NET SDK 10.0.404` 至 `~/.dotnet/sdk`。
+  - 后端单测：`dotnet test TimeNotch.sln --nologo --verbosity minimal` → **15/15 通过，0 失败，0 跳过**（985 ms）；`dotnet build src/TimeNotch.Server` → **0 警告 0 错误**。
+  - 前端构建：`cd web && pnpm install && pnpm typecheck && pnpm build` → TypeScript 0 错误，Next.js 15.5.29 静态导出 8/8 路由成功并同步至 `src/TimeNotch.Server/wwwroot`。
+  - 实机冒烟：以独立 `TIMENOTCH_DATA_DIR` 临时目录在 `http://127.0.0.1:5199` 启动 `TimeNotch.Server`，实测 `GET /api/v1/system/overview` 返回 HTTP 200（`ffmpegAvailable: true`、`plugins: 7`）；`GET /`、`/library`、`/connections`、`/registry`、`/plugins` 均返回 HTTP 200 且无尾斜杠精准命中对应页面；仓库根目录无游离 `data/` 生成。
+- 已知未实测边界（已转入 `VERIFY.md`）：Docker 镜像实机构建、Unraid NVDEC 硬件解码、真实 Jellyfin/Silo/Tofa API 下发、真实 GitHub Pages 推送拉取与真实浏览器多主题视觉走查。
+
+## [已完成／本地已验证] TN-UI-POLISH-20261202 — 极光玻璃态动效与广播级精修台视觉升级（2026-12-02）
+
+- 主题引擎升级：`ThemeProvider.tsx` 与 `layout.tsx` 升级为 6 套**双色极光渐变主题**（CrossWatch 极光青、Jellyfin 霓虹紫、Silo 矩阵翠、胶片熔金、珊瑚超新星、Tofa 绯樱光），叠加固定背景双球光晕 + 细微建筑点阵网格 + 毛玻璃高光卡片（`backdrop-filter: blur(18px)` + 悬停主题流光描边）+ 按钮高光扫掠动效。
+- 核心组件升级：首页 `page.tsx` 升级为带 **SVG 动态光脉冲连线**（`tn-beam-animated`）与脉冲核心球（`tn-core-orb`）的星型同步拓扑中枢；`Workbench.tsx` 升级为带 21 刻度标尺、点击/Shift+点击定位切点与视频画面角标时间码 HUD 的广播级剪辑控制台；`connections/page.tsx` 连接器卡片新增品牌专属渐变顶边。
+- 本地验证：`cd web && pnpm typecheck && pnpm build` 0 错误通过（1.19s），8/8 静态路由重新导出并同步至 `src/TimeNotch.Server/wwwroot`。
+
+## [已完成／本地已验证] TN-UI-TACTILE-20261202 — 实体按压按钮与立体卡片景深打磨（2026-12-02）
+
+- 卡片立体质感升级：强化深/浅双模画布与卡片的明度阶梯（暗色画布 `#05070c` → 凸起卡片 `#182135→#101624` → 内嵌凹槽 `#0a0f1b`；浅色画布 `#e3e9f4` → 纯白浮起卡片），补齐接触阴影 + 悬浮阴影 + 顶边镜面高光 + 底部暗边，并为存储挂载、连接器与插件卡片增加 `.cw-card-footer` 底部操作托盘；修复首页拓扑卡与中央库卡内联渐变覆盖卡片底色的问题。
+- 按钮实体按压打磨：`.btn-primary`、`.btn-ghost`、`.btn-danger-ghost`、`.pill-outline`、`.chip-accent` 全部加入凸起渐变表面、顶边高光与底部压痕（`inset 0 -2px`）以及 `:active` 下压回弹反馈；原先扁平的 `.btn-secondary-link` 及卡片「测试连接 / 编辑 / 删除 / 查看 JSON」统一升级为带图标的实体按钮；精修台时间微调与墓碑撤销升级为硬件播控琴键样式 `.btn-nudge`。
+- 本地验证：`cd web && pnpm typecheck && pnpm build` 0 错误通过（1.10s），8/8 路由已同步至 `src/TimeNotch.Server/wwwroot`。
+
+## [已完成／本地与浏览器已验证] TN-V100-20261203 — TimeNotch v1.0.0 功能闭环（F-006 ~ F-010）、Unraid 模板与 Playwright 端到端实机验收（2026-12-03）
+
+- 对应任务与特性：完成 `T-002`（F-006 异步任务队列与实时进度流）、`T-003`（F-007 存量播放器种子逆向拉取）、`T-004`（F-008 定时中央库推送与 Gotify/Discord/Webhook 脱敏通知）、`T-005`（F-009 控制台深度交互：剧集分组、投射流水抽屉、HTTP/JSON 外部插件持久化注册、Webhook 生成器与静默队列、工作台拖拽手柄与快捷键）、`F-010`（PostgreSQL 持久化插件 `TimeNotch.Data.Postgres` 与 `DataStoreSelector`）以及 `v1.0.0` 版本号统一、`CHANGELOG.md` 与 Unraid Docker Manager 模板 `deploy/unraid/my-timenotch.xml`。
+- 关键缺陷修复与加固：
+  - `Program.cs`：将静态导出路由重写与 `UseDefaultFiles()`/`UseStaticFiles()` 置于 `UseRouting()` 之前，彻底修复 `MapFallbackToFile("{*path:nonfile}")` 拦截 `/library/`、`/connections/`、`/registry/`、`/plugins/` 导致刷新回落到首页的缺陷；补齐 `web/src/app/icon.svg` 与 `/favicon.ico`（204）消除浏览器 404 报错；校验 HTTP/JSON 外部插件扩展轴并持久化至 `data/plugins/*.plugin.json`。
+  - `globals.css` / `ui.tsx` / `page.tsx` / `AppShell.tsx`：将自定义组件样式包裹进 Tailwind v4 `@layer base` / `@layer components` 修复工具类（弹出层 `absolute`、搜索框 `pl-10`、表格 `p-0`）被覆盖问题；提升浅色模式 `ProviderBadge` 对比度；修复移动端 390px 视口首页 Grid 溢出与顶栏按钮裁切。
+  - `PostgresDataStorePlugin.cs` / `TimeNotchEngine.cs` / `BackgroundJobCoordinator.cs` / `TriggerAndSchedulerServices.cs`：新增共享 PostgreSQL 数据库安全的 `CREATE SCHEMA/TABLE/INDEX IF NOT EXISTS` 幂等建表与 Schema 名称防注入校验；修复 `ProjectAllFilesAsync` 重复失败计数、种子拉取覆盖已有本地候选、`GetActiveJob(kind)` 按类型过滤与静默期队列在运行扫描时防丢事件。
+- 实测验收证据（2026-12-03）：
+  - 单元测试：`dotnet test TimeNotch.sln -c Release --nologo -v minimal` → **29/29 通过，0 失败，0 跳过**（912 ms，涵盖仲裁、策略、EDL 托管与首集 `MarkerOnly`、任务队列、种子拉取候选保留、重试失败计数、Postgres 7 表 `jsonb`/自定义 Schema 幂等 DDL、`DataStoreSelector`、HTTP 插件磁盘持久化生命周期、通知事件路由与 Webhook 解析）。
+  - Release 构建与静态导出：`cd web && pnpm typecheck && pnpm build` → TypeScript 0 错误，9/9 静态路由导出并同步至 `wwwroot`；`dotnet build TimeNotch.sln -c Release` → **0 警告 0 错误**；`deploy/unraid/my-timenotch.xml` XML 校验通过，全仓零 `0.1.0` 残留。
+  - 实机服务 + Playwright 无头 Chromium 8 步端到端验收（**同时完成并结案 `V-005`**）：以独立临时 `TIMENOTCH_DATA_DIR` 启动 Release 版 `TimeNotch.Server`（v1.0.0，8 个插件）+ FFmpeg 合成含章节/NFO/CJK `.ass` 字幕的 2 集番剧库 + 本地 Mock HTTP 接收端，实测通过：
+    1. 全部 5 个无尾斜杠路由均返回各自独立导出页面；浏览器全程 **0 console error、0 page error、0 失败 API**。
+    2. 桌面（1440×900）与移动（390×844）双视口切换深/浅模式与全部 6 套极光主题色、刷新持久化、移动端底部 Dock 与全 5 路由零横向溢出、顶栏按钮无裁切（截图人工视觉复核通过）。
+    3. 全链路业务闭环：挂载配置 → 异步扫描（FFmpeg 抽帧 JPEG 实测渲染）→ 剧集分组与精修台拖拽/快捷键保存 `ManualUser` 锁定 → 分类型偏移 `.edl` 落盘核验（`10.5\t39.8\t2`）→ 存量种子拉取弹窗 → 异步全量下发与投射流水抽屉 → 通知通道实发 HTTP POST（带 Bearer 头校验）→ Webhook 模拟触发实时入队（`PENDING 1`）→ HTTP/JSON 外部插件在线注册落盘与注销清理 → Git 中央库脱敏预览零本地路径泄露。
+- 仍留待真实生产环境验证的边界（继续在 `VERIFY.md` 跟踪）：Unraid Docker 实机构建与 NVDEC（`V-001`）、真实大番剧库 Chromaprint 分析（`V-002`）、真实 Jellyfin/Silo/Tofa 下发（`V-003`）、真实 GitHub Pages 推拉（`V-004`）与真实 PostgreSQL 15/16/17 实例连接读写（`V-006`）。
+
+## [已完成／Docker 与实库已验证] TN-REL-20261203 — 仓库更名建仓、GitHub Actions 正式发布流水线与 Linux Docker + PostgreSQL 16 实机验证（2026-12-03）
+
+- 对应任务与结案项：结案 `T-001`（外层目录更名为 `timenotch`、清理示例私网地址、补齐 `.dockerignore`、创建 GitHub 公开仓库 `InoriHimea/timenotch` 并执行首次提交与推送 `main`）与 `V-006`（PostgreSQL 实库连接与共享库读写实证）。
+- CI / Release 自动化流水线：
+  - 新增 `.github/workflows/ci.yml`：`main` push/PR 自动运行 `.NET 10` 编译单测、Next.js 类型检查与静态导出，以及 Docker 镜像构建与容器运行时冒烟检查。
+  - 新增 `.github/workflows/release.yml`：推送 `v*.*.*` 标签（或手动 `workflow_dispatch`）时先完成完整校验，再通过 Buildx + QEMU 构建 `linux/amd64,linux/arm64` 多架构镜像推送至 `ghcr.io/inorihimea/timenotch`、生成 SLSA 构建溯源证明并发布 GitHub Release（附带 `my-timenotch.xml`、`docker-compose.unraid.yml`、`registry-template` 与 `SHA256SUMS.txt`）。
+  - 优化 `deploy/Dockerfile`（`--platform=$BUILDPLATFORM` 多架构构建加速、锁定 `pnpm@11.1.0`、补齐 OCI 镜像标签）并新增 `.dockerignore`。
+- 实测发现并顺手修复：`ChromaprintSeasonAnalyzer` 新增 `ComputeSearchWindows(durationSeconds)` 半片时长窗口隔离与 Intro/Credits 去重保护，避免 `< 450s` 短片将片头重复匹配为片尾，并补充单元测试覆盖。
+- Linux Docker 宿主机实测证据（2026-12-03）：
+  - 多阶段镜像构建：`docker build -f deploy/Dockerfile -t timenotch:1.0.0-test .` 一次通过（镜像体积 739 MB，含 OCI 标签）。
+  - SQLite 容器与内置工具链：容器 7s 进入 `healthy`；实测容器内 `ffmpeg 6.1.1`、`chromaprint` muxer、`fpcalc 1.5.1`、`/usr/sbin/mount.cifs`、`/usr/sbin/mount.nfs` 全部可用；`/`、`/library`、`/connections`、`/registry`、`/plugins` 全部 HTTP 200 且路由隔离正确，`/favicon.ico` 204，8 个内置插件均为 `1.0.0`；`docker restart` 后 `.master.key` 哈希与加密连接器凭据完整保留。
+  - 真实 Chromaprint + CJK 字幕 + FFmpeg 抽帧 + `.edl` 实测：无章节双集合成 MKV 通过 `analyzer.chromaprint` 准确对齐共享 40s 片头、`analyzer.subtitle_cjk` 识别下集预告、抽帧接口返回合法 JPEG，`.edl` 正确输出分类型偏移与尾部 5s 护栏。
+  - PostgreSQL 16 共享库独立 Schema 实测（**结案 `V-006`**）：在含既有 `public.existing_other_app` 表的 `postgres:16-alpine` 共享库中启用 `TIMENOTCH_DATASTORE=postgres` + `TIMENOTCH_POSTGRES_SCHEMA=timenotch`，容器 7s `healthy`；自动幂等创建全部 7 张 `tn_*` 表、8 个索引与 5 个原生 `jsonb` 列（`ProvenanceJson`、`EpisodeProviderIdsJson`、`ProviderIdsJson`、`ValueJson`），`public` 既有表完全不受影响；扫描、`ManualUser` 精修保存、墓碑写入与加密 Gotify 通道配置（脱敏返回 `***ENCRYPTED***`）在 `docker restart` 后完整持久化。
+  - 容器与本机单元测试：Linux `mcr.microsoft.com/dotnet/sdk:10.0` 容器内与本机 macOS 均通过全套 Release 测试，测试结束后远端临时容器与构建目录全部清理干净。

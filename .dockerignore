@@ -1,0 +1,48 @@
+# Git & IDE
+.git/
+.gitignore
+.github/
+.vs/
+.DS_Store
+Thumbs.db
+
+# .NET build artifacts
+**/bin/
+**/obj/
+out/
+publish/
+TestResults/
+
+# Node / Next.js artifacts
+web/node_modules/
+web/.next/
+web/out/
+web/.turbo/
+src/TimeNotch.Server/wwwroot/
+
+# Runtime & local secrets/databases (never enter image build context)
+data/
+**/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+!src/Plugins/TimeNotch.Data.Sqlite/
+src/Plugins/TimeNotch.Data.Sqlite/bin/
+src/Plugins/TimeNotch.Data.Sqlite/obj/
+.master.key
+.env
+.env.*
+appsettings.Local.json
+
+# Non-build documentation & test suites
+docs/
+tests/
+TODO.md
+TODO-m.md
+VERIFY.md
+feature.md
+feature-m.md
+CHANGELOG.md
+README.md

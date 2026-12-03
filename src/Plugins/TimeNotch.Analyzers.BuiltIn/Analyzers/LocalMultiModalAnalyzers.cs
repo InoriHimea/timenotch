@@ -1,0 +1,913 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2022-2023 ConfusedPolarBear (intro-skipper GPL-3.0, combined under GPLv3 Sec. 13)
+// SPDX-FileCopyrightText: 2024-2026 rlauuzo, AbandonedCart, Kilian von Pflugk, mani (intro-skipper GPL-3.0, combined under GPLv3 Sec. 13)
+// SPDX-FileCopyrightText: 2025-2026 InoriHimea
+
+using System.Numerics;
+using System.Text.RegularExpressions;
+using TimeNotch.Analyzers.BuiltIn.FFmpeg;
+using TimeNotch.Contracts.Models;
+using TimeNotch.Contracts.Spi;
+
+namespace TimeNotch.Analyzers.BuiltIn.Analyzers;
+
+// ============================================================================
+// 1. Embedded Chapter Analyzer (Ported from ChapterAnalyzer + SponsorBlock)
+// ============================================================================
+
+public sealed partial class EmbeddedChapterAnalyzer(
+    FFmpegMediaProbeService ffmpeg,
+    IDataStoreProvider? dataStore = null) : ISegmentAnalyzer
+{
+    public const string Version = "1.0.0";
+
+    public string PluginId => "analyzer.chapter";
+    public int ExecutionOrder => 10;
+    public IReadOnlyList<SegmentKind> SupportedKinds { get; } =
+    [
+        SegmentKind.Intro,
+        SegmentKind.Credits,
+        SegmentKind.Recap,
+        SegmentKind.Preview,
+        SegmentKind.Commercial
+    ];
+
+    public async Task<IReadOnlyList<SegmentCandidate>> AnalyzeBatchAsync(
+        AnalysisBatchContext context,
+        CancellationToken ct = default)
+    {
+        var results = new List<SegmentCandidate>();
+
+        foreach (var file in context.Files)
+        {
+            ct.ThrowIfCancellationRequested();
+            var probe = await ffmpeg.ProbeDurationAndChaptersAsync(file.CanonicalPath, ct);
+            if (probe is null)
+            {
+                continue;
+            }
+
+            if (probe.DurationMs > 0 && file.DurationMs <= 0 && dataStore is not null)
+            {
+                await dataStore.MediaCatalog.UpsertMediaFileAsync(file with { DurationMs = probe.DurationMs }, ct);
+            }
+
+            var effDurationMs = probe.DurationMs > 0 ? probe.DurationMs : file.DurationMs;
+            if (probe.Chapters.Count == 0)
+            {
+                continue;
+            }
+
+            results.AddRange(MatchChapters(file.MediaFileId, effDurationMs, probe.Chapters));
+        }
+
+        return results;
+    }
+
+    public static IReadOnlyList<SegmentCandidate> MatchChapters(
+        Guid mediaFileId,
+        long durationMs,
+        IReadOnlyList<EmbeddedChapterInfo> chapters)
+    {
+        var candidates = new List<SegmentCandidate>();
+        var matchedSingleKinds = new HashSet<SegmentKind>();
+
+        // Scan forward for Intro, Recap, Commercial
+        for (var i = 0; i < chapters.Count; i++)
+        {
+            var ch = chapters[i];
+            var kind = ClassifyChapterTitle(ch.Title);
+            if (kind is null or SegmentKind.Credits or SegmentKind.Preview)
+            {
+                continue;
+            }
+
+            if (kind != SegmentKind.Commercial && matchedSingleKinds.Contains(kind.Value))
+            {
+                continue;
+            }
+
+            var len = ch.EndSeconds - ch.StartSeconds;
+            if (!IsReasonableDuration(kind.Value, len))
+            {
+                continue;
+            }
+
+            matchedSingleKinds.Add(kind.Value);
+            candidates.Add(CreateChapterCandidate(mediaFileId, durationMs, kind.Value, ch));
+        }
+
+        // Scan reversed for Credits & Preview (matching intro-skipper's ChapterAnalyzer)
+        for (var i = chapters.Count - 1; i >= 0; i--)
+        {
+            var ch = chapters[i];
+            var kind = ClassifyChapterTitle(ch.Title);
+            if (kind is not (SegmentKind.Credits or SegmentKind.Preview))
+            {
+                continue;
+            }
+
+            if (matchedSingleKinds.Contains(kind.Value))
+            {
+                continue;
+            }
+
+            var len = ch.EndSeconds - ch.StartSeconds;
+            if (!IsReasonableDuration(kind.Value, len))
+            {
+                continue;
+            }
+
+            matchedSingleKinds.Add(kind.Value);
+            candidates.Add(CreateChapterCandidate(mediaFileId, durationMs, kind.Value, ch));
+        }
+
+        return candidates;
+    }
+
+    public static SegmentKind? ClassifyChapterTitle(string title)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return null;
+        }
+
+        var trimmed = title.Trim();
+        if (trimmed.StartsWith("[SponsorBlock]:", StringComparison.OrdinalIgnoreCase))
+        {
+            var sb = trimmed["[SponsorBlock]:".Length..].Trim().ToLowerInvariant();
+            return sb switch
+            {
+                "intro" => SegmentKind.Intro,
+                "outro" or "endcards/credits" => SegmentKind.Credits,
+                "preview" => SegmentKind.Preview,
+                "recap" => SegmentKind.Recap,
+                _ => SegmentKind.Commercial
+            };
+        }
+
+        if (IntroChapterRegex().IsMatch(trimmed)) return SegmentKind.Intro;
+        if (CreditsChapterRegex().IsMatch(trimmed)) return SegmentKind.Credits;
+        if (PreviewChapterRegex().IsMatch(trimmed)) return SegmentKind.Preview;
+        if (RecapChapterRegex().IsMatch(trimmed)) return SegmentKind.Recap;
+        if (CommercialChapterRegex().IsMatch(trimmed)) return SegmentKind.Commercial;
+        return null;
+    }
+
+    private static bool IsReasonableDuration(SegmentKind kind, double len) => kind switch
+    {
+        SegmentKind.Intro => len is >= 10 and <= 240,
+        SegmentKind.Credits => len is >= 10 and <= 900,
+        SegmentKind.Recap => len is >= 5 and <= 240,
+        SegmentKind.Preview => len is >= 3 and <= 120,
+        SegmentKind.Commercial => len is >= 3 and <= 300,
+        _ => false
+    };
+
+    private static SegmentCandidate CreateChapterCandidate(
+        Guid mediaFileId,
+        long durationMs,
+        SegmentKind kind,
+        EmbeddedChapterInfo ch) => new()
+    {
+        MediaFileId = mediaFileId,
+        Kind = kind,
+        StartSeconds = ch.StartSeconds,
+        EndSeconds = ch.EndSeconds,
+        DurationMs = durationMs,
+        Provenance = new SegmentProvenance
+        {
+            OriginKind = SegmentOriginKind.LocalAnalysis,
+            ProviderId = "analyzer.chapter",
+            Confidence = 0.98,
+            AnalyzerVersion = Version,
+            UpstreamReference = ch.Title
+        }
+    };
+
+    [GeneratedRegex(@"(^[\s0-9.\u266A-]*|/\s*)((Intro|Introduction)(\s+Start)?:?$|(OP[0-9]*|Opening|Abertura|\u30AA\u30FC\u30D7\u30CB\u30F3\u30B0|片頭|片头|(Main\s+)?Titles?)(\s+(Theme|Song|Music|Credits|Titles?|Sequences?|Start))?(?![\s:]+End)\s*($|[-\u2013\u2014/:(]))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex IntroChapterRegex();
+
+    [GeneratedRegex(@"(^[0-9.\s\u266A]*|[+,;:]\s*)((The\s+)?Credits?|(Mixed\s+)?(ED[0-9]*(v[0-9]+)?|Ending)|Outro|Closing|Cast\s+List|Abspann|Encerramento|\u30A8\u30F3\u30C7\u30A3\u30F3\u30B0|片尾)(\s+(Theme|Song|Music|Start))?(?![\s:]+End)\s*($|:|[-\u2013\u2014]\s)|(^|[^a-z])(End|Ending|Closing|Early|Final)\s+(Credits?|Titles?)(?![a-z])(?![\s:]+End)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex CreditsChapterRegex();
+
+    [GeneratedRegex(@"(^|\s)(Preview|PV|Sneak\s?Peek|Coming\s?(Up|Soon)|Next\s+(time|on|episode)|次回予告|下集预告|下集預告|Extra|Teaser|Trailer)(?![\s:]+End)(\s|:|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex PreviewChapterRegex();
+
+    [GeneratedRegex(@"(^|[-\u2013\u2014|:.()\[\]])\s*(Recap(?![a-z])(?![\s:]+End)|前情提要|前回|あらすじ|(Last(\s+(time|week|episode|season))?|Catch[ -]?up),?\s+on(?![a-z])|(Summary|Previously|Previous\s+episode|Earlier|Last\s+(time|week|episode|season)|Catch[ -]?up|(The\s+)?(Story|Road)\s+so\s+far)(?![\s:]+End)\s*($|[-\u2013\u2014|:.()\[\]\u2026]))|(^|\s)Previously,?\s+(on|in)(?![a-z])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex RecapChapterRegex();
+
+    [GeneratedRegex(@"(^|\s)(Ad(vert(isement)?)?|Commercial|Intermission|Sponsor)(?![\s:]+End)(\s|:|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
+    private static partial Regex CommercialChapterRegex();
+}
+
+// ============================================================================
+// 2. Chromaprint Audio Fingerprint Analyzer (Ported Inverted-XOR PopCount Math)
+// ============================================================================
+
+public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : ISegmentAnalyzer
+{
+    public const string Version = "1.0.0";
+    public const int MaxPointBitDifferences = 6;
+    public const int InvertedIndexShift = 2;
+    public const double MaximumTimeSkipSeconds = 3.5;
+    public const double BridgeMinimumRunSeconds = 8.0;
+    public const double BridgeMaximumGapShare = 0.5;
+    public const double MinimumIntroSeconds = 15.0;
+    public const double MaximumIntroSeconds = 120.0;
+    public const double MinimumCreditsSeconds = 15.0;
+    public const double MaximumCreditsWindowSeconds = 450.0;
+
+    public string PluginId => "analyzer.chromaprint";
+    public int ExecutionOrder => 20;
+    public IReadOnlyList<SegmentKind> SupportedKinds { get; } = [SegmentKind.Intro, SegmentKind.Credits];
+
+    public async Task<IReadOnlyList<SegmentCandidate>> AnalyzeBatchAsync(
+        AnalysisBatchContext context,
+        CancellationToken ct = default)
+    {
+        if (context.Files.Count < 2)
+        {
+            return [];
+        }
+
+        var introFingerprints = new Dictionary<Guid, uint[]>();
+        var creditsFingerprints = new Dictionary<Guid, (double WindowStart, uint[] Points)>();
+
+        foreach (var file in context.Files)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (file.DurationMs <= 0)
+            {
+                continue;
+            }
+
+            var durSec = file.DurationMs / 1000.0;
+            var (introWindowEnd, creditsStart) = ComputeSearchWindows(durSec);
+            var introFp = await ffmpeg.ExtractChromaprintAsync(file.CanonicalPath, 0, introWindowEnd, ct);
+            if (introFp.Length > 0)
+            {
+                introFingerprints[file.MediaFileId] = introFp;
+            }
+
+            if (durSec - creditsStart >= MinimumCreditsSeconds)
+            {
+                var creditsFp = await ffmpeg.ExtractChromaprintAsync(file.CanonicalPath, creditsStart, durSec - creditsStart, ct);
+                if (creditsFp.Length > 0)
+                {
+                    creditsFingerprints[file.MediaFileId] = (creditsStart, creditsFp);
+                }
+            }
+        }
+
+        var candidates = new List<SegmentCandidate>();
+        var detectedIntroEnds = new Dictionary<Guid, double>();
+        var orderedFiles = context.Files.Where(f => f.DurationMs > 0).ToList();
+
+        // Compare neighbor pairs for Intro
+        for (var i = 0; i < orderedFiles.Count; i++)
+        {
+            var lhsFile = orderedFiles[i];
+            if (!introFingerprints.TryGetValue(lhsFile.MediaFileId, out var lhsFp))
+            {
+                continue;
+            }
+
+            for (var j = 0; j < orderedFiles.Count; j++)
+            {
+                if (i == j || !introFingerprints.TryGetValue(orderedFiles[j].MediaFileId, out var rhsFp))
+                {
+                    continue;
+                }
+
+                var match = FindSharedRegion(lhsFp, rhsFp, MinimumIntroSeconds, MaximumIntroSeconds);
+                if (match is not null)
+                {
+                    var start = match.Value.LhsStartSeconds <= 5.0 ? 0.0 : match.Value.LhsStartSeconds;
+                    candidates.Add(new SegmentCandidate
+                    {
+                        MediaFileId = lhsFile.MediaFileId,
+                        Kind = SegmentKind.Intro,
+                        StartSeconds = start,
+                        EndSeconds = match.Value.LhsEndSeconds,
+                        DurationMs = lhsFile.DurationMs,
+                        Provenance = new SegmentProvenance
+                        {
+                            OriginKind = SegmentOriginKind.LocalAnalysis,
+                            ProviderId = "analyzer.chromaprint",
+                            Confidence = match.Value.Confidence,
+                            AnalyzerVersion = Version
+                        }
+                    });
+                    detectedIntroEnds[lhsFile.MediaFileId] = match.Value.LhsEndSeconds;
+                    break;
+                }
+            }
+        }
+
+        // Compare neighbor pairs for Credits
+        for (var i = 0; i < orderedFiles.Count; i++)
+        {
+            var lhsFile = orderedFiles[i];
+            if (!creditsFingerprints.TryGetValue(lhsFile.MediaFileId, out var lhsCred))
+            {
+                continue;
+            }
+
+            var maxDur = Math.Max(MinimumCreditsSeconds + 1, (lhsFile.DurationMs / 1000.0) - lhsCred.WindowStart - 1.0);
+            for (var j = 0; j < orderedFiles.Count; j++)
+            {
+                if (i == j || !creditsFingerprints.TryGetValue(orderedFiles[j].MediaFileId, out var rhsCred))
+                {
+                    continue;
+                }
+
+                var match = FindSharedRegion(lhsCred.Points, rhsCred.Points, MinimumCreditsSeconds, maxDur);
+                if (match is not null)
+                {
+                    var credStart = lhsCred.WindowStart + match.Value.LhsStartSeconds;
+                    var credEnd = lhsCred.WindowStart + match.Value.LhsEndSeconds;
+                    if (detectedIntroEnds.TryGetValue(lhsFile.MediaFileId, out var introEnd) && credStart < introEnd)
+                    {
+                        continue;
+                    }
+
+                    candidates.Add(new SegmentCandidate
+                    {
+                        MediaFileId = lhsFile.MediaFileId,
+                        Kind = SegmentKind.Credits,
+                        StartSeconds = credStart,
+                        EndSeconds = credEnd,
+                        DurationMs = lhsFile.DurationMs,
+                        Provenance = new SegmentProvenance
+                        {
+                            OriginKind = SegmentOriginKind.LocalAnalysis,
+                            ProviderId = "analyzer.chromaprint",
+                            Confidence = match.Value.Confidence,
+                            AnalyzerVersion = Version
+                        }
+                    });
+                    break;
+                }
+            }
+        }
+
+        return candidates;
+    }
+
+    public static (double IntroWindowEnd, double CreditsWindowStart) ComputeSearchWindows(double durationSeconds)
+    {
+        if (durationSeconds <= 0)
+        {
+            return (0, 0);
+        }
+
+        var half = durationSeconds * 0.5;
+        var introWindowEnd = Math.Min(durationSeconds >= 300 ? durationSeconds * 0.25 : half, 600.0);
+        var creditsWindowStart = Math.Max(half, durationSeconds - MaximumCreditsWindowSeconds);
+        return (introWindowEnd, creditsWindowStart);
+    }
+
+    public readonly record struct SharedRegionMatch(
+        double LhsStartSeconds,
+        double LhsEndSeconds,
+        double RhsStartSeconds,
+        double RhsEndSeconds,
+        double Confidence);
+
+    /// <summary>
+    /// Pure algorithmic entry point (directly unit-testable without FFmpeg).
+    /// </summary>
+    public static SharedRegionMatch? FindSharedRegion(
+        ReadOnlySpan<uint> lhs,
+        ReadOnlySpan<uint> rhs,
+        double minDurationSec = MinimumIntroSeconds,
+        double maxDurationSec = MaximumIntroSeconds)
+    {
+        if (lhs.Length == 0 || rhs.Length == 0)
+        {
+            return null;
+        }
+
+        var shifts = DiscoverIndexShifts(lhs, rhs);
+        SharedRegionMatch? best = null;
+        double bestLen = 0;
+
+        foreach (var shift in shifts)
+        {
+            var contiguous = FindContiguousAtShift(lhs, rhs, shift, minDurationSec, maxDurationSec);
+            if (contiguous is not null)
+            {
+                var len = contiguous.Value.LhsEndSeconds - contiguous.Value.LhsStartSeconds;
+                if (len > bestLen)
+                {
+                    bestLen = len;
+                    best = contiguous;
+                }
+            }
+        }
+
+        return best;
+    }
+
+    private static HashSet<int> DiscoverIndexShifts(ReadOnlySpan<uint> lhs, ReadOnlySpan<uint> rhs)
+    {
+        var lhsIndex = new Dictionary<uint, int>(lhs.Length);
+        for (var i = 0; i < lhs.Length; i++)
+        {
+            lhsIndex[lhs[i]] = i;
+        }
+
+        var rhsIndex = new Dictionary<uint, int>(rhs.Length);
+        for (var i = 0; i < rhs.Length; i++)
+        {
+            rhsIndex[rhs[i]] = i;
+        }
+
+        var shifts = new HashSet<int>();
+        foreach (var (point, lhsPos) in lhsIndex)
+        {
+            for (var delta = -InvertedIndexShift; delta <= InvertedIndexShift; delta++)
+            {
+                var modified = unchecked((uint)(point + delta));
+                if (rhsIndex.TryGetValue(modified, out var rhsPos))
+                {
+                    shifts.Add(rhsPos - lhsPos);
+                }
+            }
+        }
+
+        return shifts;
+    }
+
+    private static SharedRegionMatch? FindContiguousAtShift(
+        ReadOnlySpan<uint> lhs,
+        ReadOnlySpan<uint> rhs,
+        int shift,
+        double minDurationSec,
+        double maxDurationSec)
+    {
+        var leftOffset = shift < 0 ? -shift : 0;
+        var rightOffset = shift > 0 ? shift : 0;
+        var upperLimit = Math.Min(lhs.Length - leftOffset, rhs.Length - rightOffset);
+        if (upperLimit <= 0)
+        {
+            return null;
+        }
+
+        var runs = new List<(int Start, int End, int MatchedPoints, int TotalBitDiff)>();
+
+        for (var i = 0; i < upperLimit; i++)
+        {
+            var lhsPos = i + leftOffset;
+            var rhsPos = i + rightOffset;
+            var diffBits = BitOperations.PopCount(lhs[lhsPos] ^ rhs[rhsPos]);
+            if (diffBits > MaxPointBitDifferences)
+            {
+                continue;
+            }
+
+            if (runs.Count > 0 &&
+                (lhsPos - runs[^1].End) * FFmpegMediaProbeService.ChromaprintSampleDuration <= MaximumTimeSkipSeconds)
+            {
+                var prev = runs[^1];
+                runs[^1] = (prev.Start, lhsPos, prev.MatchedPoints + 1, prev.TotalBitDiff + diffBits);
+            }
+            else
+            {
+                runs.Add((lhsPos, lhsPos, 1, diffBits));
+            }
+        }
+
+        if (runs.Count == 0)
+        {
+            return null;
+        }
+
+        // Bridge adjacent runs (matching intro-skipper BridgeMinimumRunDuration=8.0s, gap<=0.5*shorter)
+        var bridged = true;
+        while (bridged && runs.Count > 1)
+        {
+            bridged = false;
+            for (var i = 0; i < runs.Count - 1; i++)
+            {
+                var left = runs[i];
+                var right = runs[i + 1];
+                var leftDur = (left.End - left.Start) * FFmpegMediaProbeService.ChromaprintSampleDuration;
+                var rightDur = (right.End - right.Start) * FFmpegMediaProbeService.ChromaprintSampleDuration;
+                var shorter = Math.Min(leftDur, rightDur);
+                var gap = (right.Start - left.End) * FFmpegMediaProbeService.ChromaprintSampleDuration;
+                var combinedDur = (right.End - left.Start) * FFmpegMediaProbeService.ChromaprintSampleDuration;
+
+                if (shorter >= BridgeMinimumRunSeconds &&
+                    gap <= shorter * BridgeMaximumGapShare &&
+                    combinedDur <= maxDurationSec)
+                {
+                    runs[i] = (left.Start, right.End, left.MatchedPoints + right.MatchedPoints, left.TotalBitDiff + right.TotalBitDiff);
+                    runs.RemoveAt(i + 1);
+                    bridged = true;
+                    break;
+                }
+            }
+        }
+
+        var bestRun = runs
+            .Select(r => (Run: r, Duration: (r.End - r.Start) * FFmpegMediaProbeService.ChromaprintSampleDuration))
+            .Where(x => x.Duration >= minDurationSec && x.Duration <= maxDurationSec)
+            .OrderByDescending(x => x.Duration)
+            .FirstOrDefault();
+
+        if (bestRun.Duration < minDurationSec)
+        {
+            return null;
+        }
+
+        var posShift = rightOffset - leftOffset;
+        var lhsStart = bestRun.Run.Start * FFmpegMediaProbeService.ChromaprintSampleDuration;
+        var lhsEnd = bestRun.Run.End * FFmpegMediaProbeService.ChromaprintSampleDuration;
+        var rhsStart = (bestRun.Run.Start + posShift) * FFmpegMediaProbeService.ChromaprintSampleDuration;
+        var rhsEnd = (bestRun.Run.End + posShift) * FFmpegMediaProbeService.ChromaprintSampleDuration;
+
+        var avgBitSimilarity = 1.0 - ((double)bestRun.Run.TotalBitDiff / (Math.Max(1, bestRun.Run.MatchedPoints) * 32.0));
+        var confidence = Math.Clamp(Math.Round(avgBitSimilarity, 3), 0.75, 0.97);
+
+        return new SharedRegionMatch(lhsStart, lhsEnd, rhsStart, rhsEnd, confidence);
+    }
+}
+
+// ============================================================================
+// 3. Keyframe Credits Visual & Card Analyzer (Ported KeyframeScan + CardRunFinder)
+// ============================================================================
+
+public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : ISegmentAnalyzer
+{
+    public const string Version = "1.0.0";
+    public const double MinimumCreditsSeconds = 15.0;
+    public const double MaximumRunGapSeconds = 20.0;
+
+    public string PluginId => "analyzer.keyframe";
+    public int ExecutionOrder => 30;
+    public IReadOnlyList<SegmentKind> SupportedKinds { get; } = [SegmentKind.Credits];
+
+    public async Task<IReadOnlyList<SegmentCandidate>> AnalyzeBatchAsync(
+        AnalysisBatchContext context,
+        CancellationToken ct = default)
+    {
+        var results = new List<SegmentCandidate>();
+
+        foreach (var file in context.Files)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (file.DurationMs <= 0)
+            {
+                continue;
+            }
+
+            // Skip expensive video decode if chapter already resolved Credits
+            if (context.ExistingSegmentsByFile.TryGetValue(file.MediaFileId, out var existing) &&
+                existing.Any(s => s.Kind == SegmentKind.Credits && s.Provenance.OriginKind >= SegmentOriginKind.LocalAnalysis))
+            {
+                continue;
+            }
+
+            var durSec = file.DurationMs / 1000.0;
+            var windowDur = file.MediaKind == MediaKind.Movie ? Math.Min(900.0, durSec * 0.25) : Math.Min(360.0, durSec * 0.3);
+            var windowStart = Math.Max(0, durSec - windowDur);
+
+            var pages = await ffmpeg.ScanKeyframeVisualStatsAsync(file.CanonicalPath, windowStart, durSec - windowStart, ct: ct);
+            var detected = DetectCreditsFromKeyframePages(pages, durSec);
+            if (detected is not null)
+            {
+                results.Add(new SegmentCandidate
+                {
+                    MediaFileId = file.MediaFileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = detected.Value.StartSeconds,
+                    EndSeconds = detected.Value.EndSeconds,
+                    DurationMs = file.DurationMs,
+                    Provenance = new SegmentProvenance
+                    {
+                        OriginKind = SegmentOriginKind.LocalAnalysis,
+                        ProviderId = detected.Value.ProviderId,
+                        Confidence = detected.Value.Confidence,
+                        AnalyzerVersion = Version
+                    }
+                });
+                continue;
+            }
+
+            // Sparse black-interval fallback
+            var blackIntervals = await ffmpeg.DetectBlackIntervalsAsync(file.CanonicalPath, windowStart, durSec - windowStart, ct: ct);
+            if (blackIntervals.Count >= 2)
+            {
+                var first = blackIntervals[0];
+                var last = blackIntervals[^1];
+                if (last.EndSeconds - first.StartSeconds >= MinimumCreditsSeconds &&
+                    durSec - last.EndSeconds <= 45.0)
+                {
+                    results.Add(new SegmentCandidate
+                    {
+                        MediaFileId = file.MediaFileId,
+                        Kind = SegmentKind.Credits,
+                        StartSeconds = first.StartSeconds,
+                        EndSeconds = durSec - last.EndSeconds <= 15.0 ? durSec : last.EndSeconds,
+                        DurationMs = file.DurationMs,
+                        Provenance = new SegmentProvenance
+                        {
+                            OriginKind = SegmentOriginKind.LocalAnalysis,
+                            ProviderId = "analyzer.keyframe_roll",
+                            Confidence = 0.78,
+                            AnalyzerVersion = Version
+                        }
+                    });
+                }
+            }
+        }
+
+        return results;
+    }
+
+    public static (double StartSeconds, double EndSeconds, string ProviderId, double Confidence)? DetectCreditsFromKeyframePages(
+        IReadOnlyList<KeyframeVisualPage> pages,
+        double fileDurationSeconds)
+    {
+        if (pages.Count < 2)
+        {
+            return null;
+        }
+
+        // Pass A: Scrolling / Black-background lettered credits
+        int? rollStartIdx = null;
+        int rollEndIdx = -1;
+        var letteredCount = 0;
+
+        for (var i = 0; i < pages.Count; i++)
+        {
+            var p = pages[i];
+            var isRollCandidate = (p.BlackPercentage >= 60 && p.IsLettered) || p.IsRollPage;
+            if (isRollCandidate)
+            {
+                if (rollStartIdx is null)
+                {
+                    rollStartIdx = i;
+                    letteredCount = 1;
+                }
+                else if (p.TimeSeconds - pages[rollEndIdx].TimeSeconds <= MaximumRunGapSeconds)
+                {
+                    letteredCount++;
+                }
+                else
+                {
+                    rollStartIdx = i;
+                    letteredCount = 1;
+                }
+
+                rollEndIdx = i;
+            }
+        }
+
+        if (rollStartIdx is not null && rollEndIdx > rollStartIdx.Value)
+        {
+            var spanPages = rollEndIdx - rollStartIdx.Value + 1;
+            var startSec = pages[rollStartIdx.Value].TimeSeconds;
+            var endSec = pages[rollEndIdx].TimeSeconds;
+            if (fileDurationSeconds - endSec <= MinimumCreditsSeconds)
+            {
+                endSec = fileDurationSeconds;
+            }
+
+            if (endSec - startSec >= MinimumCreditsSeconds && letteredCount * 2 >= spanPages)
+            {
+                return (startSec, endSec, "analyzer.keyframe_roll", 0.88);
+            }
+        }
+
+        // Pass B: Non-black styled credit cards (CardRunFinder)
+        int? cardStartIdx = null;
+        int cardEndIdx = -1;
+        var cardPages = 0;
+
+        for (var i = 0; i < pages.Count; i++)
+        {
+            var p = pages[i];
+            if (p.IsCardLike)
+            {
+                if (cardStartIdx is null || p.TimeSeconds - pages[cardEndIdx].TimeSeconds > MaximumRunGapSeconds)
+                {
+                    cardStartIdx = i;
+                    cardPages = 1;
+                }
+                else
+                {
+                    cardPages++;
+                }
+
+                cardEndIdx = i;
+            }
+        }
+
+        if (cardStartIdx is not null && cardEndIdx > cardStartIdx.Value)
+        {
+            var spanCount = cardEndIdx - cardStartIdx.Value + 1;
+            var startSec = pages[cardStartIdx.Value].TimeSeconds;
+            var endSec = pages[cardEndIdx].TimeSeconds;
+            if (fileDurationSeconds - endSec <= MinimumCreditsSeconds)
+            {
+                endSec = fileDurationSeconds;
+            }
+
+            if (endSec - startSec >= MinimumCreditsSeconds && (double)cardPages / spanCount >= 0.5)
+            {
+                return (startSec, endSec, "analyzer.keyframe_card", 0.84);
+            }
+        }
+
+        return null;
+    }
+}
+
+// ============================================================================
+// 4. Subtitle Cue Analyzer (Ported CJK + Multilingual Recap & Preview Regex)
+// ============================================================================
+
+public sealed partial class SubtitleCueAnalyzer(FFmpegMediaProbeService ffmpeg) : ISegmentAnalyzer
+{
+    public const string Version = "1.0.0";
+    public const double MinimumRecapSeconds = 15.0;
+    public const double MaximumRecapSeconds = 120.0;
+    public const double MinimumPreviewSeconds = 5.0;
+    public const double MaximumPreviewSeconds = 90.0;
+
+    public string PluginId => "analyzer.subtitle_cjk";
+    public int ExecutionOrder => 40;
+    public IReadOnlyList<SegmentKind> SupportedKinds { get; } = [SegmentKind.Recap, SegmentKind.Preview];
+
+    public async Task<IReadOnlyList<SegmentCandidate>> AnalyzeBatchAsync(
+        AnalysisBatchContext context,
+        CancellationToken ct = default)
+    {
+        var results = new List<SegmentCandidate>();
+
+        foreach (var file in context.Files)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (file.DurationMs <= 0)
+            {
+                continue;
+            }
+
+            var cues = await ffmpeg.ExtractSubtitleCuesAsync(file.CanonicalPath, ct);
+            if (cues.Count == 0)
+            {
+                continue;
+            }
+
+            results.AddRange(MatchCues(file.MediaFileId, file.DurationMs, cues));
+        }
+
+        return results;
+    }
+
+    public static IReadOnlyList<SegmentCandidate> MatchCues(
+        Guid mediaFileId,
+        long durationMs,
+        IReadOnlyList<SubtitleCueInfo> cues)
+    {
+        var output = new List<SegmentCandidate>();
+        var durSec = durationMs / 1000.0;
+        var recapWindowEnd = Math.Min(durSec * 0.25, 600.0);
+
+        // 1. Recap: earliest matching cue in opening window
+        var recapCue = cues
+            .Where(c => c.StartSeconds >= 0 && c.StartSeconds < recapWindowEnd)
+            .FirstOrDefault(c => SubtitleRecapRegex().IsMatch(c.CleanText));
+
+        if (recapCue is not null)
+        {
+            var estEnd = Math.Min(durSec, recapCue.StartSeconds + 45.0);
+            if (estEnd - recapCue.StartSeconds >= MinimumRecapSeconds)
+            {
+                output.Add(new SegmentCandidate
+                {
+                    MediaFileId = mediaFileId,
+                    Kind = SegmentKind.Recap,
+                    StartSeconds = recapCue.StartSeconds <= 5.0 ? 0.0 : recapCue.StartSeconds,
+                    EndSeconds = estEnd,
+                    DurationMs = durationMs,
+                    Provenance = new SegmentProvenance
+                    {
+                        OriginKind = SegmentOriginKind.LocalAnalysis,
+                        ProviderId = "analyzer.subtitle_cjk",
+                        Confidence = 0.86,
+                        AnalyzerVersion = Version,
+                        UpstreamReference = recapCue.CleanText
+                    }
+                });
+            }
+        }
+
+        // 2. Preview: latest matching cue in [durSec - MaximumPreviewSeconds, durSec)
+        var previewCue = cues
+            .Where(c => c.StartSeconds >= Math.Max(0, durSec - MaximumPreviewSeconds) && c.StartSeconds < durSec)
+            .OrderByDescending(c => c.StartSeconds)
+            .FirstOrDefault(c => SubtitlePreviewRegex().IsMatch(c.CleanText));
+
+        if (previewCue is not null && (durSec - previewCue.StartSeconds) >= MinimumPreviewSeconds)
+        {
+            output.Add(new SegmentCandidate
+            {
+                MediaFileId = mediaFileId,
+                Kind = SegmentKind.Preview,
+                StartSeconds = previewCue.StartSeconds,
+                EndSeconds = durSec,
+                DurationMs = durationMs,
+                Provenance = new SegmentProvenance
+                {
+                    OriginKind = SegmentOriginKind.LocalAnalysis,
+                    ProviderId = "analyzer.subtitle_cjk",
+                    Confidence = 0.92,
+                    AnalyzerVersion = Version,
+                    UpstreamReference = previewCue.CleanText
+                }
+            });
+        }
+
+        return output;
+    }
+
+    [GeneratedRegex(@"\bpreviously\s+on|^\W*(?:zuvor\s+bei|zuletzt\s+bei|was\s+bisher\s+geschah|bisher\s+bei|anteriormente|previamente|précédemment|wat\s+voorafging)|episodio?\s+precedent[ei]|^\W*前回までは|前情提要|지난\s*이야기\W*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
+    public static partial Regex SubtitleRecapRegex();
+
+    [GeneratedRegex(@"\b(?:here(?:'|’)?s|now)\s+the\s+preview\b|^[^A-Za-z0-9\u00C0-\u024F\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7A3]*(?:\[[^\]]*\]|\([^)]*\)|（[^）]*）|【[^】]*】|[^\s:：]+[:：])?\s*(?:next\s+time\b|(?:次回予告|下[集回][預预]告|다음\s*(?:화|이야기)\s*예고)(?=$|[\s:：!！?？…。「『【\]）】\-—~～,，、.]|第))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, 1000)]
+    public static partial Regex SubtitlePreviewRegex();
+}
+
+// ============================================================================
+// 5. Anime Preview Deriver (Ported from AnimePreviewDeriver)
+// ============================================================================
+
+public sealed class AnimePreviewDeriverAnalyzer : ISegmentAnalyzer
+{
+    public const string Version = "1.0.0";
+    public string PluginId => "analyzer.derived_preview";
+    public int ExecutionOrder => 50;
+    public IReadOnlyList<SegmentKind> SupportedKinds { get; } = [SegmentKind.Preview];
+
+    public Task<IReadOnlyList<SegmentCandidate>> AnalyzeBatchAsync(
+        AnalysisBatchContext context,
+        CancellationToken ct = default)
+    {
+        if (context.Series is { IsAnime: false })
+        {
+            return Task.FromResult<IReadOnlyList<SegmentCandidate>>([]);
+        }
+
+        var results = new List<SegmentCandidate>();
+        foreach (var file in context.Files)
+        {
+            if (file.DurationMs <= 0 ||
+                !context.ExistingSegmentsByFile.TryGetValue(file.MediaFileId, out var existing))
+            {
+                continue;
+            }
+
+            if (existing.Any(s => s.Kind == SegmentKind.Preview))
+            {
+                continue;
+            }
+
+            var credits = existing
+                .Where(s => s.Kind == SegmentKind.Credits)
+                .OrderByDescending(s => s.EndSeconds)
+                .FirstOrDefault();
+
+            if (credits is null)
+            {
+                continue;
+            }
+
+            var durSec = file.DurationMs / 1000.0;
+            var tail = durSec - credits.EndSeconds;
+            if (tail is >= 5.0 and <= 60.0)
+            {
+                results.Add(new SegmentCandidate
+                {
+                    MediaFileId = file.MediaFileId,
+                    Kind = SegmentKind.Preview,
+                    StartSeconds = credits.EndSeconds,
+                    EndSeconds = durSec,
+                    DurationMs = file.DurationMs,
+                    Provenance = new SegmentProvenance
+                    {
+                        OriginKind = SegmentOriginKind.LocalAnalysis,
+                        ProviderId = "analyzer.derived_preview",
+                        Confidence = 0.72,
+                        AnalyzerVersion = Version
+                    }
+                });
+            }
+        }
+
+        return Task.FromResult<IReadOnlyList<SegmentCandidate>>(results);
+    }
+}

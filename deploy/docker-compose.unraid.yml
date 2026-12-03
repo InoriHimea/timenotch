@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# TimeNotch — Unraid Docker Compose Reference Template (NVDEC + Proxy + Persistent /config)
+# Note: On Unraid, prefer managing production containers via Docker Manager XML templates
+#       or adapt these exact volumes/env vars into your Unraid template.
+
+services:
+  timenotch:
+    image: ghcr.io/inorihimea/timenotch:latest
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: timenotch
+    restart: unless-stopped
+    ports:
+      - "5180:5180"
+    environment:
+      TZ: Asia/Shanghai
+      TIMENOTCH_DATA_DIR: /config
+      # Data store plugin: sqlite (default WAL in /config/timenotch.db) or postgres (e.g. shared Unraid postgresql17)
+      TIMENOTCH_DATASTORE: sqlite
+      # TIMENOTCH_POSTGRES_CONNECTION: "Host=192.168.1.10;Port=5432;Database=timenotch;Username=timenotch;Password=change-me"
+      # TIMENOTCH_POSTGRES_SCHEMA: "timenotch"
+      # Scheduled Git Central Registry auto-push interval in minutes (minimum 5, default 360 = 6h; zero-diff skipped)
+      TIMENOTCH_REGISTRY_SYNC_INTERVAL_MINUTES: "360"
+      # Optional: explicit master key for AES-GCM credential encryption (otherwise auto-generated in /config/.master.key)
+      # TIMENOTCH_MASTER_KEY: "change-me-to-a-long-random-passphrase"
+      # Optional: HTTP proxy for AniSkip / TheIntroDB / IntroDB / ARM / GitHub API
+      # HTTP_PROXY: "http://192.168.1.1:7890"
+      # HTTPS_PROXY: "http://192.168.1.1:7890"
+      # NO_PROXY: "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+      # Optional: NVIDIA NVDEC hardware acceleration
+      # NVIDIA_VISIBLE_DEVICES: all
+      # NVIDIA_DRIVER_CAPABILITIES: video,compute,utility
+    volumes:
+      - /mnt/user/appdata/timenotch:/config
+      # Mount your media libraries (use :ro if you do NOT write .edl sidecar files; use :rw if enabling .edl connector)
+      - /mnt/user/media/anime:/media/anime:rw
+    # Optional: Uncomment when using NVIDIA GPU on Unraid (requires Unraid NVIDIA Driver plugin)
+    # runtime: nvidia
+    # Optional: Uncomment ONLY if you rely on TimeNotch performing in-container SMB/NFS mounts
+    #           instead of pre-mounting shares on the Unraid host via Unassigned Devices
+    # cap_add:
+    #   - SYS_ADMIN
+    #   - DAC_READ_SEARCH
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5180/api/v1/system/overview"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- TimeNotch v1.0.0 — Unraid Docker Manager Template (/boot/config/plugins/dockerMan/templates-user/my-timenotch.xml) -->
+<Container version="2">
+  <Name>timenotch</Name>
+  <Repository>ghcr.io/inorihimea/timenotch:1.0.0</Repository>
+  <Registry>https://ghcr.io</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/InoriHimea/timenotch</Support>
+  <Project>https://github.com/InoriHimea/timenotch</Project>
+  <Overview>TimeNotch is a standalone Media Timeline Sync Hub (Single Source of Truth) for Intro, Credits, Recap, and Preview segments across Jellyfin, Silo, Tofa, and Kodi/Infuse .edl, with frame-accurate NLE workbench, GitHub Pages static central registry, SQLite/PostgreSQL plugins, and Gotify/Discord/Webhook notifications.</Overview>
+  <Category>MediaApp:Video MediaServer:Video Tools:</Category>
+  <WebUI>http://[IP]:[PORT:5180]/</WebUI>
+  <TemplateURL/>
+  <Icon/>
+  <ExtraParams>--log-opt max-size=20m --log-opt max-file=3</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>Optional: Add --runtime=nvidia to ExtraParams if using Unraid NVIDIA Driver for FFmpeg NVDEC hardware decoding.</Requires>
+  <Config Name="WebUI &amp; API Port" Target="5180" Default="5180" Mode="tcp" Description="TimeNotch Web Console and REST API v1 listening port." Type="Port" Display="always" Required="true" Mask="false">5180</Config>
+  <Config Name="Config &amp; Data Directory" Target="/config" Default="/mnt/user/appdata/timenotch" Mode="rw" Description="Persistent storage for SQLite database (timenotch.db), AES-GCM master key (.master.key), and external plugins (plugins/)." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/timenotch</Config>
+  <Config Name="Media Library Root" Target="/media" Default="/mnt/user/media" Mode="ro" Description="Media library mount point. Use Read-Only (ro) if you do not write .edl sidecars; switch to Read/Write (rw) if enabling the .edl sidecar connector." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/media</Config>
+  <Config Name="Timezone" Target="TZ" Default="Asia/Shanghai" Mode="" Description="Container timezone." Type="Variable" Display="always" Required="false" Mask="false">Asia/Shanghai</Config>
+  <Config Name="Data Directory Env" Target="TIMENOTCH_DATA_DIR" Default="/config" Mode="" Description="Internal data directory inside the container." Type="Variable" Display="advanced" Required="true" Mask="false">/config</Config>
+  <Config Name="Data Store Plugin" Target="TIMENOTCH_DATASTORE" Default="sqlite" Mode="" Description="Persistence backend: 'sqlite' (built-in WAL) or 'postgres' (Npgsql for shared PostgreSQL 15/16/17)." Type="Variable" Display="always" Required="false" Mask="false">sqlite</Config>
+  <Config Name="PostgreSQL Connection String" Target="TIMENOTCH_POSTGRES_CONNECTION" Default="" Mode="" Description="Required only when TIMENOTCH_DATASTORE=postgres. Example: Host=192.168.1.10;Port=5432;Database=timenotch;Username=timenotch;Password=..." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="PostgreSQL Schema" Target="TIMENOTCH_POSTGRES_SCHEMA" Default="public" Mode="" Description="Optional isolated PostgreSQL schema name (e.g. timenotch) when sharing an existing PostgreSQL database." Type="Variable" Display="advanced" Required="false" Mask="false">public</Config>
+  <Config Name="Registry Auto-Push Interval (Minutes)" Target="TIMENOTCH_REGISTRY_SYNC_INTERVAL_MINUTES" Default="360" Mode="" Description="Periodic Git Central Registry auto-push check interval in minutes (minimum 5, zero-diff commits are automatically skipped)." Type="Variable" Display="advanced" Required="false" Mask="false">360</Config>
+  <Config Name="Master Encryption Key (Optional)" Target="TIMENOTCH_MASTER_KEY" Default="" Mode="" Description="Optional passphrase for AES-GCM secret encryption. Leave blank to auto-generate and persist /config/.master.key." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="HTTP_PROXY (Optional)" Target="HTTP_PROXY" Default="" Mode="" Description="Optional HTTP proxy for AniSkip / TheIntroDB / IntroDB / ARM / GitHub API lookups." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="HTTPS_PROXY (Optional)" Target="HTTPS_PROXY" Default="" Mode="" Description="Optional HTTPS proxy for external community sources and GitHub API." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="NO_PROXY (Optional)" Target="NO_PROXY" Default="localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16" Mode="" Description="LAN/local hosts bypassing HTTP/HTTPS proxy (Jellyfin, Silo, Tofa, Gotify, PostgreSQL)." Type="Variable" Display="advanced" Required="false" Mask="false">localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16</Config>
+  <Config Name="NVIDIA Visible Devices (Optional)" Target="NVIDIA_VISIBLE_DEVICES" Default="" Mode="" Description="Set to 'all' or GPU UUID when using --runtime=nvidia for FFmpeg NVDEC decoding." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="NVIDIA Driver Capabilities (Optional)" Target="NVIDIA_DRIVER_CAPABILITIES" Default="video,compute,utility" Mode="" Description="NVIDIA driver capabilities exposed to FFmpeg when GPU passthrough is enabled." Type="Variable" Display="advanced" Required="false" Mask="false">video,compute,utility</Config>
+</Container>

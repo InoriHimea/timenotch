@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Zero-dependency microkernel SPI contracts, provenance domain models, and dual-mode plugin specifications for TimeNotch.</Description>
+  </PropertyGroup>
+</Project>

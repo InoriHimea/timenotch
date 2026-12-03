@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <Description>TimeNotch Kestrel server hosting REST APIs, quiet-period webhooks, scheduler, and static Next.js console.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\TimeNotch.Contracts\TimeNotch.Contracts.csproj" />
+    <ProjectReference Include="..\TimeNotch.Core\TimeNotch.Core.csproj" />
+    <ProjectReference Include="..\Plugins\TimeNotch.Data.Sqlite\TimeNotch.Data.Sqlite.csproj" />
+    <ProjectReference Include="..\Plugins\TimeNotch.Data.Postgres\TimeNotch.Data.Postgres.csproj" />
+    <ProjectReference Include="..\Plugins\TimeNotch.Storage.BuiltIn\TimeNotch.Storage.BuiltIn.csproj" />
+    <ProjectReference Include="..\Plugins\TimeNotch.Metadata.Nfo\TimeNotch.Metadata.Nfo.csproj" />
+    <ProjectReference Include="..\Plugins\TimeNotch.Analyzers.BuiltIn\TimeNotch.Analyzers.BuiltIn.csproj" />
+    <ProjectReference Include="..\Plugins\TimeNotch.Connectors.BuiltIn\TimeNotch.Connectors.BuiltIn.csproj" />
+    <ProjectReference Include="..\Plugins\TimeNotch.Registry.GitHub\TimeNotch.Registry.GitHub.csproj" />
+  </ItemGroup>
+</Project>

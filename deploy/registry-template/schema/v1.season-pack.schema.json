@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://timenotch.local/schema/v1.season-pack.schema.json",
+  "title": "TimeNotch Central Registry Season Pack v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "namespace", "primary_id", "season", "episodes"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "namespace": { "type": "string", "enum": ["tmdb", "bangumi", "tvdb"] },
+    "primary_id": { "type": "string", "minLength": 1 },
+    "season": { "type": "integer", "minimum": 0 },
+    "episodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["episode", "variants"],
+        "properties": {
+          "episode": { "type": "integer", "minimum": 0 },
+          "variants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["duration_ms", "segments"],
+              "properties": {
+                "duration_ms": { "type": "integer", "minimum": 0 },
+                "segments": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["kind", "start_sec", "end_sec", "origin", "provider", "confidence", "verified"],
+                    "properties": {
+                      "kind": { "type": "string", "enum": ["intro", "credits", "recap", "preview", "commercial"] },
+                      "start_sec": { "type": "number", "minimum": 0 },
+                      "end_sec": { "type": "number", "minimum": 0 },
+                      "origin": { "type": "string", "enum": ["ManualUser", "CentralRegistry", "ExternalSeed", "LocalAnalysis", "ThirdPartyPlatform"] },
+                      "provider": { "type": "string", "minLength": 1 },
+                      "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+                      "verified": { "type": "boolean" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

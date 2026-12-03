@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TimeNotch 静态时间轴中央归档库</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=JetBrains+Mono:wght@400&family=Noto+Sans+SC:wght@400;500&family=Space+Grotesk:wght@400&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --canvas: #ffffff;
+      --soft-stone: #eeece7;
+      --primary: #17171c;
+      --ink: #212121;
+      --muted: #75758a;
+      --hairline: #d9d9dd;
+      --coral: #ff7759;
+      --coral-soft: #ffad9b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--canvas);
+      color: var(--ink);
+      font-family: "Inter", "Noto Sans SC", system-ui, sans-serif;
+      line-height: 1.5;
+      padding: 40px 24px 80px;
+      max-width: 1200px;
+      margin: 0 auto;
+    }
+    .mono { font-family: "JetBrains Mono", monospace; font-size: 13px; letter-spacing: 0.02em; font-variant-numeric: tabular-nums; }
+    h1 { font-family: "Space Grotesk", "Noto Sans SC", sans-serif; font-weight: 400; font-size: 48px; letter-spacing: -0.02em; line-height: 1.1; margin-top: 8px; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin: 32px 0; }
+    .card { background: var(--soft-stone); border-radius: 8px; padding: 24px; }
+    input {
+      width: 100%; padding: 12px 16px; border: 1px solid var(--hairline); border-radius: 4px;
+      font-size: 16px; outline: none; margin-bottom: 24px;
+    }
+    input:focus { border-color: #9b60aa; }
+    .row {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      padding: 18px 0; border-top: 1px solid var(--hairline); gap: 12px;
+    }
+    .chip {
+      display: inline-block; padding: 4px 10px; border: 1px solid var(--coral-soft);
+      color: var(--coral); border-radius: 8px; font-size: 12px; margin-right: 6px;
+    }
+    a { color: #1863dc; text-decoration: underline; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="mono" style="color: var(--coral);">TIMENOTCH · STATIC CENTRAL REGISTRY V1</div>
+  <h1>媒体片段时间轴归档目录</h1>
+  <div class="stats">
+    <div class="card"><div class="mono" style="color: var(--muted);">ARCHIVED SERIES</div><div id="seriesCount" style="font-size: 32px; margin-top: 6px;">0</div></div>
+    <div class="card"><div class="mono" style="color: var(--muted);">TOTAL SEGMENTS</div><div id="segCount" style="font-size: 32px; margin-top: 6px;">0</div></div>
+    <div class="card"><div class="mono" style="color: var(--muted);">API ENDPOINT</div><div class="mono" style="margin-top: 10px;">/v1/catalog.json</div></div>
+  </div>
+  <input id="q" type="search" placeholder="按作品名、TMDB / TVDB / MAL / Bangumi ID 检索..." />
+  <div id="list"></div>
+  <script>
+    let items = [];
+    const render = (filter = "") => {
+      const kw = filter.trim().toLowerCase();
+      const matched = items.filter(s =>
+        !kw ||
+        s.title.toLowerCase().includes(kw) ||
+        (s.original_title && s.original_title.toLowerCase().includes(kw)) ||
+        Object.values(s.ids || {}).some(v => String(v).toLowerCase().includes(kw))
+      );
+      document.getElementById("list").innerHTML = matched.map(s => `
+        <div class="row">
+          <div>
+            <div style="font-size: 18px;">${s.title} ${s.year ? `<span style="color:#75758a">(${s.year})</span>` : ""}</div>
+            <div class="mono" style="color:#75758a; margin-top:4px;">${Object.entries(s.ids || {}).map(([k,v]) => `${k.toUpperCase()}:${v}`).join(" · ")}</div>
+          </div>
+          <div>
+            ${(s.seasons || []).map(n => `<a class="chip mono" href="./${s.series_base}/s${String(n).padStart(2,"0")}.json">S${String(n).padStart(2,"0")}</a>`).join("")}
+            <span class="mono" style="margin-left:8px;">${s.segment_count} 片段</span>
+          </div>
+        </div>
+      `).join("");
+    };
+    fetch("./v1/catalog.json").then(r => r.json()).then(data => {
+      items = data.series || [];
+      document.getElementById("seriesCount").textContent = items.length;
+      document.getElementById("segCount").textContent = items.reduce((a, b) => a + (b.segment_count || 0), 0);
+      render();
+    }).catch(() => {});
+    document.getElementById("q").addEventListener("input", e => render(e.target.value));
+  </script>
+</body>
+</html>

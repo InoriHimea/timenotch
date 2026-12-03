@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Pure microkernel orchestrator, provenance arbiter, delivery policy pipeline, and dual-mode plugin host for TimeNotch.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\TimeNotch.Contracts\TimeNotch.Contracts.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.*" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.*" />
+  </ItemGroup>
+</Project>

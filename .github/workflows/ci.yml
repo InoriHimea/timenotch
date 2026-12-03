@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  dotnet:
+    name: .NET 10 Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore dependencies
+        run: dotnet restore TimeNotch.sln
+
+      - name: Build (Release)
+        run: dotnet build TimeNotch.sln -c Release --no-restore --nologo
+
+      - name: Run unit & integration tests
+        run: dotnet test TimeNotch.sln -c Release --no-build --nologo --verbosity normal
+
+  web:
+    name: Web Console Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.1.0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: pnpm --dir web typecheck
+
+      - name: Build static export
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: pnpm --dir web exec next build
+
+  docker-smoke:
+    name: Docker Build & Runtime Smoke Test
+    needs: [dotnet, web]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: timenotch:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run container runtime & healthcheck smoke test
+        run: |
+          set -euo pipefail
+          TMP_CFG="$(mktemp -d)"
+          trap 'docker rm -f timenotch-ci >/dev/null 2>&1 || true; rm -rf "$TMP_CFG"' EXIT
+
+          docker run -d --name timenotch-ci \
+            -p 127.0.0.1:5180:5180 \
+            -v "$TMP_CFG:/config" \
+            timenotch:ci
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5180/api/v1/system/overview >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://127.0.0.1:5180/api/v1/system/overview | grep -q '"dataStoreId":"datastore.sqlite"'
+          for route in "/" "/library" "/connections" "/registry" "/plugins"; do
+            code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:5180${route}")"
+            echo "GET ${route} -> ${code}"
+            test "$code" = "200"
+          done
+
+          docker exec timenotch-ci sh -c 'ffmpeg -version >/dev/null && fpcalc -version >/dev/null && which mount.cifs >/dev/null && which mount.nfs >/dev/null'
+          test -f "$TMP_CFG/.master.key"
+          test -f "$TMP_CFG/timenotch.db"

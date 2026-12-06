@@ -478,4 +478,138 @@ public sealed class RealtimeIngestAndScopedScanTests : IDisposable
         okWh.Request.Headers["X-TimeNotch-Secret"] = "wh-999";
         Assert.True(enabled.VerifyWebhookSecret(okWh.Request));
     }
+
+    [Fact]
+    public void SingleLineEdlWithoutDurationClassifiesOpAsIntroAndArbiterDeduplicatesCommercialOverlap()
+    {
+        var fileId = Guid.NewGuid();
+        // Exact Re:Zero S01E83 single-line OP EDL with fileDurationMs == 0 on initial pass
+        var parsed = TimeNotch.Analyzers.BuiltIn.Seeds.EdlSeedImporter.ParseEdlContent(
+            "92.802 173.329 2\n",
+            fileId,
+            fileDurationMs: 0,
+            new EdlImportOptions(),
+            "S01E83.edl");
+
+        Assert.Single(parsed);
+        Assert.Equal(SegmentKind.Intro, parsed[0].Kind);
+
+        // Even if a stale Commercial overlaps a stronger Intro, ProvenanceArbiter drops the shadowed Commercial
+        var file = new MediaFileItem
+        {
+            MediaFileId = fileId,
+            Title = "Good Loser",
+            StorageMountId = "m1",
+            RelativePath = "S01E83.mp4",
+            CanonicalPath = "/media/S01E83.mp4",
+            DurationMs = 1_470_032
+        };
+
+        var outcome = TimeNotch.Core.Arbitration.ProvenanceArbiter.ArbitrateForFile(
+            file,
+            existingSegments: [],
+            candidates:
+            [
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Intro,
+                    StartSeconds = 87.307,
+                    EndSeconds = 177.215,
+                    DurationMs = 1_470_032,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.LocalAnalysis, ProviderId = "analyzer.chromaprint", Confidence = 0.97 }
+                },
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Commercial,
+                    StartSeconds = 92.802,
+                    EndSeconds = 173.329,
+                    DurationMs = 1_470_032,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.ExternalSeed, ProviderId = "seed.edl", Confidence = 0.90 }
+                }
+            ],
+            tombstonedKinds: new HashSet<SegmentKind>());
+
+        Assert.Single(outcome.WinningSegments);
+        Assert.Equal(SegmentKind.Intro, outcome.WinningSegments[0].Kind);
+    }
+
+    [Fact]
+    public void CommunitySanityGuardrailsRejectMisplacedTimestampsAndReclassifyZeroSecondShortIntroToRecap()
+    {
+        var fileId = Guid.NewGuid();
+        var file = new MediaFileItem
+        {
+            MediaFileId = fileId,
+            Title = "Re:Zero Ep",
+            StorageMountId = "m1",
+            RelativePath = "ep.mp4",
+            CanonicalPath = "/media/ep.mp4",
+            DurationMs = 1_440_000 // 24:00
+        };
+
+        var outcome = TimeNotch.Core.Arbitration.ProvenanceArbiter.ArbitrateForFile(
+            file,
+            existingSegments: [],
+            candidates:
+            [
+                // Bogus second-half Intro (like S01E70 1151-1199s) -> must be rejected
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Intro,
+                    StartSeconds = 1151,
+                    EndSeconds = 1199,
+                    DurationMs = 1_440_000,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.ThirdPartyPlatform, ProviderId = "community.theintrodb", Confidence = 0.80 }
+                },
+                // Bogus first-half Credits (like S01E82 55-71s) -> must be rejected
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 55,
+                    EndSeconds = 71,
+                    DurationMs = 1_440_000,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.ThirdPartyPlatform, ProviderId = "community.theintrodb", Confidence = 0.80 }
+                },
+                // Oversized 166s 00:00 third-party Intro (like S01E67) -> must be rejected
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Intro,
+                    StartSeconds = 0,
+                    EndSeconds = 166,
+                    DurationMs = 1_440_000,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.ThirdPartyPlatform, ProviderId = "community.theintrodb", Confidence = 0.80 }
+                },
+                // Short 52s 00:00 third-party "Intro" (like S01E76 Recap) -> reclassified to Recap!
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Intro,
+                    StartSeconds = 0,
+                    EndSeconds = 52,
+                    DurationMs = 1_440_000,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.ThirdPartyPlatform, ProviderId = "community.theintrodb", Confidence = 0.80 }
+                },
+                // Valid late Credits -> kept!
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1335,
+                    EndSeconds = 1425,
+                    DurationMs = 1_440_000,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.ThirdPartyPlatform, ProviderId = "community.theintrodb", Confidence = 0.80 }
+                }
+            ],
+            tombstonedKinds: new HashSet<SegmentKind>());
+
+        Assert.Equal(2, outcome.WinningSegments.Count);
+        Assert.Contains(outcome.WinningSegments, s => s.Kind == SegmentKind.Recap && s.StartSeconds == 0 && s.EndSeconds == 52);
+        Assert.Contains(outcome.WinningSegments, s => s.Kind == SegmentKind.Credits && s.StartSeconds == 1335);
+        Assert.DoesNotContain(outcome.WinningSegments, s => s.Kind == SegmentKind.Intro);
+    }
 }

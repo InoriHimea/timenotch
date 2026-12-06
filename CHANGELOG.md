@@ -2,6 +2,22 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.0.1] - 2026-12-07
+
+Real-world production accuracy patch based on first Unraid deployment testing.
+
+### Fixed
+
+- **Single-line `.edl` OP misclassified as `Commercial (AD)`**:
+  - `EdlSeedImporter` now probes actual media duration via `FFmpegMediaProbeService` (and persists `DurationMs`) whenever `file.DurationMs <= 0` on initial pass, instead of fabricating duration from `maxEnd + 5s`.
+  - Hardened unknown-duration `.edl` classification so early single-line OP markers (`< 8m`) always classify as `Intro` rather than mid-roll `Commercial`.
+- **Cross-kind overlap deduplication in `ProvenanceArbiter`**:
+  - Automatically drops lower-priority automated `Commercial` (or shadowed third-party) segments that overlap `>= 50%` with a winning `Intro`, `Credits`, `Recap`, or `Preview` segment, and prunes stale shadowed auto rows from the store.
+- **Community source (`TheIntroDB` / `IntroDB` / `AniSkip`) sanity guardrails**:
+  - Rejects physically misplaced third-party segments (second-half `Intro`, first-half `Credits`, oversized `> 135s` cold-open blobs, and `< 35s` mid-scene noise).
+  - Reclassifies uncorroborated `< 65s` third-party segments starting at `00:00` from `Intro` to `Recap` so episode recaps do not falsely masquerade as anime OPs.
+  - Added native `recap` and `preview` array parsing for `TheIntroDB` v4 responses.
+
 ## [1.0.0] - 2026-12-07
 
 First full-featured, production-ready release of **TimeNotch** (Standalone Media Timeline Sync Hub).

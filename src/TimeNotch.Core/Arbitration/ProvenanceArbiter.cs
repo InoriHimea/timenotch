@@ -26,14 +26,34 @@ public static class ProvenanceArbiter
         var winners = new List<CanonicalSegment>();
         var blockedByTombstone = new List<SegmentKind>();
         var protectedByManual = new List<SegmentKind>();
+        var fileDurSec = file.DurationMs / 1000.0;
 
-        foreach (var group in candidates.GroupBy(c => c.Kind))
+        // Normalize & filter automated/third-party candidates with domain sanity guardrails
+        // (ManualUser candidates are NEVER filtered or reclassified).
+        var sanitizedCandidates = new List<SegmentCandidate>(candidates.Count);
+        foreach (var cand in candidates)
+        {
+            if (cand.EndSeconds <= cand.StartSeconds || (cand.EndSeconds - cand.StartSeconds) < 1.0)
+            {
+                continue;
+            }
+
+            if (!DurationVariantMatcher.IsMatch(file.DurationMs, cand.DurationMs, durationToleranceMs))
+            {
+                continue;
+            }
+
+            var normalized = ApplyDomainSanityGuardrails(cand, fileDurSec);
+            if (normalized is not null)
+            {
+                sanitizedCandidates.Add(normalized);
+            }
+        }
+
+        foreach (var group in sanitizedCandidates.GroupBy(c => c.Kind))
         {
             var kind = group.Key;
-            var validCandidates = group
-                .Where(c => c.EndSeconds > c.StartSeconds && (c.EndSeconds - c.StartSeconds) >= 1.0)
-                .Where(c => DurationVariantMatcher.IsMatch(file.DurationMs, c.DurationMs, durationToleranceMs))
-                .ToList();
+            var validCandidates = group.ToList();
 
             if (validCandidates.Count == 0)
             {
@@ -100,10 +120,143 @@ public static class ProvenanceArbiter
             }
         }
 
+        // Cross-kind overlap deduplication: drop lower-priority automated Commercial/Recap/ThirdParty
+        // segments that heavily overlap (>= 50%) a stronger Intro/Credits segment.
+        winners = DeduplicateCrossKindOverlaps(winners);
+
         return new ArbitrationOutcome(
             [.. winners.OrderBy(w => w.StartSeconds)],
             blockedByTombstone,
             protectedByManual);
+    }
+
+    private static SegmentCandidate? ApplyDomainSanityGuardrails(SegmentCandidate candidate, double fileDurSec)
+    {
+        if (candidate.Provenance.OriginKind == SegmentOriginKind.ManualUser)
+        {
+            return candidate;
+        }
+
+        var span = candidate.EndSeconds - candidate.StartSeconds;
+        var isThirdParty = candidate.Provenance.OriginKind == SegmentOriginKind.ThirdPartyPlatform;
+
+        if (fileDurSec >= 300.0)
+        {
+            if (candidate.Kind == SegmentKind.Intro)
+            {
+                // Intro cannot sit in the second half of an episode
+                if (candidate.StartSeconds > fileDurSec * 0.50 || candidate.EndSeconds > fileDurSec * 0.58)
+                {
+                    return null;
+                }
+
+                if (isThirdParty)
+                {
+                    // Guard against noisy crowdsourced TheIntroDB blobs (e.g. 0:00–2:46 cold open + recap)
+                    // or tiny false blips (e.g. 26s mid-scene blip)
+                    if (span > 135.0 || span < 20.0)
+                    {
+                        return null;
+                    }
+
+                    // A < 65s uncorroborated third-party "Intro" starting right at 00:00 is almost always a
+                    // Recap / cold-open summary (standard TV anime OPs are ~85–95s). Reclassify to Recap so
+                    // it does not falsely masquerade as Intro.
+                    if (candidate.StartSeconds <= 2.0 && span < 65.0)
+                    {
+                        return candidate with { Kind = SegmentKind.Recap };
+                    }
+
+                    // Non-00:00 third-party Intro shorter than 35s is almost always a misaligned/noisy entry
+                    if (candidate.StartSeconds > 2.0 && span < 35.0)
+                    {
+                        return null;
+                    }
+                }
+            }
+            else if (candidate.Kind == SegmentKind.Credits)
+            {
+                // Credits cannot sit in the first half of an episode
+                if (candidate.StartSeconds < fileDurSec * 0.55)
+                {
+                    return null;
+                }
+
+                if (isThirdParty && (span < 15.0 || span > 240.0))
+                {
+                    return null;
+                }
+            }
+        }
+
+        return candidate;
+    }
+
+    private static List<CanonicalSegment> DeduplicateCrossKindOverlaps(List<CanonicalSegment> winners)
+    {
+        if (winners.Count <= 1)
+        {
+            return winners;
+        }
+
+        var dropIndices = new HashSet<int>();
+        for (var i = 0; i < winners.Count; i++)
+        {
+            var a = winners[i];
+            if (a.Provenance.OriginKind == SegmentOriginKind.ManualUser)
+            {
+                continue;
+            }
+
+            for (var j = 0; j < winners.Count; j++)
+            {
+                if (i == j || dropIndices.Contains(j)) continue;
+                var b = winners[j];
+
+                var overlap = Math.Min(a.EndSeconds, b.EndSeconds) - Math.Max(a.StartSeconds, b.StartSeconds);
+                if (overlap <= 0) continue;
+
+                var aLen = Math.Max(1e-6, a.EndSeconds - a.StartSeconds);
+                var overlapRatio = overlap / aLen;
+
+                // Automated Commercial heavily overlapping an Intro / Credits / Recap / Preview is almost always
+                // a misclassified duplicate (e.g. single-line .edl parsed without duration).
+                if (a.Kind == SegmentKind.Commercial &&
+                    b.Kind is SegmentKind.Intro or SegmentKind.Credits or SegmentKind.Recap or SegmentKind.Preview &&
+                    overlapRatio >= 0.50)
+                {
+                    dropIndices.Add(i);
+                    break;
+                }
+
+                // Third-party Recap/Intro overlapping a stronger Intro/Credits on the same span
+                if (a.Provenance.OriginKind == SegmentOriginKind.ThirdPartyPlatform &&
+                    b.Kind is SegmentKind.Intro or SegmentKind.Credits &&
+                    overlapRatio >= 0.60 &&
+                    ((int)b.Provenance.OriginKind > (int)a.Provenance.OriginKind ||
+                     b.Provenance.Confidence > a.Provenance.Confidence))
+                {
+                    dropIndices.Add(i);
+                    break;
+                }
+            }
+        }
+
+        if (dropIndices.Count == 0)
+        {
+            return winners;
+        }
+
+        var filtered = new List<CanonicalSegment>(winners.Count - dropIndices.Count);
+        for (var i = 0; i < winners.Count; i++)
+        {
+            if (!dropIndices.Contains(i))
+            {
+                filtered.Add(winners[i]);
+            }
+        }
+
+        return filtered;
     }
 
     private static int GetProviderSubPriority(string providerId)

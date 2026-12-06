@@ -48,6 +48,6 @@ public sealed class BuiltInAnalyzersPlugin(
         registrar.RegisterCommunitySource(new TheIntroDbCommunitySource(factory));
         registrar.RegisterCommunitySource(new AniSkipCommunitySource(factory));
 
-        registrar.RegisterSeedImporter(new EdlSeedImporter());
+        registrar.RegisterSeedImporter(new EdlSeedImporter(ffmpeg, dataStore));
     }
 }

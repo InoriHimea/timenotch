@@ -873,6 +873,16 @@ public sealed class TimeNotchEngine(
                     tombstonedKinds,
                     registryConfig.DurationToleranceMs);
 
+                var winningKinds = outcome.WinningSegments.Select(w => w.Kind).ToHashSet();
+                foreach (var priorSeg in existingByFile[latestFile.MediaFileId])
+                {
+                    if (priorSeg.Provenance.OriginKind != SegmentOriginKind.ManualUser &&
+                        !winningKinds.Contains(priorSeg.Kind))
+                    {
+                        await dataStore.Segments.DeleteCanonicalSegmentAsync(latestFile.MediaFileId, priorSeg.Kind, ct);
+                    }
+                }
+
                 foreach (var winner in outcome.WinningSegments)
                 {
                     if (winner.Provenance.VerificationState == SegmentVerificationState.Conflicted)
@@ -1225,6 +1235,16 @@ public sealed class TimeNotchEngine(
                         normalized,
                         tombstones,
                         regConfig.DurationToleranceMs);
+
+                    var winningKinds = outcome.WinningSegments.Select(w => w.Kind).ToHashSet();
+                    foreach (var priorSeg in existing)
+                    {
+                        if (priorSeg.Provenance.OriginKind != SegmentOriginKind.ManualUser &&
+                            !winningKinds.Contains(priorSeg.Kind))
+                        {
+                            await dataStore.Segments.DeleteCanonicalSegmentAsync(file.MediaFileId, priorSeg.Kind, ct);
+                        }
+                    }
 
                     foreach (var winner in outcome.WinningSegments)
                     {

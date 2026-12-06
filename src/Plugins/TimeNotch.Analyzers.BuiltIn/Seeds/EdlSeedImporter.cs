@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 InoriHimea and contributors
 
 using System.Globalization;
+using TimeNotch.Analyzers.BuiltIn.FFmpeg;
 using TimeNotch.Contracts.Models;
 using TimeNotch.Contracts.Spi;
 
@@ -11,8 +12,15 @@ namespace TimeNotch.Analyzers.BuiltIn.Seeds;
 /// Imports existing MPlayer/Kodi sidecar .edl files with inverse-offset normalization and
 /// automatic restoration of historical 'duration - 5s' tail-buffer truncations.
 /// </summary>
-public sealed class EdlSeedImporter : ISeedImporter
+public sealed class EdlSeedImporter(
+    FFmpegMediaProbeService? ffmpeg = null,
+    IDataStoreProvider? dataStore = null) : ISeedImporter
 {
+    public EdlSeedImporter()
+        : this(null, null)
+    {
+    }
+
     public string PluginId => "seed.edl";
 
     public async Task<IReadOnlyList<SegmentCandidate>> ImportForFileAsync(
@@ -26,8 +34,29 @@ public sealed class EdlSeedImporter : ISeedImporter
             return [];
         }
 
+        var effectiveDurationMs = file.DurationMs;
+        if (effectiveDurationMs <= 0 && ffmpeg is not null && File.Exists(file.CanonicalPath))
+        {
+            try
+            {
+                var probe = await ffmpeg.ProbeDurationAndChaptersAsync(file.CanonicalPath, ct);
+                if (probe is { DurationMs: > 0 })
+                {
+                    effectiveDurationMs = probe.DurationMs;
+                    if (dataStore is not null)
+                    {
+                        await dataStore.MediaCatalog.UpsertMediaFileAsync(file with { DurationMs = effectiveDurationMs }, ct);
+                    }
+                }
+            }
+            catch
+            {
+                // Fallback to unknown-duration heuristic classification below
+            }
+        }
+
         var content = await File.ReadAllTextAsync(edlPath, ct);
-        return ParseEdlContent(content, file.MediaFileId, file.DurationMs, options, Path.GetFileName(edlPath));
+        return ParseEdlContent(content, file.MediaFileId, effectiveDurationMs, options, Path.GetFileName(edlPath));
     }
 
     public static IReadOnlyList<SegmentCandidate> ParseEdlContent(
@@ -74,16 +103,17 @@ public sealed class EdlSeedImporter : ISeedImporter
         }
 
         rawEntries.Sort((a, b) => a.Start.CompareTo(b.Start));
-        var fileDurationSec = fileDurationMs > 0
+        var hasKnownDuration = fileDurationMs > 0;
+        var fileDurationSec = hasKnownDuration
             ? fileDurationMs / 1000.0
-            : rawEntries.Max(e => e.End) + 5.0;
+            : Math.Max(rawEntries.Max(e => e.End) + 5.0, 1440.0);
 
         var results = new List<SegmentCandidate>(rawEntries.Count);
 
         for (var idx = 0; idx < rawEntries.Count; idx++)
         {
             var (rawStart, rawEnd, _) = rawEntries[idx];
-            var kind = ClassifyEdlRange(rawStart, rawEnd, idx, rawEntries, fileDurationSec);
+            var kind = ClassifyEdlRange(rawStart, rawEnd, idx, rawEntries, fileDurationSec, hasKnownDuration);
 
             var normStart = rawStart;
             var normEnd = rawEnd;
@@ -153,8 +183,36 @@ public sealed class EdlSeedImporter : ISeedImporter
         double end,
         int index,
         List<(double Start, double End, int Action)> all,
-        double durationSec)
+        double durationSec,
+        bool hasKnownDuration)
     {
+        // When real video duration is unknown (fileDurationMs == 0), never fabricate a tiny duration from
+        // a single OP entry (e.g. 92.8–173.3s -> 178s) and misclassify it as mid-roll Commercial.
+        if (!hasKnownDuration)
+        {
+            if (index == 0 && start <= 5.0 && all.Count >= 2 && all[1].Start < 480.0)
+            {
+                return SegmentKind.Recap;
+            }
+
+            if (start < 480.0 && end < 660.0)
+            {
+                return SegmentKind.Intro;
+            }
+
+            if (index > 0 && all[index - 1].Start >= 900.0 && (end - start) <= 60.0)
+            {
+                return SegmentKind.Preview;
+            }
+
+            if (start >= 900.0)
+            {
+                return SegmentKind.Credits;
+            }
+
+            return SegmentKind.Commercial;
+        }
+
         // Early segment followed by another early segment -> first is Recap, second is Intro
         if (index == 0 && start <= 5.0 && all.Count >= 2 && all[1].Start < durationSec * 0.40)
         {

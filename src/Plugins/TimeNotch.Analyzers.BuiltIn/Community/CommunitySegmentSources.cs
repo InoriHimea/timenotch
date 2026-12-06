@@ -218,6 +218,8 @@ public sealed class TheIntroDbCommunitySource(Func<HttpClient> httpClientFactory
             var output = new List<SegmentCandidate>();
             ReadTheIntroDbArray(doc.RootElement, "intro", SegmentKind.Intro, file, refDurMs, output);
             ReadTheIntroDbArray(doc.RootElement, "credits", SegmentKind.Credits, file, refDurMs, output);
+            ReadTheIntroDbArray(doc.RootElement, "recap", SegmentKind.Recap, file, refDurMs, output);
+            ReadTheIntroDbArray(doc.RootElement, "preview", SegmentKind.Preview, file, refDurMs, output);
             if (output.Count > 0)
             {
                 return output;
@@ -243,21 +245,26 @@ public sealed class TheIntroDbCommunitySource(Func<HttpClient> httpClientFactory
         var fileDurSec = (file.DurationMs > 0 ? file.DurationMs : refDurMs) / 1000.0;
         foreach (var item in arr.EnumerateArray())
         {
-            var startMs = item.TryGetProperty("start_ms", out var s) && s.ValueKind == JsonValueKind.Number
-                ? s.GetDouble()
-                : 0.0;
-            var endMs = item.TryGetProperty("end_ms", out var e) && e.ValueKind == JsonValueKind.Number
-                ? e.GetDouble()
-                : fileDurSec * 1000.0;
+            var hasStart = item.TryGetProperty("start_ms", out var s) && s.ValueKind == JsonValueKind.Number;
+            var hasEnd = item.TryGetProperty("end_ms", out var e) && e.ValueKind == JsonValueKind.Number;
+            if (!hasStart && !hasEnd)
+            {
+                continue;
+            }
 
-            if (endMs > startMs && endMs > 0)
+            var startMs = hasStart ? s.GetDouble() : 0.0;
+            var endMs = hasEnd ? e.GetDouble() : fileDurSec * 1000.0;
+            var startSec = startMs / 1000.0;
+            var endSec = endMs / 1000.0;
+
+            if (endSec > startSec && endSec > 0 && (fileDurSec <= 0 || endSec <= fileDurSec + 5.0))
             {
                 output.Add(new SegmentCandidate
                 {
                     MediaFileId = file.MediaFileId,
                     Kind = kind,
-                    StartSeconds = startMs / 1000.0,
-                    EndSeconds = endMs / 1000.0,
+                    StartSeconds = startSec,
+                    EndSeconds = endSec,
                     DurationMs = refDurMs,
                     Provenance = new SegmentProvenance
                     {

@@ -10,6 +10,30 @@ public sealed record PathPrefixMapping
     public required string TargetPrefix { get; init; }
 }
 
+public enum MountWatchMode
+{
+    Auto,
+    FileSystemWatcher,
+    Polling
+}
+
+public enum ScanScopeKind
+{
+    AllMounts,
+    Mount,
+    Series,
+    Season,
+    File,
+    PathPrefix
+}
+
+public enum ScanExecutionMode
+{
+    Incremental,
+    RebuildAuto,
+    RebuildAll
+}
+
 public sealed record StorageMountConfig
 {
     public string MountId { get; init; } = Guid.NewGuid().ToString("N")[..12];
@@ -21,6 +45,26 @@ public sealed record StorageMountConfig
     public bool ReadOnly { get; init; }
     public bool Enabled { get; init; } = true;
     public List<PathPrefixMapping> PathMappings { get; init; } = [];
+    public bool WatchEnabled { get; init; } = true;
+    public MountWatchMode WatchMode { get; init; } = MountWatchMode.Auto;
+    public int PollingIntervalSeconds { get; init; } = 60;
+    public int IngestQuietPeriodSeconds { get; init; } = 15;
+}
+
+public sealed record ScanScopeRequest
+{
+    public ScanScopeKind Scope { get; init; } = ScanScopeKind.AllMounts;
+    public ScanExecutionMode Mode { get; init; } = ScanExecutionMode.Incremental;
+    public string? MountId { get; init; }
+    public Guid? SeriesId { get; init; }
+    public int? SeasonNumber { get; init; }
+    public Guid? MediaFileId { get; init; }
+    public string? PathPrefix { get; init; }
+    public bool ImportEdlSeeds { get; init; } = true;
+    public bool QueryCommunity { get; init; } = true;
+    public bool ProjectAfterScan { get; init; } = true;
+    public bool PreserveManualSegments { get; init; } = true;
+    public EdlImportOptions? EdlOptions { get; init; }
 }
 
 public sealed record ConnectorDeliveryPolicy
@@ -89,13 +133,18 @@ public sealed record ProjectionJournalEntry
 
 public sealed record RegistrySyncConfig
 {
+    public const string DefaultRepositoryOwner = "InoriHimea";
+    public const string DefaultRepositoryName = "timenotch-registry";
+    public const string DefaultBranch = "main";
+    public const string DefaultPagesBaseUrl = "https://inorihimea.github.io/timenotch-registry";
+
     public string ProviderPluginId { get; init; } = "registry.github";
-    public string RepositoryOwner { get; init; } = "";
-    public string RepositoryName { get; init; } = "timenotch-registry";
-    public string Branch { get; init; } = "main";
-    public string? PagesBaseUrl { get; init; }
+    public string RepositoryOwner { get; init; } = DefaultRepositoryOwner;
+    public string RepositoryName { get; init; } = DefaultRepositoryName;
+    public string Branch { get; init; } = DefaultBranch;
+    public string? PagesBaseUrl { get; init; } = DefaultPagesBaseUrl;
     public string? EncryptedAccessToken { get; init; }
-    public bool Enabled { get; init; } = false;
+    public bool Enabled { get; init; } = true;
     public bool AutoPullBeforeLocalAnalysis { get; init; } = true;
     public bool AutoPushBatch { get; init; } = false;
     public HashSet<SegmentOriginKind> AllowedPushOrigins { get; init; } =
@@ -123,6 +172,7 @@ public sealed record EdlImportOptions
 public enum BackgroundJobKind
 {
     ScanAndAnalyze,
+    RealtimeIngest,
     PullConnectorSeeds,
     ProjectAll,
     RegistryPush

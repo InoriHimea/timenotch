@@ -20,8 +20,25 @@ services:
       TIMENOTCH_DATASTORE: sqlite
       # TIMENOTCH_POSTGRES_CONNECTION: "Host=192.168.1.10;Port=5432;Database=timenotch;Username=timenotch;Password=change-me"
       # TIMENOTCH_POSTGRES_SCHEMA: "timenotch"
+      # Built-in open-source Git Central Registry (default: InoriHimea/timenotch-registry -> https://inorihimea.github.io/timenotch-registry)
+      # Zero configuration required for read-only backfill; override via env vars below only when self-hosting or pushing back:
+      # TIMENOTCH_REGISTRY_ENABLED: "true"
+      # TIMENOTCH_REGISTRY_REPO: "InoriHimea/timenotch-registry"
+      # TIMENOTCH_REGISTRY_BRANCH: "main"
+      # TIMENOTCH_REGISTRY_PAGES_URL: "https://inorihimea.github.io/timenotch-registry"
+      # TIMENOTCH_REGISTRY_TOKEN: "github_pat_..."
+      # TIMENOTCH_REGISTRY_AUTO_PULL: "true"
+      # TIMENOTCH_REGISTRY_AUTO_PUSH: "false"
       # Scheduled Git Central Registry auto-push interval in minutes (minimum 5, default 360 = 6h; zero-diff skipped)
       TIMENOTCH_REGISTRY_SYNC_INTERVAL_MINUTES: "360"
+      # Optional: safety-net incremental sweep interval in minutes (default 0 = disabled; newly landed files are processed immediately via watcher/webhook)
+      # TIMENOTCH_INCREMENTAL_SWEEP_MINUTES: "0"
+      # Optional: TMDB API Key / Bearer Token for high-res TV/Movie/Anime poster & backdrop fetching (TVMaze/AniList/Bangumi work without key)
+      # TIMENOTCH_TMDB_API_KEY: ""
+      # Optional: enable zero-friction authentication (all disabled by default for LAN use)
+      # TIMENOTCH_ADMIN_PASSWORD: ""
+      # TIMENOTCH_API_KEY: ""
+      # TIMENOTCH_WEBHOOK_SECRET: ""
       # Optional: explicit master key for AES-GCM credential encryption (otherwise auto-generated in /config/.master.key)
       # TIMENOTCH_MASTER_KEY: "change-me-to-a-long-random-passphrase"
       # Optional: HTTP proxy for AniSkip / TheIntroDB / IntroDB / ARM / GitHub API
@@ -48,7 +65,7 @@ services:
         max-size: "20m"
         max-file: "3"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5180/api/v1/system/overview"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5180/healthz"]
       interval: 30s
       timeout: 5s
       retries: 3

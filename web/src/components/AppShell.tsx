@@ -1,20 +1,24 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
   Check,
   Film,
+  FolderSearch,
   GitBranch,
   History,
   Link2,
+  Lock,
+  LogOut,
   Moon,
   Palette,
-  Play,
   Puzzle,
+  Radio,
   RefreshCw,
+  Search,
   Sparkles,
   Square,
   Sun,
@@ -22,47 +26,47 @@ import {
 } from "lucide-react";
 import {
   apiFetch,
+  AUTH_REQUIRED_EVENT,
+  AuthStatusDto,
   BackgroundJobSnapshot,
+  IngestStatusSnapshotDto,
   JOB_STARTED_EVENT,
+  OPEN_SCOPED_SCAN_EVENT,
   OverviewResponse,
-  SCAN_COMPLETED_EVENT
+  SCAN_COMPLETED_EVENT,
+  ScanTriggerRequest
 } from "@/lib/api";
 import { ACCENT_PRESETS, useTheme } from "@/components/ThemeProvider";
+import { useToast } from "@/components/ToastProvider";
+import { ScopedScanModal } from "@/components/ScopedScanModal";
 
 const NAV_ITEMS = [
-  { href: "/", label: "总览中枢", short: "总览", icon: Activity },
-  { href: "/library/", label: "剧集与精修", short: "精修台", icon: Film },
+  { href: "/", label: "总览", short: "总览", icon: Activity },
+  { href: "/library/", label: "剧集库", short: "剧集库", icon: Film },
   { href: "/connections/", label: "连接与策略", short: "连接器", icon: Link2 },
-  { href: "/registry/", label: "Git 中央库", short: "中央库", icon: GitBranch },
-  { href: "/plugins/", label: "插件与声明", short: "插件", icon: Puzzle }
+  { href: "/registry/", label: "中央库", short: "中央库", icon: GitBranch },
+  { href: "/plugins/", label: "插件", short: "插件", icon: Puzzle }
 ];
 
 function TimeNotchMark() {
   return (
     <div
-      className="w-9 h-9 rounded-[11px] flex items-center justify-center relative shrink-0"
+      className="w-8 h-8 rounded-[9px] flex items-center justify-center relative shrink-0 transition-transform duration-200 group-hover:scale-105"
       style={{
-        backgroundImage: "linear-gradient(135deg, var(--tn-accent-soft), var(--tn-accent-soft-2))",
-        border: "1px solid color-mix(in srgb, var(--tn-accent) 48%, transparent)",
-        boxShadow: "0 0 20px -6px var(--tn-accent-glow)"
+        backgroundColor: "var(--accent-soft)",
+        border: "1px solid color-mix(in srgb, var(--accent) 32%, transparent)"
       }}
     >
-      <svg width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-        <defs>
-          <linearGradient id="tnGrad" x1="4" y1="6" x2="28" y2="26" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--tn-accent)" />
-            <stop offset="100%" stopColor="var(--tn-accent-2)" />
-          </linearGradient>
-        </defs>
+      <svg width="20" height="20" viewBox="0 0 32 32" fill="none" aria-hidden="true">
         <path
           d="M4 16H10.5L13.8 9.5L18.2 22.5L21.5 16H28"
-          stroke="url(#tnGrad)"
+          stroke="var(--accent)"
           strokeWidth="2.8"
           strokeLinecap="round"
           strokeLinejoin="round"
         />
-        <circle cx="13.8" cy="9.5" r="2.2" fill="var(--tn-accent)" />
-        <circle cx="18.2" cy="22.5" r="2.2" fill="var(--tn-accent-2)" />
+        <circle cx="13.8" cy="9.5" r="2.2" fill="var(--accent)" />
+        <circle cx="18.2" cy="22.5" r="2.2" fill="var(--accent)" />
       </svg>
     </div>
   );
@@ -70,16 +74,66 @@ function TimeNotchMark() {
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
   const { mode, accent, preset, setMode, setAccent } = useTheme();
+  const { pushToast } = useToast();
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [ingestStatus, setIngestStatus] = useState<IngestStatusSnapshotDto | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatusDto | null>(null);
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loggingIn, setLoggingIn] = useState(false);
+  const [scanModalOpen, setScanModalOpen] = useState(false);
+  const [scanModalPreset, setScanModalPreset] = useState<Partial<ScanTriggerRequest> | undefined>(undefined);
   const [activeJob, setActiveJob] = useState<BackgroundJobSnapshot | null>(null);
-  const [launching, setLaunching] = useState(false);
   const [banner, setBanner] = useState<{ tone: "ok" | "warn" | "error"; text: string; warnings?: string[] } | null>(null);
   const [themeOpen, setThemeOpen] = useState(false);
   const [jobsOpen, setJobsOpen] = useState(false);
   const [recentJobs, setRecentJobs] = useState<BackgroundJobSnapshot[]>([]);
+  const [scrolled, setScrolled] = useState(false);
+  const [globalSearch, setGlobalSearch] = useState("");
+  const globalSearchRef = useRef<HTMLInputElement | null>(null);
+
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const jobsPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  // GPU-composited sliding nav pill indicator
+  const navRef = useRef<HTMLElement | null>(null);
+  const navLinkRefs = useRef<Record<string, HTMLAnchorElement | null>>({});
+  const [navClip, setNavClip] = useState<string>("inset(0 100% 0 0 round 8px)");
+  const [navReady, setNavReady] = useState(false);
+
+  const activeNavHref =
+    NAV_ITEMS.find((item) =>
+      item.href === "/" ? pathname === "/" : pathname.startsWith(item.href.replace(/\/$/, ""))
+    )?.href ?? "/";
+
+  const measureNav = useCallback(() => {
+    const nav = navRef.current;
+    const activeEl = navLinkRefs.current[activeNavHref];
+    if (!nav || !activeEl) return;
+    const cRect = nav.getBoundingClientRect();
+    const aRect = activeEl.getBoundingClientRect();
+    if (cRect.width === 0) return;
+    const innerLeft = Math.max(0, aRect.left - cRect.left - 3);
+    const innerRight = Math.max(0, cRect.right - aRect.right - 3);
+    setNavClip(`inset(0px ${innerRight.toFixed(1)}px 0px ${innerLeft.toFixed(1)}px round 8px)`);
+    setNavReady(true);
+  }, [activeNavHref]);
+
+  useLayoutEffect(() => {
+    measureNav();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measureNav) : null;
+    if (ro && navRef.current) ro.observe(navRef.current);
+    return () => ro?.disconnect();
+  }, [measureNav]);
+
+  useEffect(() => {
+    const onScroll = () => setScrolled(window.scrollY > 8);
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
 
   const refreshOverview = useCallback(() => {
     apiFetch<OverviewResponse>("/system/overview")
@@ -90,13 +144,38 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         }
       })
       .catch(() => {});
+    apiFetch<IngestStatusSnapshotDto>("/ingest/status")
+      .then((st) => setIngestStatus(st))
+      .catch(() => {});
+  }, []);
+
+  const checkAuth = useCallback(() => {
+    apiFetch<AuthStatusDto>("/auth/status")
+      .then((st) => setAuthStatus(st))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
-    refreshOverview();
-  }, [pathname, refreshOverview]);
+    checkAuth();
+    const onAuthReq = () => checkAuth();
+    const onOpenScan = (ev: Event) => {
+      const custom = ev as CustomEvent<Partial<ScanTriggerRequest> | undefined>;
+      setScanModalPreset(custom.detail ?? {});
+      setScanModalOpen(true);
+    };
+    window.addEventListener(AUTH_REQUIRED_EVENT, onAuthReq);
+    window.addEventListener(OPEN_SCOPED_SCAN_EVENT, onOpenScan);
+    return () => {
+      window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthReq);
+      window.removeEventListener(OPEN_SCOPED_SCAN_EVENT, onOpenScan);
+    };
+  }, [checkAuth]);
 
-  // Listen for jobs triggered by any subpage (Pull Seeds, Project All, etc.)
+  useEffect(() => {
+    if (authStatus && authStatus.authRequired && !authStatus.authenticated) return;
+    refreshOverview();
+  }, [pathname, refreshOverview, authStatus]);
+
   useEffect(() => {
     const onJobStarted = (ev: Event) => {
       const custom = ev as CustomEvent<BackgroundJobSnapshot>;
@@ -109,7 +188,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener(JOB_STARTED_EVENT, onJobStarted);
   }, []);
 
-  // Poll active background job until terminal state
   const activeJobId = activeJob?.jobId;
   const activeJobRunning = activeJob?.status === "Queued" || activeJob?.status === "Running";
 
@@ -124,16 +202,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         if (latest.status !== "Queued" && latest.status !== "Running") {
           window.clearInterval(timer);
           const warnings = latest.warnings ?? [];
-          setBanner({
-            tone:
-              latest.status === "Failed"
-                ? "error"
-                : latest.status === "Cancelled" || warnings.length > 0
-                  ? "warn"
-                  : "ok",
-            text: `${latest.label}：${latest.message ?? latest.phase}`,
-            warnings
-          });
+          const tone =
+            latest.status === "Failed"
+              ? "error"
+              : latest.status === "Cancelled" || warnings.length > 0
+                ? "warn"
+                : "ok";
+          const summaryText = `${latest.label}：${latest.message ?? latest.phase}`;
+          setBanner({ tone, text: summaryText, warnings });
+          pushToast(summaryText, tone, 3600);
           setActiveJob(null);
           refreshOverview();
           window.dispatchEvent(new CustomEvent(SCAN_COMPLETED_EVENT, { detail: latest }));
@@ -147,7 +224,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [activeJobId, activeJobRunning, refreshOverview]);
+  }, [activeJobId, activeJobRunning, refreshOverview, pushToast]);
 
   useEffect(() => {
     function handleOutside(e: MouseEvent) {
@@ -158,15 +235,43 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         setJobsOpen(false);
       }
     }
+    function handleEsc(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setThemeOpen(false);
+        setJobsOpen(false);
+      }
+    }
     if (themeOpen || jobsOpen) {
       document.addEventListener("mousedown", handleOutside);
-      return () => document.removeEventListener("mousedown", handleOutside);
+      document.addEventListener("keydown", handleEsc);
+      return () => {
+        document.removeEventListener("mousedown", handleOutside);
+        document.removeEventListener("keydown", handleEsc);
+      };
     }
   }, [themeOpen, jobsOpen]);
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (pathname.startsWith("/library")) return; // Library page manages its own "/" focus
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (globalSearchRef.current) {
+        e.preventDefault();
+        globalSearchRef.current.focus();
+      }
+    };
+    window.addEventListener("keydown", onGlobalKey);
+    return () => window.removeEventListener("keydown", onGlobalKey);
+  }, [pathname]);
 
   const loadRecentJobs = useCallback(() => {
     apiFetch<BackgroundJobSnapshot[]>("/jobs?limit=20")
       .then((list) => setRecentJobs(list))
+      .catch(() => {});
+    apiFetch<IngestStatusSnapshotDto>("/ingest/status")
+      .then((st) => setIngestStatus(st))
       .catch(() => {});
   }, []);
 
@@ -177,23 +282,31 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return () => window.clearInterval(timer);
   }, [jobsOpen, loadRecentJobs]);
 
-  async function triggerGlobalScan() {
-    setLaunching(true);
-    setBanner(null);
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setLoggingIn(true);
+    setLoginError(null);
     try {
-      const job = await apiFetch<BackgroundJobSnapshot>("/jobs/scan", {
+      await apiFetch("/auth/login", {
         method: "POST",
-        body: JSON.stringify({})
+        body: JSON.stringify({ password: loginPassword })
       });
-      setActiveJob(job);
-    } catch (e) {
-      setBanner({
-        tone: "error",
-        text: `启动扫描任务失败：${e instanceof Error ? e.message : "请先配置存储挂载路径"}`
-      });
+      setLoginPassword("");
+      checkAuth();
+      refreshOverview();
+      pushToast("登录成功", "ok");
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : "密码验证失败");
     } finally {
-      setLaunching(false);
+      setLoggingIn(false);
     }
+  }
+
+  async function handleLogout() {
+    await apiFetch("/auth/logout", { method: "POST" }).catch(() => {});
+    setThemeOpen(false);
+    checkAuth();
+    pushToast("已退出登录", "info");
   }
 
   async function cancelJobById(jobId: string) {
@@ -212,84 +325,125 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen flex flex-col pb-24 lg:pb-0 overflow-x-clip">
-      {/* Top Cyber Telemetry Strip */}
-      <div
-        className="h-[32px] px-5 flex items-center justify-between text-[11px] font-mono-tech backdrop-blur-md"
-        style={{
-          backgroundColor: "var(--tn-bg-elevated)",
-          borderBottom: "1px solid var(--tn-border)",
-          color: "var(--tn-text-muted)"
-        }}
-      >
-        <div className="flex items-center gap-3 truncate">
-          <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: "var(--tn-accent)" }}>
-            <span
-              className="w-1.5 h-1.5 rounded-full animate-pulse"
-              style={{ backgroundColor: "var(--tn-accent)", boxShadow: "0 0 8px var(--tn-accent)" }}
-            />
-            TIMENOTCH v{overview?.version ?? "1.0.0"}
-          </span>
-          <span className="hidden sm:inline opacity-40">/</span>
-          <span className="hidden sm:inline">{overview?.dataStorePlugin ?? "SQLite (WAL)"}</span>
-          <span className="hidden md:inline opacity-40">/</span>
-          <span className="hidden md:inline">
-            FFMPEG{" "}
-            <strong style={{ color: overview?.ffmpegAvailable ? "var(--tn-ok-text)" : "var(--tn-warn-text)" }}>
-              {overview?.ffmpegAvailable ? "● READY" : "○ STANDBY"}
-            </strong>
-          </span>
-        </div>
-        <div className="flex items-center gap-3 shrink-0">
-          <span>WEBHOOK QUEUE: {overview?.counts.webhookQueuePending ?? 0}</span>
-          <Link href="/plugins/" className="hover:underline" style={{ color: "var(--tn-text-secondary)" }}>
-            AGPL-3.0
-          </Link>
-        </div>
-      </div>
-
-      {/* Floating Frosted Command Bar */}
+      {/* Tofa-Inspired Single-Row Sticky Frosted Command Bar */}
       <header
-        className="sticky top-0 z-30 backdrop-blur-xl"
+        className="sticky top-0 z-30 transition-shadow duration-200"
         style={{
           backgroundColor: "var(--tn-glass)",
-          borderBottom: "1px solid var(--tn-border)"
+          backdropFilter: "blur(14px)",
+          WebkitBackdropFilter: "blur(14px)",
+          borderBottom: "1px solid var(--line)",
+          boxShadow: scrolled ? "var(--shadow-2)" : "none"
         }}
       >
-        <div className="max-w-[1380px] mx-auto px-3.5 sm:px-6 h-[68px] flex items-center justify-between gap-2 sm:gap-4">
-          <Link href="/" className="flex items-center gap-2.5 sm:gap-3 shrink-0 group">
-            <TimeNotchMark />
-            <div className="flex flex-col">
-              <span className="font-display text-[18px] sm:text-[19px] leading-none tracking-tight" style={{ color: "var(--tn-text)" }}>
-                Time<span style={{ color: "var(--tn-accent)" }}>Notch</span>
-              </span>
-              <span className="hidden sm:block font-mono-tech text-[10px] mt-1 tracking-[0.14em]" style={{ color: "var(--tn-text-muted)" }}>
-                TIMELINE SYNC HUB
-              </span>
-            </div>
-          </Link>
-
-          <nav className="hidden lg:flex cw-segmented" aria-label="主导航">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const active =
-                item.href === "/"
-                  ? pathname === "/"
-                  : pathname.startsWith(item.href.replace(/\/$/, ""));
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  className={`cw-seg-item ${active ? "cw-seg-item-active" : ""}`}
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-[60px] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-4 lg:gap-6 min-w-0">
+            <Link href="/" className="flex items-center gap-2.5 shrink-0 group">
+              <TimeNotchMark />
+              <div className="flex items-center gap-2">
+                <span className="font-display text-[17px] sm:text-[18px] leading-none tracking-tight" style={{ color: "var(--ink)" }}>
+                  Time<span style={{ color: "var(--accent-text)" }}>Notch</span>
+                </span>
+                <span
+                  className="hidden sm:inline-flex items-center gap-1 font-mono-tech text-[10px] px-1.5 py-0.5 rounded-[5px]"
+                  style={{
+                    backgroundColor: "var(--surface-2)",
+                    border: "1px solid var(--line)",
+                    color: "var(--ink-3)"
+                  }}
+                  title={`FFmpeg: ${overview?.ffmpegAvailable ? "就绪" : "待命"} · ${overview?.dataStorePlugin ?? "SQLite (WAL)"}`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{item.label}</span>
-                </Link>
-              );
-            })}
-          </nav>
+                  <span
+                    className="w-1.5 h-1.5 rounded-full"
+                    style={{ backgroundColor: overview?.ffmpegAvailable ? "var(--ok)" : "var(--warn)" }}
+                  />
+                  v{overview?.version ?? "1.0.0"}
+                </span>
+              </div>
+            </Link>
 
-          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-            {/* Background Jobs History Popover (F-006) */}
+            {/* Desktop Navigation with GPU Sliding Indicator */}
+            <nav
+              ref={navRef}
+              className="hidden lg:flex cw-segmented cw-segmented--sliding"
+              aria-label="主导航"
+            >
+              <div
+                aria-hidden="true"
+                className="cw-seg-indicator"
+                style={{ clipPath: navClip, opacity: navReady ? 1 : 0 }}
+              />
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const active = item.href === activeNavHref;
+                return (
+                  <Link
+                    key={item.href}
+                    href={item.href}
+                    ref={(el) => {
+                      navLinkRefs.current[item.href] = el;
+                    }}
+                    className={`cw-seg-item ${active ? "cw-seg-item-active" : ""}`}
+                  >
+                    <Icon className="w-3.5 h-3.5" style={{ color: active ? "var(--accent-text)" : undefined }} />
+                    <span>{item.label}</span>
+                  </Link>
+                );
+              })}
+            </nav>
+          </div>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Global Tofa-style Quick Search */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const q = globalSearch.trim();
+                router.push(q ? `/library/?q=${encodeURIComponent(q)}` : "/library/");
+              }}
+              className="hidden md:flex relative w-[200px] xl:w-[260px]"
+            >
+              <Search
+                className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                style={{ color: "var(--ink-3)" }}
+              />
+              <input
+                ref={globalSearchRef}
+                value={globalSearch}
+                onChange={(e) => setGlobalSearch(e.target.value)}
+                placeholder="搜索剧集、单集…"
+                aria-label="全局搜索剧集"
+                className="w-full h-[36px] rounded-full pl-8 pr-8 text-[12.5px] outline-none transition-all"
+                style={{
+                  backgroundColor: "var(--surface)",
+                  border: "1px solid var(--line-strong)",
+                  color: "var(--ink)"
+                }}
+              />
+              {globalSearch ? (
+                <button
+                  type="button"
+                  onClick={() => setGlobalSearch("")}
+                  aria-label="清空搜索"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                  style={{ color: "var(--ink-3)" }}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              ) : (
+                <kbd
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 font-mono-tech text-[10px] px-1.5 py-0.5 rounded-[5px] pointer-events-none"
+                  style={{
+                    backgroundColor: "var(--surface-2)",
+                    border: "1px solid var(--line)",
+                    color: "var(--ink-3)"
+                  }}
+                >
+                  /
+                </kbd>
+              )}
+            </form>
+            {/* Background Jobs History Popover */}
             <div className="relative" ref={jobsPopoverRef}>
               <button
                 type="button"
@@ -297,15 +451,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   setThemeOpen(false);
                   setJobsOpen((v) => !v);
                 }}
-                className="btn-ghost px-2.5 sm:px-3 py-2"
+                className="btn btn--secondary px-2.5 sm:px-3"
                 aria-label="后台任务队列与历史"
                 title="后台任务队列与历史记录"
               >
-                <History className="w-4 h-4" style={{ color: activeJobRunning ? "var(--tn-accent)" : undefined }} />
+                <History className="w-4 h-4" style={{ color: activeJobRunning ? "var(--accent)" : "var(--ink-2)" }} />
                 {(overview?.counts.activeJobs ?? 0) > 0 && (
                   <span
-                    className="font-mono-tech text-[10.5px] font-semibold px-1.5 py-0.5 rounded-full"
-                    style={{ backgroundColor: "var(--tn-accent-soft)", color: "var(--tn-accent)" }}
+                    className="font-mono-tech text-[11px] font-semibold px-1.5 py-0.5 rounded-full"
+                    style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-text)" }}
                   >
                     {overview?.counts.activeJobs}
                   </span>
@@ -314,13 +468,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
               {jobsOpen && (
                 <div
-                  className="absolute top-full right-0 mt-2.5 w-[380px] max-w-[92vw] cw-card p-4 z-50"
-                  style={{ backgroundColor: "var(--tn-surface-solid)" }}
+                  className="absolute top-full right-0 mt-2.5 w-[380px] max-w-[92vw] card p-4 z-50"
+                  style={{ backgroundColor: "var(--surface)", boxShadow: "var(--shadow-3)" }}
                 >
-                  <div className="flex items-center justify-between mb-3">
+                  <div className="flex items-center justify-between mb-2">
                     <div className="flex items-center gap-1.5">
-                      <History className="w-3.5 h-3.5" style={{ color: "var(--tn-accent)" }} />
-                      <span className="font-mono-tech text-[11px] uppercase" style={{ color: "var(--tn-text-secondary)" }}>
+                      <History className="w-3.5 h-3.5" style={{ color: "var(--ink-3)" }} />
+                      <span className="font-mono-tech text-[11px] font-semibold uppercase" style={{ color: "var(--ink-3)" }}>
                         JOB QUEUE · 后台任务记录
                       </span>
                     </div>
@@ -339,9 +493,46 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     </div>
                   </div>
 
+                  {/* Runtime Telemetry Summary inside Jobs Popover */}
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-[8px] mb-2 font-mono-tech text-[10.5px]"
+                    style={{ backgroundColor: "var(--surface-2)", border: "1px solid var(--line)", color: "var(--ink-3)" }}
+                  >
+                    <span>{overview?.dataStorePlugin ?? "SQLite (WAL)"}</span>
+                    <span>
+                      FFMPEG{" "}
+                      <strong style={{ color: overview?.ffmpegAvailable ? "var(--ok-fg)" : "var(--warn-fg)" }}>
+                        {overview?.ffmpegAvailable ? "READY" : "STANDBY"}
+                      </strong>
+                    </span>
+                    <span>WEBHOOK: {overview?.counts.webhookQueuePending ?? 0}</span>
+                  </div>
+
+                  {/* Realtime Ingest Watcher Strip */}
+                  {ingestStatus && (
+                    <div
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[8px] mb-3 text-[11px]"
+                      style={{
+                        backgroundColor: "color-mix(in srgb, var(--ok) 10%, var(--surface-2))",
+                        border: "1px solid color-mix(in srgb, var(--ok) 24%, transparent)",
+                        color: "var(--ink-2)"
+                      }}
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <Radio className="w-3 h-3" style={{ color: "var(--ok)" }} />
+                        新入库即时监听：{ingestStatus.activeMountCount} 挂载
+                      </span>
+                      <span className="font-mono-tech text-[10.5px]" style={{ color: "var(--ink-3)" }}>
+                        {ingestStatus.pendingStabilizingCount > 0
+                          ? `${ingestStatus.pendingStabilizingCount} 稳定中`
+                          : "实时待命"}
+                      </span>
+                    </div>
+                  )}
+
                   <div className="max-h-[380px] overflow-y-auto flex flex-col gap-2.5">
                     {recentJobs.length === 0 && (
-                      <div className="py-6 text-center text-[12.5px]" style={{ color: "var(--tn-text-muted)" }}>
+                      <div className="py-6 text-center text-[12.5px]" style={{ color: "var(--ink-3)" }}>
                         暂无后台任务记录。触发扫描、拉取种子、全量下发或中央库推送后将在此追踪。
                       </div>
                     )}
@@ -349,48 +540,50 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       const running = j.status === "Queued" || j.status === "Running";
                       const toneColor =
                         j.status === "Succeeded"
-                          ? "var(--tn-ok-text)"
+                          ? "var(--ok-fg)"
                           : j.status === "Failed"
-                            ? "var(--tn-err-text)"
+                            ? "var(--danger-fg)"
                             : running
-                              ? "var(--tn-accent)"
-                              : "var(--tn-warn-text)";
+                              ? "var(--accent-text)"
+                              : "var(--warn-fg)";
                       return (
                         <div key={j.jobId} className="cw-card-subtle p-3 flex flex-col gap-1.5">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-[12.5px] font-semibold truncate" style={{ color: "var(--tn-text)" }}>
+                            <span className="text-[12.5px] font-semibold truncate" style={{ color: "var(--ink)" }}>
                               {j.label}
                             </span>
-                            <span className="font-mono-tech text-[10.5px] font-semibold uppercase shrink-0" style={{ color: toneColor }}>
+                            <span className="font-mono-tech text-[11px] font-semibold uppercase shrink-0" style={{ color: toneColor }}>
                               {j.status}
                             </span>
                           </div>
-                          <div className="font-mono-tech text-[11px] flex items-center justify-between gap-2" style={{ color: "var(--tn-text-muted)" }}>
+                          <div className="font-mono-tech text-[11px] flex items-center justify-between gap-2" style={{ color: "var(--ink-3)" }}>
                             <span className="truncate">{j.phase}</span>
                             <span className="shrink-0">
                               {j.totalItems > 0 ? `${j.processedItems}/${j.totalItems} (${j.percent}%)` : `${j.percent}%`}
                             </span>
                           </div>
                           {running && (
-                            <div className="h-[5px] rounded-full overflow-hidden" style={{ backgroundColor: "var(--tn-bg)" }}>
+                            <div className="h-[5px] rounded-full overflow-hidden" style={{ backgroundColor: "var(--tn-surface-2)" }}>
                               <div
-                                className="h-full rounded-full bg-aurora transition-all"
-                                style={{ width: `${j.totalItems > 0 ? Math.max(5, j.percent) : 35}%` }}
+                                className="h-full rounded-full bg-aurora transition-transform origin-left duration-300"
+                                style={{
+                                  transform: `scaleX(${(j.totalItems > 0 ? Math.max(5, j.percent) : 35) / 100})`
+                                }}
                               />
                             </div>
                           )}
                           {j.message && (
-                            <div className="text-[11.5px] leading-snug" style={{ color: "var(--tn-text-secondary)" }}>
+                            <div className="text-[11.5px] leading-snug" style={{ color: "var(--ink-2)" }}>
                               {j.message}
                             </div>
                           )}
-                          <div className="flex items-center justify-between gap-2 pt-1 font-mono-tech text-[10px]" style={{ color: "var(--tn-text-muted)" }}>
+                          <div className="flex items-center justify-between gap-2 pt-1 font-mono-tech text-[11px]" style={{ color: "var(--ink-3)" }}>
                             <span>{new Date(j.createdAtUtc).toLocaleTimeString("zh-CN")}</span>
                             {running && (
                               <button
                                 type="button"
                                 onClick={() => cancelJobById(j.jobId)}
-                                className="btn-danger-ghost py-0.5 px-2 text-[10.5px]"
+                                className="btn-danger-ghost py-0.5 px-2 text-[11px]"
                               >
                                 <Square className="w-2.5 h-2.5" /> 取消
                               </button>
@@ -404,6 +597,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               )}
             </div>
 
+            {/* Theme & Accent Switcher */}
             <div className="relative" ref={popoverRef}>
               <button
                 type="button"
@@ -411,30 +605,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   setJobsOpen(false);
                   setThemeOpen((v) => !v);
                 }}
-                className="btn-ghost px-2.5 sm:px-3 py-2"
+                className="btn btn--secondary px-2.5 sm:px-3"
                 aria-label="切换主题与配色"
                 title="外观与主题色工坊"
               >
-                <Palette className="w-4 h-4" style={{ color: "var(--tn-accent)" }} />
+                <Palette className="w-4 h-4" style={{ color: "var(--ink-2)" }} />
                 <span
-                  className="w-4 h-4 rounded-full border border-white/30"
+                  className="w-3.5 h-3.5 rounded-full"
                   style={{
-                    backgroundImage: `linear-gradient(135deg, ${preset.swatch}, ${preset.swatch2})`,
-                    boxShadow: `0 0 10px ${preset.accentGlow}`
+                    backgroundColor: preset.swatch,
+                    border: "1px solid rgba(28, 25, 23, 0.16)"
                   }}
                 />
               </button>
 
               {themeOpen && (
                 <div
-                  className="absolute top-full right-0 mt-2.5 w-[310px] cw-card p-4 z-50"
-                  style={{ backgroundColor: "var(--tn-surface-solid)" }}
+                  className="absolute top-full right-0 mt-2.5 w-[310px] card p-4 z-50"
+                  style={{ backgroundColor: "var(--surface)", boxShadow: "var(--shadow-3)" }}
                 >
                   <div className="flex items-center justify-between mb-3">
                     <div className="flex items-center gap-1.5">
-                      <Sparkles className="w-3.5 h-3.5" style={{ color: "var(--tn-accent)" }} />
-                      <span className="font-mono-tech text-[11px] uppercase" style={{ color: "var(--tn-text-secondary)" }}>
-                        THEME STUDIO · 极光配色
+                      <Sparkles className="w-3.5 h-3.5" style={{ color: "var(--ink-3)" }} />
+                      <span className="font-mono-tech text-[11px] font-semibold uppercase" style={{ color: "var(--ink-3)" }}>
+                        APPEARANCE · 外观与强调色
                       </span>
                     </div>
                     <button
@@ -447,24 +641,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-[11px] mb-3.5" style={{ backgroundColor: "var(--tn-card-well)" }}>
-                    <button
-                      type="button"
-                      onClick={() => setMode("dark")}
-                      className={`flex items-center justify-center gap-1.5 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition-all ${
-                        mode === "dark" ? "cw-seg-item-active" : ""
-                      }`}
-                    >
-                      <Moon className="w-3.5 h-3.5" /> 深色玻璃态
-                    </button>
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-[10px] mb-3.5" style={{ backgroundColor: "var(--tn-seg-bg)" }}>
                     <button
                       type="button"
                       onClick={() => setMode("light")}
-                      className={`flex items-center justify-center gap-1.5 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition-all ${
+                      className={`flex items-center justify-center gap-1.5 py-1.5 rounded-[7px] text-[12.5px] font-medium cursor-pointer transition-all ${
                         mode === "light" ? "cw-seg-item-active" : ""
                       }`}
                     >
-                      <Sun className="w-3.5 h-3.5" /> 明亮磨砂
+                      <Sun className="w-3.5 h-3.5" /> 浅色模式
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMode("dark")}
+                      className={`flex items-center justify-center gap-1.5 py-1.5 rounded-[7px] text-[12.5px] font-medium cursor-pointer transition-all ${
+                        mode === "dark" ? "cw-seg-item-active" : ""
+                      }`}
+                    >
+                      <Moon className="w-3.5 h-3.5" /> 深色模式
                     </button>
                   </div>
 
@@ -476,29 +670,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                           key={p.id}
                           type="button"
                           onClick={() => setAccent(p.id)}
-                          className="flex items-center gap-2.5 p-2.5 rounded-[11px] text-left cursor-pointer transition-all"
+                          className="flex items-center gap-2.5 p-2.5 rounded-[9px] text-left cursor-pointer transition-colors"
                           style={{
-                            background: active
-                              ? `linear-gradient(125deg, ${p.accentSoft}, ${p.accentSoft2})`
-                              : "var(--tn-card-well)",
-                            border: active ? `1px solid ${p.accent}` : "1px solid var(--tn-border)",
-                            boxShadow: active ? `0 0 18px -6px ${p.accentGlow}` : undefined
+                            backgroundColor: active
+                              ? mode === "light"
+                                ? p.accentSoftLight
+                                : p.accentSoftDark
+                              : "var(--surface-2)",
+                            border: active ? `1px solid ${p.accent}` : "1px solid var(--line)"
                           }}
                         >
                           <span
-                            className="w-6 h-6 rounded-full flex items-center justify-center shrink-0 border border-white/25"
+                            className="w-5 h-5 rounded-full flex items-center justify-center shrink-0"
                             style={{
-                              backgroundImage: `linear-gradient(135deg, ${p.swatch}, ${p.swatch2})`,
+                              backgroundColor: p.swatch,
                               color: p.onAccent
                             }}
                           >
-                            {active && <Check className="w-3.5 h-3.5" />}
+                            {active && <Check className="w-3 h-3 tn-check-pop" />}
                           </span>
                           <div className="min-w-0">
-                            <div className="text-[12px] font-semibold truncate" style={{ color: "var(--tn-text)" }}>
+                            <div className="text-[12px] font-semibold truncate" style={{ color: "var(--ink)" }}>
                               {p.name}
                             </div>
-                            <div className="text-[10px] truncate" style={{ color: "var(--tn-text-muted)" }}>
+                            <div className="text-[11px] truncate" style={{ color: "var(--ink-3)" }}>
                               {p.tagline}
                             </div>
                           </div>
@@ -506,23 +701,40 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       );
                     })}
                   </div>
+                  {authStatus?.authRequired && authStatus.authenticated && (
+                    <div className="mt-3 pt-3 flex items-center justify-between" style={{ borderTop: "1px solid var(--line)" }}>
+                      <span className="text-[11.5px]" style={{ color: "var(--ink-3)" }}>管理员会话已验证</span>
+                      <button
+                        type="button"
+                        onClick={handleLogout}
+                        className="btn-ghost text-[11.5px] px-2.5 py-1 inline-flex items-center gap-1"
+                        style={{ color: "var(--danger)" }}
+                      >
+                        <LogOut className="w-3 h-3" /> 退出登录
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
 
+            {/* Scoped Scan / Rebuild Modal Trigger */}
             <button
               type="button"
-              onClick={triggerGlobalScan}
-              disabled={launching || activeJobRunning}
-              className="btn-primary px-3 sm:px-[18px]"
+              onClick={() => {
+                setScanModalPreset({});
+                setScanModalOpen(true);
+              }}
+              className={`btn btn--accent px-3 sm:px-4 ${activeJobRunning ? "btn--scanning" : ""}`}
+              title="日常新入库自动即时处理；点此进行首次建库或指定范围重建"
             >
-              {launching || activeJobRunning ? (
+              {activeJobRunning ? (
                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <Play className="w-3.5 h-3.5" />
+                <FolderSearch className="w-3.5 h-3.5" />
               )}
               <span className="hidden sm:inline">
-                {activeJobRunning ? `任务执行中 ${Math.round(activeJob?.percent ?? 0)}%` : "立即扫描分析"}
+                {activeJobRunning ? `任务执行中 ${Math.round(activeJob?.percent ?? 0)}%` : "扫描 / 重建"}
               </span>
               <span className="sm:hidden">{activeJobRunning ? "运行中" : "扫描"}</span>
             </button>
@@ -530,28 +742,92 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </header>
 
-      {/* Live Async Background Job Progress Strip (F-006) */}
+      <ScopedScanModal
+        open={scanModalOpen}
+        preset={scanModalPreset}
+        onClose={() => setScanModalOpen(false)}
+      />
+
+      {/* Optional Zero-Friction Auth Gate (only rendered when TIMENOTCH_ADMIN_PASSWORD / API_KEY is enabled) */}
+      {authStatus?.authRequired && !authStatus.authenticated && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: "var(--bg)" }}
+        >
+          <form
+            onSubmit={handleLogin}
+            className="w-full max-w-[380px] rounded-[16px] p-6 flex flex-col gap-4"
+            style={{
+              backgroundColor: "var(--surface)",
+              border: "1px solid var(--line-strong)",
+              boxShadow: "var(--shadow-3)"
+            }}
+          >
+            <div className="flex items-center gap-3">
+              <div
+                className="w-10 h-10 rounded-[11px] flex items-center justify-center shrink-0"
+                style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-text)" }}
+              >
+                <Lock className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="font-display text-[19px]" style={{ color: "var(--ink)" }}>TimeNotch 访问验证</h1>
+                <p className="text-[12px]" style={{ color: "var(--ink-3)" }}>
+                  已开启管理员保护，请输入密码继续
+                </p>
+              </div>
+            </div>
+            {authStatus.passwordLoginEnabled ? (
+              <>
+                <input
+                  type="password"
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="输入 TIMENOTCH_ADMIN_PASSWORD"
+                  className="input-cw text-[13.5px] py-2.5"
+                  autoFocus
+                  required
+                />
+                {loginError && (
+                  <div className="text-[12px]" style={{ color: "var(--danger)" }}>{loginError}</div>
+                )}
+                <button type="submit" disabled={loggingIn} className="btn btn--accent py-2.5 text-[13px] justify-center">
+                  {loggingIn ? "验证中…" : "解锁控制台"}
+                </button>
+              </>
+            ) : (
+              <div className="text-[12.5px] leading-relaxed" style={{ color: "var(--ink-2)" }}>
+                当前仅配置了 <code className="font-mono-tech">TIMENOTCH_API_KEY</code>。请在请求头携带{" "}
+                <code className="font-mono-tech">X-Api-Key</code>，或配置{" "}
+                <code className="font-mono-tech">TIMENOTCH_ADMIN_PASSWORD</code> 启用浏览器登录。
+              </div>
+            )}
+          </form>
+        </div>
+      )}
+
+      {/* Live Async Background Job Progress Strip */}
       {activeJob && (activeJob.status === "Queued" || activeJob.status === "Running") && (
         <div
-          className="px-5 sm:px-6 py-3 backdrop-blur-md"
+          className="px-4 sm:px-6 py-3 backdrop-blur-md"
           style={{
             backgroundColor: "var(--tn-bg-elevated)",
-            borderBottom: "1px solid color-mix(in srgb, var(--tn-accent) 40%, var(--tn-border))"
+            borderBottom: "1px solid color-mix(in srgb, var(--accent) 40%, var(--line))"
           }}
         >
-          <div className="max-w-[1380px] mx-auto flex flex-col gap-2">
+          <div className="max-w-[1280px] mx-auto flex flex-col gap-2">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
-                <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: "var(--tn-accent)" }} />
-                <span className="text-[13px] font-semibold truncate" style={{ color: "var(--tn-text)" }}>
+                <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" style={{ color: "var(--accent)" }} />
+                <span className="text-[13px] font-semibold truncate" style={{ color: "var(--ink)" }}>
                   {activeJob.label}
                 </span>
-                <span className="font-mono-tech text-[11.5px] truncate" style={{ color: "var(--tn-text-secondary)" }}>
+                <span className="font-mono-tech text-[11.5px] truncate" style={{ color: "var(--ink-2)" }}>
                   · {activeJob.phase}
                 </span>
               </div>
               <div className="flex items-center gap-3 shrink-0">
-                <span className="font-mono-tech text-[12px] font-semibold" style={{ color: "var(--tn-accent)" }}>
+                <span className="font-mono-tech text-[12px] font-semibold" style={{ color: "var(--accent-text)" }}>
                   {activeJob.totalItems > 0
                     ? `${activeJob.processedItems}/${activeJob.totalItems} (${activeJob.percent}%)`
                     : activeJob.status === "Queued"
@@ -563,12 +839,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </button>
               </div>
             </div>
-            <div className="h-[6px] rounded-full overflow-hidden" style={{ backgroundColor: "var(--tn-card-well)" }}>
+            <div className="h-[5px] rounded-full overflow-hidden" style={{ backgroundColor: "var(--tn-surface-2)" }}>
               <div
-                className="h-full rounded-full bg-aurora transition-all duration-300"
+                className="h-full rounded-full bg-aurora transition-transform origin-left duration-300"
                 style={{
-                  width: `${activeJob.totalItems > 0 ? Math.max(4, activeJob.percent) : 35}%`,
-                  boxShadow: "0 0 12px var(--tn-accent-glow)"
+                  transform: `scaleX(${(activeJob.totalItems > 0 ? Math.max(4, activeJob.percent) : 35) / 100})`
                 }}
               />
             </div>
@@ -579,24 +854,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* Job Completion / Warning Banner */}
       {banner && (
         <div
-          className="px-5 sm:px-6 py-2.5 text-[13.5px] backdrop-blur-md"
+          className="px-4 sm:px-6 py-2.5 text-[13.5px] backdrop-blur-md"
           style={{
             backgroundColor:
               banner.tone === "ok"
-                ? "var(--tn-ok-bg)"
+                ? "var(--ok-soft)"
                 : banner.tone === "warn"
-                  ? "var(--tn-warn-bg)"
-                  : "var(--tn-err-bg)",
+                  ? "var(--warn-soft)"
+                  : "var(--danger-soft)",
             color:
               banner.tone === "ok"
-                ? "var(--tn-ok-text)"
+                ? "var(--ok-fg)"
                 : banner.tone === "warn"
-                  ? "var(--tn-warn-text)"
-                  : "var(--tn-err-text)",
-            borderBottom: "1px solid var(--tn-border)"
+                  ? "var(--warn-fg)"
+                  : "var(--danger-fg)",
+            borderBottom: "1px solid var(--line)"
           }}
         >
-          <div className="max-w-[1380px] mx-auto flex flex-col gap-1">
+          <div className="max-w-[1280px] mx-auto flex flex-col gap-1">
             <div className="flex items-center justify-between gap-4">
               <span>{banner.text}</span>
               <button
@@ -619,59 +894,60 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      <main className="flex-1">{children}</main>
+      <main key={pathname} className="flex-1 tn-page-enter">
+        {children}
+      </main>
 
+      {/* Compressed Single-Line Footer */}
       <footer
-        className="mt-16 backdrop-blur-md"
+        className="mt-10"
         style={{
           backgroundColor: "var(--tn-bg-elevated)",
-          borderTop: "1px solid var(--tn-border)"
+          borderTop: "1px solid var(--line)"
         }}
       >
-        <div className="max-w-[1380px] mx-auto px-5 sm:px-6 py-8 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
-          <div>
-            <div className="font-mono-tech text-[11px] uppercase" style={{ color: "var(--tn-accent)" }}>
-              TIMENOTCH · SINGLE SOURCE OF TIMELINE TRUTH
-            </div>
-            <p className="text-[13.5px] mt-1.5" style={{ color: "var(--tn-text-secondary)" }}>
-              与 CrossWatch 对偶协同的独立媒体片段时间轴中枢 · 支持 Jellyfin / Silo / Tofa / .edl 与 GitHub Pages 静态中央库
-            </p>
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 text-[12.5px]">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1" style={{ color: "var(--ink-3)" }}>
+            <span className="font-mono-tech font-semibold uppercase tracking-[0.06em]" style={{ color: "var(--ink-2)" }}>
+              TIMENOTCH
+            </span>
+            <span className="opacity-40">·</span>
+            <span>独立媒体片段时间轴中枢 · Jellyfin / Silo / Tofa / .edl &amp; Git 静态中央库</span>
           </div>
-          <div className="flex flex-wrap gap-3 text-[12.5px]">
-            <Link href="/connections/" className="btn-secondary-link">连接与策略</Link>
-            <Link href="/registry/" className="btn-secondary-link">Git 静态中央库</Link>
-            <Link href="/plugins/" className="btn-secondary-link">GNU AGPL-3.0 声明</Link>
-          </div>
+          <Link
+            href="/plugins/"
+            className="font-mono-tech text-[12px] font-medium hover:underline shrink-0"
+            style={{ color: "var(--ink-2)" }}
+          >
+            AGPL-3.0 声明
+          </Link>
         </div>
       </footer>
 
-      {/* Mobile Floating Glass Dock */}
+      {/* Mobile Floating Dock (<1024px) */}
       <nav
-        className="lg:hidden fixed bottom-3 inset-x-3 z-40 rounded-[16px] backdrop-blur-xl px-1.5 py-1.5 grid grid-cols-5 gap-1"
+        className="lg:hidden fixed bottom-3 inset-x-3 z-40 rounded-[14px] px-1.5 py-1.5 grid grid-cols-5 gap-1"
         style={{
           backgroundColor: "var(--tn-glass)",
-          border: "1px solid var(--tn-border-strong)",
-          boxShadow: "0 16px 36px -12px rgba(0, 0, 0, 0.7)"
+          backdropFilter: "blur(12px)",
+          WebkitBackdropFilter: "blur(12px)",
+          border: "1px solid var(--line-strong)",
+          boxShadow: "var(--shadow-3)"
         }}
         aria-label="移动端底部导航"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
-          const active =
-            item.href === "/"
-              ? pathname === "/"
-              : pathname.startsWith(item.href.replace(/\/$/, ""));
+          const active = item.href === activeNavHref;
           return (
             <Link
               key={item.href}
               href={item.href}
-              className="flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-[11px] text-[11px] font-medium transition-all"
+              className="flex flex-col items-center justify-center gap-0.5 min-h-[44px] py-1.5 rounded-[10px] text-[11px] font-medium transition-colors"
               style={{
-                background: active
-                  ? "linear-gradient(125deg, var(--tn-accent-soft), var(--tn-accent-soft-2))"
-                  : "transparent",
-                color: active ? "var(--tn-accent)" : "var(--tn-text-muted)",
-                border: active ? "1px solid color-mix(in srgb, var(--tn-accent) 36%, transparent)" : "1px solid transparent"
+                backgroundColor: active ? "var(--accent-soft)" : "transparent",
+                color: active ? "var(--accent-text)" : "var(--ink-3)",
+                border: active ? "1px solid color-mix(in srgb, var(--accent) 30%, transparent)" : "1px solid transparent"
               }}
             >
               <Icon className="w-4 h-4" />

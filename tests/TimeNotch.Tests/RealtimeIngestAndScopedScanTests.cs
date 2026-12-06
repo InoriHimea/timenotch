@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: Copyright (C) 2026 InoriHimea and contributors
+
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging.Abstractions;
+using TimeNotch.Analyzers.BuiltIn.FFmpeg;
+using TimeNotch.Contracts.Models;
+using TimeNotch.Contracts.Spi;
+using TimeNotch.Core.Orchestration;
+using TimeNotch.Core.PluginHost;
+using TimeNotch.Data.Sqlite;
+using TimeNotch.Metadata.Nfo;
+using TimeNotch.Server;
+using TimeNotch.Storage.BuiltIn;
+using Xunit;
+
+namespace TimeNotch.Tests;
+
+public sealed class RealtimeIngestAndScopedScanTests : IDisposable
+{
+    private readonly string _tempRoot = Path.Combine(Path.GetTempPath(), "timenotch-v1-test-" + Guid.NewGuid().ToString("N"));
+
+    public RealtimeIngestAndScopedScanTests()
+    {
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_tempRoot, true); } catch { /* ignore */ }
+    }
+
+    private sealed class StubAnalyzer(string pluginId, Func<AnalysisBatchContext, IReadOnlyList<SegmentCandidate>> produce) : ISegmentAnalyzer
+    {
+        public int InvocationCount { get; private set; }
+        public List<IReadOnlyList<Guid>> SeenBatchFileIds { get; } = [];
+        public string PluginId => pluginId;
+        public int ExecutionOrder => 10;
+        public IReadOnlyList<SegmentKind> SupportedKinds => [SegmentKind.Intro, SegmentKind.Credits];
+
+        public Task<IReadOnlyList<SegmentCandidate>> AnalyzeBatchAsync(AnalysisBatchContext context, CancellationToken ct = default)
+        {
+            InvocationCount++;
+            SeenBatchFileIds.Add([.. context.Files.Select(f => f.MediaFileId)]);
+            return Task.FromResult(produce(context));
+        }
+    }
+
+    private sealed class StubAnalyzerPlugin(ISegmentAnalyzer analyzer) : ITimeNotchPlugin
+    {
+        public PluginManifest Manifest { get; } = new()
+        {
+            Id = "test.stub-analyzer",
+            Name = "Stub Analyzer",
+            Version = "1.0.0",
+            Axes = [PluginExtensionAxis.SegmentAnalyzer]
+        };
+
+        public void Register(IPluginRegistrar registrar) => registrar.RegisterSegmentAnalyzer(analyzer);
+    }
+
+    private async Task<(TimeNotchEngine Engine, SqliteDataStoreProvider Store, string MediaRoot, StorageMountConfig Mount)> CreateHarnessAsync(
+        ISegmentAnalyzer analyzer)
+    {
+        var dbPath = Path.Combine(_tempRoot, "db", "test.db");
+        var mediaRoot = Path.Combine(_tempRoot, "media");
+        Directory.CreateDirectory(mediaRoot);
+
+        var store = new SqliteDataStoreProvider($"Data Source={dbPath}");
+        await store.InitializeAsync();
+
+        var reg = new TimeNotchPluginRegistry(NullLogger<TimeNotchPluginRegistry>.Instance);
+        reg.LoadPlugin(new BuiltInStoragePlugin(new AesGcmSecretProtector(Path.Combine(_tempRoot, ".key"))));
+        reg.LoadPlugin(new NfoMetadataPlugin());
+        reg.LoadPlugin(new StubAnalyzerPlugin(analyzer));
+
+        var mount = new StorageMountConfig
+        {
+            MountId = "m-local",
+            Name = "Local Anime",
+            Kind = StorageKind.Local,
+            LocalMountPath = mediaRoot,
+            Enabled = true,
+            WatchEnabled = true
+        };
+        await store.Settings.UpsertStorageMountAsync(mount);
+        await store.Settings.SaveRegistryConfigAsync(new RegistrySyncConfig { Enabled = false, AutoPullBeforeLocalAnalysis = false });
+
+        var engine = new TimeNotchEngine(
+            reg,
+            store,
+            new BidirectionalPathRemapper(),
+            NullLogger<TimeNotchEngine>.Instance);
+
+        return (engine, store, mediaRoot, mount);
+    }
+
+    [Fact]
+    public async Task IncrementalScanSkipsUnchangedFilesAndProcessIncomingHandlesOnlyNewFileWithSeasonContext()
+    {
+        var chromaprintStub = new StubAnalyzer("analyzer.chromaprint", ctx =>
+            ctx.Files.Select(f => new SegmentCandidate
+            {
+                MediaFileId = f.MediaFileId,
+                Kind = SegmentKind.Intro,
+                StartSeconds = 12,
+                EndSeconds = 102,
+                DurationMs = 1_440_000,
+                Provenance = new SegmentProvenance
+                {
+                    OriginKind = SegmentOriginKind.LocalAnalysis,
+                    ProviderId = "analyzer.chromaprint",
+                    Confidence = 0.92
+                }
+            }).ToList());
+
+        var (engine, store, mediaRoot, _) = await CreateHarnessAsync(chromaprintStub);
+
+        var seasonDir = Path.Combine(mediaRoot, "Frieren", "Season 01");
+        Directory.CreateDirectory(seasonDir);
+        var ep1 = Path.Combine(seasonDir, "Frieren - S01E01.mkv");
+        var ep2 = Path.Combine(seasonDir, "Frieren - S01E02.mkv");
+        await File.WriteAllBytesAsync(ep1, new byte[2048]);
+        await File.WriteAllBytesAsync(ep2, new byte[2048]);
+
+        // 1. First-run Incremental scan -> analyzes both episodes
+        var first = await engine.ScanAndAnalyzeScopedAsync(new ScanScopeRequest
+        {
+            Scope = ScanScopeKind.AllMounts,
+            Mode = ScanExecutionMode.Incremental,
+            QueryCommunity = false
+        });
+        Assert.Equal(2, first.AnalyzedFiles);
+        Assert.Equal(0, first.SkippedUnchangedFiles);
+        Assert.Equal(2, first.CanonicalSegmentsSaved);
+        Assert.Equal(1, chromaprintStub.InvocationCount);
+
+        // 2. Second Incremental scan with no changes -> skips both untouched files (0 analyzer runs!)
+        var second = await engine.ScanAndAnalyzeScopedAsync(new ScanScopeRequest
+        {
+            Scope = ScanScopeKind.AllMounts,
+            Mode = ScanExecutionMode.Incremental,
+            QueryCommunity = false
+        });
+        Assert.Equal(0, second.AnalyzedFiles);
+        Assert.Equal(2, second.SkippedUnchangedFiles);
+        Assert.Equal(1, chromaprintStub.InvocationCount);
+
+        // 3. New episode lands -> ProcessIncomingFilePathsAsync analyzes ONLY ep3 while giving Chromaprint all 3 sibling files!
+        var ep3 = Path.Combine(seasonDir, "Frieren - S01E03.mkv");
+        await File.WriteAllBytesAsync(ep3, new byte[2048]);
+
+        var incoming = await engine.ProcessIncomingFilePathsAsync([ep3], "FileSystemWatcher");
+        Assert.Equal(1, incoming.AnalyzedFiles);
+        Assert.Equal(1, incoming.CanonicalSegmentsSaved);
+        Assert.Equal(2, chromaprintStub.InvocationCount);
+        Assert.Equal(3, chromaprintStub.SeenBatchFileIds.Last().Count); // All 3 season files provided as context!
+    }
+
+    [Fact]
+    public async Task ScopedRebuildAutoProtectsManualSegmentsAndTombstonesWhileRebuildAllCanWipeWhenExplicit()
+    {
+        double introStart = 10;
+        var stub = new StubAnalyzer("analyzer.chapter", ctx =>
+            ctx.Files.SelectMany(f => new[]
+            {
+                new SegmentCandidate
+                {
+                    MediaFileId = f.MediaFileId,
+                    Kind = SegmentKind.Intro,
+                    StartSeconds = introStart,
+                    EndSeconds = introStart + 90,
+                    DurationMs = 1_440_000,
+                    Provenance = new SegmentProvenance
+                    {
+                        OriginKind = SegmentOriginKind.LocalAnalysis,
+                        ProviderId = "analyzer.chapter",
+                        Confidence = 0.9
+                    }
+                },
+                new SegmentCandidate
+                {
+                    MediaFileId = f.MediaFileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1320,
+                    EndSeconds = 1410,
+                    DurationMs = 1_440_000,
+                    Provenance = new SegmentProvenance
+                    {
+                        OriginKind = SegmentOriginKind.LocalAnalysis,
+                        ProviderId = "analyzer.chapter",
+                        Confidence = 0.9
+                    }
+                }
+            }).ToList());
+
+        var (engine, store, mediaRoot, _) = await CreateHarnessAsync(stub);
+
+        var showADir = Path.Combine(mediaRoot, "ShowA", "Season 01");
+        var showBDir = Path.Combine(mediaRoot, "ShowB", "Season 01");
+        Directory.CreateDirectory(showADir);
+        Directory.CreateDirectory(showBDir);
+        await File.WriteAllBytesAsync(Path.Combine(showADir, "ShowA - S01E01.mkv"), new byte[2048]);
+        await File.WriteAllBytesAsync(Path.Combine(showBDir, "ShowB - S01E01.mkv"), new byte[2048]);
+
+        await engine.ScanAndAnalyzeScopedAsync(new ScanScopeRequest
+        {
+            Scope = ScanScopeKind.AllMounts,
+            Mode = ScanExecutionMode.Incremental,
+            QueryCommunity = false
+        });
+
+        var files = await store.MediaCatalog.ListMediaFilesAsync();
+        var fileA = files.Single(f => f.CanonicalPath.Contains("ShowA"));
+        var fileB = files.Single(f => f.CanonicalPath.Contains("ShowB"));
+
+        // Manually edit ShowA Intro and tombstone ShowA Credits
+        await engine.SaveManualSegmentAsync(fileA.MediaFileId, SegmentKind.Intro, 25, 115);
+        await engine.DeleteSegmentWithTombstoneAsync(fileA.MediaFileId, SegmentKind.Credits);
+
+        // Now change detector output and rebuild ONLY ShowA with RebuildAuto
+        introStart = 42;
+        var rebuildA = await engine.ScanAndAnalyzeScopedAsync(new ScanScopeRequest
+        {
+            Scope = ScanScopeKind.Series,
+            SeriesId = fileA.SeriesId,
+            Mode = ScanExecutionMode.RebuildAuto,
+            QueryCommunity = false
+        });
+        Assert.Equal(1, rebuildA.AnalyzedFiles);
+
+        var segsA = await store.Segments.GetSegmentsForFileAsync(fileA.MediaFileId);
+        Assert.Single(segsA);
+        Assert.Equal(25, segsA[0].StartSeconds); // ManualUser strictly protected!
+        Assert.Equal(SegmentOriginKind.ManualUser, segsA[0].Provenance.OriginKind);
+        Assert.True(await store.Tombstones.HasTombstoneAsync(fileA.MediaFileId, SegmentKind.Credits)); // Tombstone intact!
+
+        // ShowB was outside scope -> untouched (still at 10s!)
+        var segsB = await store.Segments.GetSegmentsForFileAsync(fileB.MediaFileId);
+        Assert.Equal(10, segsB.Single(s => s.Kind == SegmentKind.Intro).StartSeconds);
+
+        // Explicit RebuildAll with PreserveManualSegments = false wipes manual & tombstones in ShowA
+        await engine.ScanAndAnalyzeScopedAsync(new ScanScopeRequest
+        {
+            Scope = ScanScopeKind.Series,
+            SeriesId = fileA.SeriesId,
+            Mode = ScanExecutionMode.RebuildAll,
+            PreserveManualSegments = false,
+            QueryCommunity = false
+        });
+        var segsAAfterWipe = await store.Segments.GetSegmentsForFileAsync(fileA.MediaFileId);
+        Assert.Equal(42, segsAAfterWipe.Single(s => s.Kind == SegmentKind.Intro).StartSeconds);
+        Assert.Contains(segsAAfterWipe, s => s.Kind == SegmentKind.Credits);
+    }
+
+    [Fact]
+    public async Task BatchVerifyAndSeasonTemplateApplyAdjustCreditsRelativeToDurationAndProtectManual()
+    {
+        var stub = new StubAnalyzer("analyzer.stub", _ => []);
+        var (engine, store, mediaRoot, _) = await CreateHarnessAsync(stub);
+
+        var series = await store.MediaCatalog.UpsertSeriesAsync(new MediaSeries
+        {
+            Title = "Demo Show",
+            RootPath = Path.Combine(mediaRoot, "Demo Show"),
+            StorageMountId = "m-local"
+        });
+
+        var ep1 = await store.MediaCatalog.UpsertMediaFileAsync(new MediaFileItem
+        {
+            SeriesId = series.SeriesId,
+            SeriesTitle = series.Title,
+            SeasonNumber = 1,
+            EpisodeNumber = 1,
+            Title = "EP01",
+            StorageMountId = "m-local",
+            RelativePath = "Demo Show/EP01.mkv",
+            CanonicalPath = Path.Combine(mediaRoot, "Demo Show", "EP01.mkv"),
+            DurationMs = 1_440_000 // 24:00
+        });
+        var ep2 = await store.MediaCatalog.UpsertMediaFileAsync(new MediaFileItem
+        {
+            SeriesId = series.SeriesId,
+            SeriesTitle = series.Title,
+            SeasonNumber = 1,
+            EpisodeNumber = 2,
+            Title = "EP02",
+            StorageMountId = "m-local",
+            RelativePath = "Demo Show/EP02.mkv",
+            CanonicalPath = Path.Combine(mediaRoot, "Demo Show", "EP02.mkv"),
+            DurationMs = 1_500_000 // 25:00 (+60s longer)
+        });
+        var ep3 = await store.MediaCatalog.UpsertMediaFileAsync(new MediaFileItem
+        {
+            SeriesId = series.SeriesId,
+            SeriesTitle = series.Title,
+            SeasonNumber = 1,
+            EpisodeNumber = 3,
+            Title = "EP03",
+            StorageMountId = "m-local",
+            RelativePath = "Demo Show/EP03.mkv",
+            CanonicalPath = Path.Combine(mediaRoot, "Demo Show", "EP03.mkv"),
+            DurationMs = 1_440_000
+        });
+
+        // EP01 has Intro 60..150 and Credits 1320..1410 (120s..30s from end)
+        await engine.SaveManualSegmentAsync(ep1.MediaFileId, SegmentKind.Intro, 60, 150);
+        await engine.SaveManualSegmentAsync(ep1.MediaFileId, SegmentKind.Credits, 1320, 1410);
+
+        // EP03 already has manual Intro -> should be skipped when overwriteManual=false
+        await engine.SaveManualSegmentAsync(ep3.MediaFileId, SegmentKind.Intro, 5, 95);
+
+        var applied = await engine.BatchApplySegmentTemplateAsync(
+            ep1.MediaFileId,
+            [ep2.MediaFileId, ep3.MediaFileId],
+            [SegmentKind.Intro, SegmentKind.Credits],
+            relativeTailForCredits: true,
+            overwriteManual: false,
+            projectAfter: false);
+
+        Assert.Equal(2, applied.FilesAffected);
+        Assert.Equal(3, applied.SegmentsUpdated); // EP02 Intro+Credits + EP03 Credits
+        Assert.Equal(1, applied.SkippedProtected); // EP03 manual Intro preserved!
+
+        var ep2Segs = await store.Segments.GetSegmentsForFileAsync(ep2.MediaFileId);
+        Assert.Equal(60, ep2Segs.Single(s => s.Kind == SegmentKind.Intro).StartSeconds);
+        // Relative tail on 1500s file: 1500 - 120 = 1380 .. 1500 - 30 = 1470
+        var ep2Credits = ep2Segs.Single(s => s.Kind == SegmentKind.Credits);
+        Assert.Equal(1380, ep2Credits.StartSeconds);
+        Assert.Equal(1470, ep2Credits.EndSeconds);
+
+        // BatchVerify promotes AutoConfirmed segment to UserVerified
+        await store.Segments.UpsertCanonicalSegmentAsync(new CanonicalSegment
+        {
+            MediaFileId = ep3.MediaFileId,
+            SeriesId = series.SeriesId,
+            Kind = SegmentKind.Recap,
+            StartSeconds = 0,
+            EndSeconds = 40,
+            DurationMs = 1_440_000,
+            Provenance = new SegmentProvenance
+            {
+                OriginKind = SegmentOriginKind.LocalAnalysis,
+                ProviderId = "local",
+                Confidence = 0.85,
+                VerificationState = SegmentVerificationState.AutoConfirmed
+            }
+        });
+        var verified = await engine.BatchVerifyFilesAsync([ep3.MediaFileId], [SegmentKind.Recap], projectAfter: false);
+        Assert.Equal(1, verified.SegmentsUpdated);
+        var recap = (await store.Segments.GetSegmentsForFileAsync(ep3.MediaFileId)).Single(s => s.Kind == SegmentKind.Recap);
+        Assert.Equal(SegmentVerificationState.UserVerified, recap.Provenance.VerificationState);
+    }
+
+    [Fact]
+    public async Task RealtimeIngestTrackerWaitsForWriteStabilityBeforeReleasingFile()
+    {
+        var tracker = new RealtimeIngestTracker();
+        var filePath = Path.Combine(_tempRoot, "incoming - S01E04.mkv");
+        await File.WriteAllBytesAsync(filePath, new byte[1024]);
+
+        Assert.True(tracker.EnqueueCandidateFile(filePath, "m1", "FileSystemWatcher", quietPeriodSeconds: 2));
+
+        // Simulate file still growing when quiet period expires -> must NOT release yet!
+        await File.WriteAllBytesAsync(filePath, new byte[4096]);
+        var firstDrain = tracker.DrainStableFiles(DateTimeOffset.UtcNow.AddSeconds(10));
+        Assert.Empty(firstDrain);
+        Assert.Equal(1, tracker.Snapshot().PendingStabilizingCount);
+
+        // Now file stops growing -> next drain after extended quiet window releases it cleanly!
+        var secondDrain = tracker.DrainStableFiles(DateTimeOffset.UtcNow.AddSeconds(40));
+        Assert.Single(secondDrain);
+        Assert.Equal(filePath, secondDrain[0].FullPath);
+        Assert.Equal(0, tracker.Snapshot().PendingStabilizingCount);
+    }
+
+    [Fact]
+    public async Task CustomArtworkOverridesLocalPosterAndMultiSidecarSubtitlesSelectPerTrack()
+    {
+        var dataDir = Path.Combine(_tempRoot, "art-data");
+        var seriesDir = Path.Combine(_tempRoot, "art-media", "MyShow");
+        Directory.CreateDirectory(seriesDir);
+
+        var localPoster = Path.Combine(seriesDir, "poster.jpg");
+        await File.WriteAllBytesAsync(localPoster, new byte[512]);
+
+        var videoPath = Path.Combine(seriesDir, "MyShow - S01E01.mkv");
+        await File.WriteAllBytesAsync(videoPath, new byte[256]);
+        await File.WriteAllTextAsync(Path.Combine(seriesDir, "MyShow - S01E01.chs.srt"), """
+            1
+            00:00:01,000 --> 00:00:03,000
+            简体中文字幕测试
+            """);
+        await File.WriteAllTextAsync(Path.Combine(seriesDir, "MyShow - S01E01.eng.srt"), """
+            1
+            00:00:01,000 --> 00:00:03,000
+            English Subtitle Test
+            """);
+
+        var svc = new MediaArtworkAndStreamService(
+            dataDir,
+            new FFmpegMediaProbeService(),
+            () => new HttpClient(),
+            NullLogger<MediaArtworkAndStreamService>.Instance);
+
+        var series = new MediaSeries { Title = "MyShow", RootPath = seriesDir };
+
+        // Custom artwork overrides local poster.jpg
+        await svc.SaveCustomSeriesArtworkAsync(series.SeriesId, ArtworkKind.Poster, new byte[600], "image/png");
+        Assert.True(svc.HasCustomArtwork(series.SeriesId, ArtworkKind.Poster));
+        var resolvedCustom = await svc.ResolveSeriesArtworkAsync(series, ArtworkKind.Poster);
+        Assert.NotNull(resolvedCustom);
+        Assert.Equal("custom", resolvedCustom.Source);
+        Assert.Equal("image/png", resolvedCustom.ContentType);
+
+        // Clearing custom artwork falls back cleanly to local poster.jpg
+        svc.ClearCustomSeriesArtwork(series.SeriesId, ArtworkKind.Poster);
+        Assert.False(svc.HasCustomArtwork(series.SeriesId, ArtworkKind.Poster));
+        var resolvedLocal = await svc.ResolveSeriesArtworkAsync(series, ArtworkKind.Poster);
+        Assert.NotNull(resolvedLocal);
+        Assert.Equal("local-file", resolvedLocal.Source);
+
+        // Multi-sidecar subtitle probe & per-track WebVTT selection
+        var file = new MediaFileItem
+        {
+            Title = "EP1",
+            StorageMountId = "m1",
+            RelativePath = "MyShow/MyShow - S01E01.mkv",
+            CanonicalPath = videoPath,
+            DurationMs = 120_000
+        };
+        var pbInfo = await svc.ProbePlaybackInfoAsync(file);
+        Assert.True(pbInfo.HasSubtitles);
+        Assert.NotNull(pbInfo.SubtitleTracks);
+        Assert.Equal(2, pbInfo.SubtitleTracks!.Count);
+
+        var chsTrack = pbInfo.SubtitleTracks.Single(t => t.Language == "zh-CN");
+        var engTrack = pbInfo.SubtitleTracks.Single(t => t.Language == "en");
+
+        var vttChs = await svc.BuildWebVttAsync(file, trackId: chsTrack.TrackId);
+        var vttEng = await svc.BuildWebVttAsync(file, trackId: engTrack.TrackId);
+        Assert.Contains("简体中文字幕测试", vttChs);
+        Assert.DoesNotContain("English Subtitle Test", vttChs);
+        Assert.Contains("English Subtitle Test", vttEng);
+        Assert.DoesNotContain("简体中文字幕测试", vttEng);
+    }
+
+    [Fact]
+    public void OptionalAuthServiceEnforcesPasswordApiKeyAndWebhookSecretOnlyWhenConfigured()
+    {
+        // Default disabled -> completely transparent
+        var disabled = new OptionalAuthService(adminPassword: "", apiKey: "", webhookSecret: "");
+        Assert.False(disabled.AuthRequired);
+        Assert.True(disabled.IsRequestAuthenticated(new DefaultHttpContext().Request));
+        Assert.True(disabled.VerifyWebhookSecret(new DefaultHttpContext().Request));
+
+        // Enabled -> enforces secrets
+        var enabled = new OptionalAuthService(adminPassword: "secret-pass", apiKey: "api-123", webhookSecret: "wh-999");
+        Assert.True(enabled.AuthRequired);
+        Assert.False(enabled.IsRequestAuthenticated(new DefaultHttpContext().Request));
+
+        // Valid API key header
+        var apiCtx = new DefaultHttpContext();
+        apiCtx.Request.Headers["X-Api-Key"] = "api-123";
+        Assert.True(enabled.IsRequestAuthenticated(apiCtx.Request));
+
+        // Signed session token round-trip
+        Assert.True(enabled.VerifyAdminPassword("secret-pass"));
+        Assert.False(enabled.VerifyAdminPassword("wrong"));
+        var token = enabled.IssueSessionToken();
+        Assert.True(enabled.ValidateSessionToken(token));
+        Assert.False(enabled.ValidateSessionToken(token + "tampered"));
+
+        // Webhook secret via query or header
+        var badWh = new DefaultHttpContext();
+        Assert.False(enabled.VerifyWebhookSecret(badWh.Request));
+        var okWh = new DefaultHttpContext();
+        okWh.Request.Headers["X-TimeNotch-Secret"] = "wh-999";
+        Assert.True(enabled.VerifyWebhookSecret(okWh.Request));
+    }
+}

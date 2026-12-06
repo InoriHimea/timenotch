@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://timenotch.local/schema/v1.season-pack.schema.json",
+  "$id": "https://inorihimea.github.io/timenotch-registry/schema/v1.season-pack.schema.json",
   "title": "TimeNotch Central Registry Season Pack v1",
   "type": "object",
   "additionalProperties": false,

@@ -4,7 +4,7 @@ import React, { createContext, useContext, useEffect, useMemo, useState } from "
 
 export type SurfaceMode = "dark" | "light";
 
-export type AccentThemeId = "cyan" | "violet" | "emerald" | "amber" | "coral" | "rose";
+export type AccentThemeId = "mint" | "amber" | "cyan" | "violet" | "emerald" | "coral" | "rose";
 
 export interface AccentPreset {
   id: AccentThemeId;
@@ -15,7 +15,10 @@ export interface AccentPreset {
   accent: string;
   accent2: string;
   accentHover: string;
-  accentSoft: string;
+  accentTextLight: string;
+  accentTextDark: string;
+  accentSoftLight: string;
+  accentSoftDark: string;
   accentSoft2: string;
   accentGlow: string;
   onAccent: string;
@@ -23,87 +26,122 @@ export interface AccentPreset {
 
 export const ACCENT_PRESETS: AccentPreset[] = [
   {
+    id: "mint",
+    name: "Tofa 翠青",
+    tagline: "影院黑 · 极净海报墙",
+    swatch: "#2dd4bf",
+    swatch2: "#10b981",
+    accent: "#14b8a6",
+    accent2: "#10b981",
+    accentHover: "#0d9488",
+    accentTextLight: "#0f766e",
+    accentTextDark: "#2dd4bf",
+    accentSoftLight: "rgba(20, 184, 166, 0.12)",
+    accentSoftDark: "rgba(45, 212, 191, 0.16)",
+    accentSoft2: "rgba(16, 185, 129, 0.10)",
+    accentGlow: "rgba(45, 212, 191, 0.30)",
+    onAccent: "#052e2b"
+  },
+  {
+    id: "amber",
+    name: "胶片琥珀",
+    tagline: "暖纸 · 专业剪辑台",
+    swatch: "#d97706",
+    swatch2: "#b45309",
+    accent: "#d97706",
+    accent2: "#b45309",
+    accentHover: "#b45309",
+    accentTextLight: "#b45309",
+    accentTextDark: "#fbbf24",
+    accentSoftLight: "rgba(217, 119, 6, 0.12)",
+    accentSoftDark: "rgba(245, 158, 11, 0.16)",
+    accentSoft2: "rgba(180, 83, 9, 0.09)",
+    accentGlow: "rgba(217, 119, 6, 0.28)",
+    onAccent: "#ffffff"
+  },
+  {
     id: "cyan",
-    name: "CrossWatch 极光青",
-    tagline: "冰青 → 电光蓝",
+    name: "CrossWatch 冰青",
+    tagline: "冰青 · 状态强调",
     swatch: "#06b6d4",
     swatch2: "#3b82f6",
     accent: "#06b6d4",
     accent2: "#3b82f6",
-    accentHover: "#22d3ee",
-    accentSoft: "rgba(6, 182, 212, 0.16)",
-    accentSoft2: "rgba(59, 130, 246, 0.14)",
-    accentGlow: "rgba(6, 182, 212, 0.42)",
-    onAccent: "#03131a"
+    accentHover: "#0891b2",
+    accentTextLight: "#0e7490",
+    accentTextDark: "#22d3ee",
+    accentSoftLight: "rgba(6, 182, 212, 0.12)",
+    accentSoftDark: "rgba(6, 182, 212, 0.16)",
+    accentSoft2: "rgba(59, 130, 246, 0.10)",
+    accentGlow: "rgba(6, 182, 212, 0.28)",
+    onAccent: "#ffffff"
   },
   {
     id: "violet",
-    name: "Jellyfin 霓虹紫",
-    tagline: "幻紫 → 赛博洋红",
-    swatch: "#8b5cf6",
-    swatch2: "#d946ef",
-    accent: "#8b5cf6",
-    accent2: "#d946ef",
-    accentHover: "#a78bfa",
-    accentSoft: "rgba(139, 92, 246, 0.18)",
-    accentSoft2: "rgba(217, 70, 239, 0.14)",
-    accentGlow: "rgba(139, 92, 246, 0.44)",
+    name: "Jellyfin 幻紫",
+    tagline: "幻紫 · 状态强调",
+    swatch: "#7c3aed",
+    swatch2: "#a855f7",
+    accent: "#7c3aed",
+    accent2: "#a855f7",
+    accentHover: "#6d28d9",
+    accentTextLight: "#6d28d9",
+    accentTextDark: "#c4b5fd",
+    accentSoftLight: "rgba(124, 58, 237, 0.11)",
+    accentSoftDark: "rgba(124, 58, 237, 0.17)",
+    accentSoft2: "rgba(168, 85, 247, 0.09)",
+    accentGlow: "rgba(124, 58, 237, 0.28)",
     onAccent: "#ffffff"
   },
   {
     id: "emerald",
-    name: "Silo 矩阵翠",
-    tagline: "翡翠 → 量子青",
-    swatch: "#10b981",
-    swatch2: "#06b6d4",
-    accent: "#10b981",
-    accent2: "#06b6d4",
-    accentHover: "#34d399",
-    accentSoft: "rgba(16, 185, 129, 0.17)",
-    accentSoft2: "rgba(6, 182, 212, 0.14)",
-    accentGlow: "rgba(16, 185, 129, 0.40)",
-    onAccent: "#021912"
-  },
-  {
-    id: "amber",
-    name: "胶片熔金",
-    tagline: "琥珀 → 炽热橙",
-    swatch: "#f59e0b",
-    swatch2: "#f97316",
-    accent: "#f59e0b",
-    accent2: "#f97316",
-    accentHover: "#fbbf24",
-    accentSoft: "rgba(245, 158, 11, 0.17)",
-    accentSoft2: "rgba(249, 115, 22, 0.14)",
-    accentGlow: "rgba(245, 158, 11, 0.42)",
-    onAccent: "#1f1102"
+    name: "Silo 翡翠",
+    tagline: "翡翠 · 状态强调",
+    swatch: "#059669",
+    swatch2: "#10b981",
+    accent: "#059669",
+    accent2: "#10b981",
+    accentHover: "#047857",
+    accentTextLight: "#047857",
+    accentTextDark: "#34d399",
+    accentSoftLight: "rgba(5, 150, 105, 0.11)",
+    accentSoftDark: "rgba(16, 185, 129, 0.16)",
+    accentSoft2: "rgba(16, 185, 129, 0.09)",
+    accentGlow: "rgba(5, 150, 105, 0.26)",
+    onAccent: "#ffffff"
   },
   {
     id: "coral",
-    name: "珊瑚超新星",
-    tagline: "珊瑚 → 绯红脉冲",
-    swatch: "#ff6b52",
-    swatch2: "#ec4899",
-    accent: "#ff6b52",
-    accent2: "#ec4899",
-    accentHover: "#ff8570",
-    accentSoft: "rgba(255, 107, 82, 0.17)",
-    accentSoft2: "rgba(236, 72, 153, 0.14)",
-    accentGlow: "rgba(255, 107, 82, 0.42)",
+    name: "珊瑚朱砂",
+    tagline: "暖橙红 · 状态强调",
+    swatch: "#ea580c",
+    swatch2: "#dc2626",
+    accent: "#ea580c",
+    accent2: "#dc2626",
+    accentHover: "#c2410c",
+    accentTextLight: "#c2410c",
+    accentTextDark: "#fb923c",
+    accentSoftLight: "rgba(234, 88, 12, 0.11)",
+    accentSoftDark: "rgba(234, 88, 12, 0.16)",
+    accentSoft2: "rgba(220, 38, 38, 0.08)",
+    accentGlow: "rgba(234, 88, 12, 0.26)",
     onAccent: "#ffffff"
   },
   {
     id: "rose",
-    name: "Tofa 绯樱光",
-    tagline: "绯红 → 紫罗兰",
-    swatch: "#f43f5e",
-    swatch2: "#a855f7",
-    accent: "#f43f5e",
-    accent2: "#a855f7",
-    accentHover: "#fb7185",
-    accentSoft: "rgba(244, 63, 94, 0.17)",
-    accentSoft2: "rgba(168, 85, 247, 0.14)",
-    accentGlow: "rgba(244, 63, 94, 0.42)",
+    name: "Tofa 绯樱",
+    tagline: "绯红 · 状态强调",
+    swatch: "#e11d48",
+    swatch2: "#be123c",
+    accent: "#e11d48",
+    accent2: "#be123c",
+    accentHover: "#be123c",
+    accentTextLight: "#be123c",
+    accentTextDark: "#fb7185",
+    accentSoftLight: "rgba(225, 29, 72, 0.10)",
+    accentSoftDark: "rgba(244, 63, 94, 0.16)",
+    accentSoft2: "rgba(190, 18, 60, 0.08)",
+    accentGlow: "rgba(225, 29, 72, 0.26)",
     onAccent: "#ffffff"
   }
 ];
@@ -128,10 +166,24 @@ function applyThemeToDom(mode: SurfaceMode, accent: AccentThemeId) {
   root.dataset.theme = mode;
   root.dataset.accent = accent;
   const p = ACCENT_PRESETS.find((x) => x.id === accent) ?? ACCENT_PRESETS[0];
+  const accentText = mode === "light" ? p.accentTextLight : p.accentTextDark;
+  const accentSoft = mode === "light" ? p.accentSoftLight : p.accentSoftDark;
+
+  // Sync both new design tokens (--accent*) and legacy (--tn-accent*)
+  root.style.setProperty("--accent", p.accent);
+  root.style.setProperty("--accent-2", p.accent2);
+  root.style.setProperty("--accent-hover", p.accentHover);
+  root.style.setProperty("--accent-text", accentText);
+  root.style.setProperty("--accent-soft", accentSoft);
+  root.style.setProperty("--accent-soft-2", p.accentSoft2);
+  root.style.setProperty("--accent-glow", p.accentGlow);
+  root.style.setProperty("--on-accent", p.onAccent);
+
   root.style.setProperty("--tn-accent", p.accent);
   root.style.setProperty("--tn-accent-2", p.accent2);
   root.style.setProperty("--tn-accent-hover", p.accentHover);
-  root.style.setProperty("--tn-accent-soft", p.accentSoft);
+  root.style.setProperty("--tn-accent-text", accentText);
+  root.style.setProperty("--tn-accent-soft", accentSoft);
   root.style.setProperty("--tn-accent-soft-2", p.accentSoft2);
   root.style.setProperty("--tn-accent-glow", p.accentGlow);
   root.style.setProperty("--tn-on-accent", p.onAccent);
@@ -139,7 +191,7 @@ function applyThemeToDom(mode: SurfaceMode, accent: AccentThemeId) {
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [mode, setModeState] = useState<SurfaceMode>("dark");
-  const [accent, setAccentState] = useState<AccentThemeId>("cyan");
+  const [accent, setAccentState] = useState<AccentThemeId>("mint");
 
   useEffect(() => {
     try {
@@ -148,12 +200,12 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       const initialMode: SurfaceMode = savedMode === "light" || savedMode === "dark" ? savedMode : "dark";
       const initialAccent: AccentThemeId = ACCENT_PRESETS.some((p) => p.id === savedAccent)
         ? (savedAccent as AccentThemeId)
-        : "cyan";
+        : "mint";
       setModeState(initialMode);
       setAccentState(initialAccent);
       applyThemeToDom(initialMode, initialAccent);
     } catch {
-      applyThemeToDom("dark", "cyan");
+      applyThemeToDom("dark", "mint");
     }
   }, []);
 

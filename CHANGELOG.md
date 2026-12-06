@@ -2,34 +2,38 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
-## [1.0.0] - 2026-12-03
+## [1.0.0] - 2026-12-07
 
 First full-featured, production-ready release of **TimeNotch** (Standalone Media Timeline Sync Hub).
 
 ### Added
 
+- **Real-Time New-File Ingest & Scoped Scan / Rebuild Engine**:
+  - Automatic real-time ingestion of newly landed media & sidecar files: `FileSystemWatcher` for Local mounts, lightweight metadata-diff polling for NFS/SMB mounts, and targeted `HintPath` / `ProviderIds` routing for Jellyfin / Sonarr / TMM webhooks — guarded by a write-stability gate (quiet period + size/mtime stability + shared read check).
+  - Newly ingested files are analyzed immediately with read-only sibling season context (so Chromaprint matches cross-episode OP/ED without re-analyzing or re-projecting untouched episodes).
+  - Scoped Scan & Rebuild modal and API (`AllMounts` / `Mount` / `Series` / `Season` / `File` / `PathPrefix`) with 3 explicit strategies: `Incremental` (first-run / new & changed files only), `RebuildAuto` (strictly preserves `ManualUser` segments & tombstones), and `RebuildAll` (with explicit confirmation guard).
+  - Optional safety-net `IncrementalSweepSchedulerHostedService` (`TIMENOTCH_INCREMENTAL_SWEEP_MINUTES`, disabled by default).
+- **Tofa-Style Poster Wall, Series Detail & Cinema Playback Studio**:
+  - Obsidian dark cinema theme (`Tofa 翠青` default accent + 6 presets, full Light/Dark parity) with high-density 2:3 vertical poster wall, coverage/conflict corner badges, and quick 1-click toggle to flat episode list.
+  - Multi-tier artwork resolution (`Custom Override` → `Local Sidecar` → `Disk Cache` → `.nfo` → optional `TMDB API` → `AniList / Bangumi / Jikan` → free no-key `TVMaze` fallback) + FFmpeg episode still extraction.
+  - Series Metadata & Custom Artwork modal (`PUT /api/v1/series/{id}/metadata`, `POST/DELETE /api/v1/series/{id}/artwork/custom`) for fixing Provider IDs and uploading or linking custom posters/backdrops without mutating media folders.
+  - Full-viewport Cinema Playback & Segment Studio with native `<video>` direct play + FFmpeg fragmented MP4 seekable streaming, multi-audio & multi-subtitle (sidecar + embedded) track switching, volume slider, 1-click Force Transcode fallback, PiP/Fullscreen, live **「跳过片头」** interactive HUD pill, pre-roll skip tester, keyboard marking (`I`/`O`/`Q`/`E`/`Space`/`Cmd+S`), and top-bar single-episode re-analyze / project actions.
+  - Batch management in Series Detail: multi-select episodes for batch user-verification locking, batch projection, and **Season Timing Template Apply** (with relative tail-duration alignment for Credits/Preview and automatic protection of manual segments/tombstones).
 - **Microkernel & 7-Axis SPI Architecture (`F-001`)**:
   - Zero-dependency `TimeNotch.Contracts` and pure `TimeNotch.Core` host with 5-tier provenance arbitration (`ManualUser` > `CentralRegistry` > `ExternalSeed` > `LocalAnalysis` > `ThirdPartyPlatform`), `±1500ms` duration variant isolation, tombstone protection, and `.NET AssemblyLoadContext` + `HTTP/JSON` dual-mode plugin loading.
 - **Multi-Modal Local Analyzers & Seed Importers (`F-002`)**:
   - Embedded chapter analyzer, Chromaprint audio fingerprint analyzer, keyframe visual/credits analyzer, CJK anime preview/recap subtitle analyzer, anime preview deriver, community fallback chain (`IntroDB`, `TheIntroDB`, `AniSkip + ARM`), TMM/Kodi `.nfo` metadata parser, and `.edl` seed importer with inverse-offset & tail-buffer (`-5s`) restoration.
 - **Per-Player Delivery Policy Pipeline (`F-003`)**:
   - Lossless canonical timestamps transformed per connector on delivery: Jellyfin, Silo (`Credits → recap` pure-skip mode), Tofa (`Credits → outro`), and ownership-protected `.edl` sidecars; global and per-kind start/end offsets, `OutroTailBufferSeconds` guardrail, `FirstEpisodeIntroMode` (`Normal` / `SuppressSkip` / `MarkerOnly`), and idempotent payload-hash journals.
-- **Zero-Cost Git + GitHub Pages Central Registry (`F-004`)**:
-  - Path/secret-sanitized deterministic JSON season packs sharded by `tmdb / bangumi / tvdb`, single-commit atomic Git Trees push, `±1500ms` duration variant pull, and `deploy/registry-template/` GitHub Actions site builder.
-- **Asynchronous Background Job Coordinator (`F-006`)**:
-  - FIFO single-worker `BackgroundJobCoordinator` with live progress tracking, cooperative cancellation (`POST /api/v1/jobs/{id}/cancel`), kind-specific deduplication, and non-blocking `/jobs/scan`, `/jobs/project-all`, `/jobs/pull-seeds/{id}`, and `/jobs/registry-push` endpoints.
-- **Pull Existing Player Seeds (`F-007`)**:
-  - `POST /api/v1/connectors/{id}/pull-seeds` and async `POST /api/v1/jobs/pull-seeds/{id}` plus Web UI Pull Seeds modal with inverse-offset & tail-5s restoration options, merging candidates safely without overwriting `ManualUser` locks, tombstones, or existing local analysis candidates.
-- **Scheduled Central Registry Auto-Push & Multi-Channel Notifications (`F-008`)**:
-  - `RegistryBatchSyncHostedService` periodic auto-push (zero-diff skip) and built-in **Gotify**, **Discord**, and **Generic Webhook** sanitized event notification channels (`/api/v1/notifications` CRUD + test delivery) with Web UI configuration.
-- **CrossWatch-Style Interactive Web Console (`F-005`, `F-009`)**:
-  - Dark Glass / Light Frosted modes + 6 aurora accent themes with zero-FOUC persistence and mobile floating bottom Dock.
-  - Series-grouped library view, Broadcast NLE Workbench with live FFmpeg frame preview, draggable IN/OUT handles, and keyboard shortcuts (`[`/`]`/`,`/`.`, `ArrowLeft`/`ArrowRight`, `Cmd+S`, `Esc`).
-  - Independent filterable Projection Journal drawer, top-bar Job Queue history popover, Per-Kind Offset policy editor, interactive HTTP/JSON external plugin registration with `data/plugins/*.plugin.json` persistence, and Webhook URL generator with live quiet-period queue panel.
-- **PostgreSQL Data Store Plugin (`F-010`)**:
-  - `src/Plugins/TimeNotch.Data.Postgres` (`Npgsql.EntityFrameworkCore.PostgreSQL`) with JSONB columns, retry-on-failure, custom schema support (`TIMENOTCH_POSTGRES_SCHEMA`), and idempotent `IF NOT EXISTS` initialization for shared PostgreSQL 15/16/17 instances via `TIMENOTCH_DATASTORE=postgres`.
-- **Unraid & Container Deployment Templates**:
-  - Multi-stage `deploy/Dockerfile`, `deploy/docker-compose.unraid.yml`, and Unraid Docker Manager XML template `deploy/unraid/my-timenotch.xml`.
+- **Zero-Config Built-In Open-Source Git + GitHub Pages Central Registry (`F-004`)**:
+  - Pre-wired read-only backfill against `InoriHimea/timenotch-registry` (`https://inorihimea.github.io/timenotch-registry`) with zero UI setup; optional `TIMENOTCH_REGISTRY_*` environment variable overrides for self-hosted mirrors and single-commit atomic Git Trees push.
+- **Asynchronous Background Job Coordinator, Pull Seeds & Notifications (`F-006`, `F-007`, `F-008`)**:
+  - FIFO `BackgroundJobCoordinator` with live progress tracking, cooperative cancellation, `RealtimeIngest` job type, Pull Existing Player Seeds modal, scheduled Central Registry auto-push, and built-in **Gotify**, **Discord**, and **Generic Webhook** notification channels.
+- **Optional Zero-Friction Authentication & Health Probe**:
+  - Disabled by default for open LAN use; supports `TIMENOTCH_ADMIN_PASSWORD` (signed HttpOnly cookie + Web UI lock screen), `TIMENOTCH_API_KEY` (`X-Api-Key` / Bearer), `TIMENOTCH_WEBHOOK_SECRET` (inbound webhook verification), and unauthenticated `GET /healthz` container probe.
+- **PostgreSQL Data Store Plugin (`F-010`) & Unraid Deployment Templates**:
+  - `src/Plugins/TimeNotch.Data.Postgres` (`Npgsql.EntityFrameworkCore.PostgreSQL` + JSONB + custom schema) alongside default SQLite WAL.
+  - Multi-stage multi-arch `deploy/Dockerfile` (`linux/amd64`, `linux/arm64`), `deploy/docker-compose.unraid.yml`, and Unraid Docker Manager template `deploy/unraid/my-timenotch.xml`.
 
 ### Fixed
 

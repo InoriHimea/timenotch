@@ -13,10 +13,12 @@
 
 在多媒体服务器并存（如同时运行 Jellyfin、Silo、Tofa、Kodi/Infuse）的家庭影音架构中，正如 **CrossWatch** 统一接管「观看进度与历史状态」，**TimeNotch** 作为独立的**唯一时间轴事实源（Single Source of Truth）**统一接管所有视频的片段时间轴：
 
-1. **一次分析，多端差异化投射**：在拥有独立 GPU（如 Unraid NVDEC）或高性能 CPU 的节点完成音频指纹、关键帧视觉与字幕识别，库内始终保存**无损零偏移（Canonical Raw）**秒数，下发时按每个播放器的脾气实时转换（如独立启停首集跳过、独立前后 `Offset`、`duration - 5s` 护栏、以及针对 **Silo** 将番剧 `Credits` 映射为 `recap` 以避开片尾强制连播遮罩）。
-2. **全链路微内核 SPI（内置即插件）**：`TimeNotch.Core` 仅依赖 `TimeNotch.Contracts`，围绕**存储后端、数据库、元数据、检测分析器、中央库同步、播放器连接器、触发与通知** 7 大扩展轴提供 `.NET .dll` 动态加载与跨语言 `HTTP/JSON Manifest` 双模插件机制。
-3. **五级结构化数据血缘（Provenance）与多片源变体桶**：每条片段强制记录来源血缘（`ManualUser` > `CentralRegistry` > `ExternalSeed` > `LocalAnalysis` > `ThirdPartyPlatform`）及片源总时长 `duration_ms`（`±1500ms` 容差匹配 BD 版与 TV/WebRip 版，杜绝跨版本串台）。
-4. **零成本 Git + GitHub Pages 静态中央库备份**：支持将脱敏后的时间轴按 `tmdb / tvdb / mal / bangumi` 分桶归档并以单次原子 Git Trees Commit 推送至 GitHub 仓库；配套 [`deploy/registry-template`](./deploy/registry-template) 自动通过 GitHub Actions 构建跨平台 ID 静态指针索引与静态检索页，重装或迁移时秒级无损回填。
+1. **新入库即时处理 + 指定范围重建**：本地挂载通过 `FileSystemWatcher`、NFS/SMB 挂载通过轻量增量轮询、以及 Jellyfin/Sonarr/TMM Webhook 精准路径反算，新文件落地并通过写入稳定门控后**立即仅分析新文件（自动借用同季已有文件作为 Chromaprint 只读上下文）并多端投射**；手动扫描仅用于**首次建库**或**按指定范围（挂载 / 剧集 / 季 / 单集 / 路径）重建片段**，彻底避免无意义的全库重跑。
+2. **Tofa 风格海报墙 + 影院播放精修台**：内置高密度 2:3 剧集海报墙（本地侧车 → 自定义封面 → `.nfo` → TMDB / AniList / Bangumi / Jikan / TVMaze 自动解析 + 元数据/封面纠偏）、剧集详情与批量模板套用、以及全屏影院播放工作台（原生 `<video>` 直播 + FFmpeg fMP4 拖动转码、多音轨/多字幕切换、强制转码兜底、实时「跳过片头」HUD 试看与帧级打点）。
+3. **一次分析，多端差异化投射**：在拥有独立 GPU（如 Unraid NVDEC）或高性能 CPU 的节点完成音频指纹、关键帧视觉与字幕识别，库内始终保存**无损零偏移（Canonical Raw）**秒数，下发时按每个播放器的脾气实时转换（如独立启停首集跳过、独立前后 `Offset`、`duration - 5s` 护栏、以及针对 **Silo** 将番剧 `Credits` 映射为 `recap` 以避开片尾强制连播遮罩）。
+4. **全链路微内核 SPI（内置即插件）**：`TimeNotch.Core` 仅依赖 `TimeNotch.Contracts`，围绕**存储后端、数据库、元数据、检测分析器、中央库同步、播放器连接器、触发与通知** 7 大扩展轴提供 `.NET .dll` 动态加载与跨语言 `HTTP/JSON Manifest` 双模插件机制。
+5. **五级结构化数据血缘（Provenance）与多片源变体桶**：每条片段强制记录来源血缘（`ManualUser` > `CentralRegistry` > `ExternalSeed` > `LocalAnalysis` > `ThirdPartyPlatform`）及片源总时长 `duration_ms`（`±1500ms` 容差匹配 BD 版与 TV/WebRip 版，杜绝跨版本串台）。
+6. **零配置开源 Git + GitHub Pages 静态中央库**：默认直接内置官方开源静态中央库 **[InoriHimea/timenotch-registry](https://github.com/InoriHimea/timenotch-registry)**（[`https://inorihimea.github.io/timenotch-registry`](https://inorihimea.github.io/timenotch-registry)），开箱即在本地分析前自动免配置回填；如需切换自建镜像或启用脱敏原子回推，直接通过 `TIMENOTCH_REGISTRY_*` 环境变量替换，无需界面手工配置。
 
 ---
 
@@ -81,7 +83,14 @@ dotnet run --project src/TimeNotch.Server
 - `TIMENOTCH_DATA_DIR`：持久化数据目录（默认 `./data`，容器内为 `/config`），保存 `.master.key`、SQLite 库与外部 `plugins/` 清单。
 - `TIMENOTCH_DATASTORE`：数据库插件选择，`sqlite`（默认 WAL）或 `postgres`（Npgsql）。
 - `TIMENOTCH_POSTGRES_CONNECTION`：当 `TIMENOTCH_DATASTORE=postgres` 时必填的 PostgreSQL 连接串；可选 `TIMENOTCH_POSTGRES_SCHEMA` 指定独立 Schema（共享 `postgresql17` 实例时自动以幂等 `IF NOT EXISTS` 建表）。
+- `TIMENOTCH_REGISTRY_REPO`：可选，替换默认开源中央库仓库（格式 `owner/repo`，默认 `InoriHimea/timenotch-registry`，Pages 地址自动推导）。
+- `TIMENOTCH_REGISTRY_PAGES_URL`：可选，覆盖静态 Pages 基址（默认 `https://inorihimea.github.io/timenotch-registry`）。
+- `TIMENOTCH_REGISTRY_TOKEN`：可选，注入具备目标仓库 `Contents: Read & Write` 权限的 GitHub Fine-Grained PAT 以开启脱敏推送；留空时默认以只读拉取模式运行。
+- `TIMENOTCH_REGISTRY_ENABLED` / `TIMENOTCH_REGISTRY_AUTO_PULL` / `TIMENOTCH_REGISTRY_AUTO_PUSH`：分别控制中央库总开关（默认 `true`）、本地分析前自动拉取（默认 `true`）与定时批量推送（默认 `false`）。
 - `TIMENOTCH_REGISTRY_SYNC_INTERVAL_MINUTES`：Git 静态中央库定时自动推送检查周期（单位分钟，最低 5，默认 360，零 diff 自动跳过）。
+- `TIMENOTCH_INCREMENTAL_SWEEP_MINUTES`：可选兜底增量巡检周期（单位分钟，默认 `0` 关闭；日常新入库由文件监听与 Webhook 即时处理）。
+- `TIMENOTCH_TMDB_API_KEY`：可选 TMDB v3 API Key 或 v4 Bearer Token，用于美剧/电影/番剧高清海报与背景图拉取（留空时自动使用本地侧车、`.nfo`、AniList、Bangumi、Jikan 与免 Key 的 TVMaze）。
+- `TIMENOTCH_ADMIN_PASSWORD` / `TIMENOTCH_API_KEY` / `TIMENOTCH_WEBHOOK_SECRET`：可选零打扰访问鉴权（默认全部关闭，保留内网开箱体验；配置后启用登录锁屏、API Key 与入站 Webhook 密钥校验）。
 
 ### Docker / Unraid 部署
 参见 [`deploy/docker-compose.unraid.yml`](./deploy/docker-compose.unraid.yml) 与 Unraid Docker Manager 模板 [`deploy/unraid/my-timenotch.xml`](./deploy/unraid/my-timenotch.xml)。

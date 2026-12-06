@@ -230,16 +230,17 @@ public sealed class RegistryBatchSyncHostedService(
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var rawMinutes = Environment.GetEnvironmentVariable("TIMENOTCH_REGISTRY_SYNC_INTERVAL_MINUTES");
-        var intervalMinutes = int.TryParse(rawMinutes, out var m) && m >= 5 ? m : 360;
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(intervalMinutes));
+        var initialResolved = RegistryConfigResolver.Resolve();
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(initialResolved.SyncIntervalMinutes));
 
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
             try
             {
-                var cfg = await dataStore.Settings.GetRegistryConfigAsync(stoppingToken);
-                if (!cfg.Enabled || !cfg.AutoPushBatch || jobs.HasActiveJob(BackgroundJobKind.RegistryPush))
+                var persisted = await dataStore.Settings.GetRegistryConfigAsync(stoppingToken);
+                var resolved = RegistryConfigResolver.Resolve(persisted);
+                var cfg = resolved.Config;
+                if (!cfg.Enabled || !cfg.AutoPushBatch || !resolved.HasAccessToken || jobs.HasActiveJob(BackgroundJobKind.RegistryPush))
                 {
                     continue;
                 }
@@ -265,11 +266,12 @@ public sealed class RegistryBatchSyncHostedService(
                         var summary = await provider.PushSanitizedBatchAsync(cfg, allSeries, allFiles, allSegments, ct);
                         if (summary.Pushed && !string.IsNullOrWhiteSpace(summary.CommitSha))
                         {
-                            await dataStore.Settings.SaveRegistryConfigAsync(cfg with
-                            {
-                                LastSyncedCommitSha = summary.CommitSha,
-                                LastSyncedAtUtc = DateTimeOffset.UtcNow
-                            }, ct);
+                            await dataStore.Settings.SaveRegistryConfigAsync(
+                                RegistryConfigResolver.ScrubForPersistence(cfg) with
+                                {
+                                    LastSyncedCommitSha = summary.CommitSha,
+                                    LastSyncedAtUtc = DateTimeOffset.UtcNow
+                                }, ct);
 
                             await engine.DispatchNotificationsAsync(
                                 "registry_push",

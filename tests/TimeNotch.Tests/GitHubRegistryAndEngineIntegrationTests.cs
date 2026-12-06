@@ -177,4 +177,74 @@ public sealed class GitHubRegistryAndEngineIntegrationTests
             Directory.Delete(tempRoot, recursive: true);
         }
     }
+
+    [Fact]
+    public void RegistryConfigResolver_UsesOpenSourceDefaultsAndOverridesViaEnvVars()
+    {
+        // 1. Default without env vars: enabled, built-in InoriHimea/timenotch-registry, auto-pull on, read-only (no token)
+        var legacyPersisted = new RegistrySyncConfig
+        {
+            Enabled = false,
+            RepositoryOwner = "",
+            RepositoryName = "timenotch-registry",
+            PagesBaseUrl = null,
+            LastSyncedCommitSha = "abcdef1234567"
+        };
+
+        var def = RegistryConfigResolver.Resolve(legacyPersisted, _ => null);
+        Assert.False(def.IsOverriddenByEnv);
+        Assert.Empty(def.ActiveEnvOverrides);
+        Assert.False(def.HasAccessToken);
+        Assert.True(def.Config.Enabled);
+        Assert.True(def.Config.AutoPullBeforeLocalAnalysis);
+        Assert.False(def.Config.AutoPushBatch);
+        Assert.Equal("InoriHimea", def.Config.RepositoryOwner);
+        Assert.Equal("timenotch-registry", def.Config.RepositoryName);
+        Assert.Equal("main", def.Config.Branch);
+        Assert.Equal("https://inorihimea.github.io/timenotch-registry", def.Config.PagesBaseUrl);
+        Assert.Null(def.Config.LastSyncedCommitSha); // stale commit from mismatched legacy owner ignored
+
+        // 2. Preserves LastSyncedCommitSha when repo matches
+        var matchingPersisted = new RegistrySyncConfig
+        {
+            RepositoryOwner = "InoriHimea",
+            RepositoryName = "timenotch-registry",
+            LastSyncedCommitSha = "1234567890abcdef"
+        };
+        var withSyncState = RegistryConfigResolver.Resolve(matchingPersisted, _ => null);
+        Assert.Equal("1234567890abcdef", withSyncState.Config.LastSyncedCommitSha);
+
+        // 3. Env var overrides (slug + auto-derived Pages URL + token + origins excluding CentralRegistry)
+        var overridden = RegistryConfigResolver.Resolve(matchingPersisted, key => key switch
+        {
+            RegistryConfigResolver.EnvRepo => "https://github.com/CustomOrg/my-segments.git",
+            RegistryConfigResolver.EnvBranch => "release",
+            RegistryConfigResolver.EnvToken => "github_pat_test_secret",
+            RegistryConfigResolver.EnvAutoPush => "true",
+            RegistryConfigResolver.EnvMinConfidence => "0.85",
+            RegistryConfigResolver.EnvDurationToleranceMs => "2000",
+            RegistryConfigResolver.EnvSyncIntervalMinutes => "120",
+            RegistryConfigResolver.EnvAllowedOrigins => "ManualUser,CentralRegistry,ThirdPartyPlatform",
+            _ => null
+        });
+
+        Assert.True(overridden.IsOverriddenByEnv);
+        Assert.True(overridden.HasAccessToken);
+        Assert.Equal("CustomOrg", overridden.Config.RepositoryOwner);
+        Assert.Equal("my-segments", overridden.Config.RepositoryName);
+        Assert.Equal("release", overridden.Config.Branch);
+        Assert.Equal("https://customorg.github.io/my-segments", overridden.Config.PagesBaseUrl);
+        Assert.True(overridden.Config.AutoPushBatch);
+        Assert.Equal(0.85, overridden.Config.MinConfidenceToPush);
+        Assert.Equal(2000, overridden.Config.DurationToleranceMs);
+        Assert.Equal(120, overridden.SyncIntervalMinutes);
+        Assert.Contains(SegmentOriginKind.ManualUser, overridden.Config.AllowedPushOrigins);
+        Assert.Contains(SegmentOriginKind.ThirdPartyPlatform, overridden.Config.AllowedPushOrigins);
+        Assert.DoesNotContain(SegmentOriginKind.CentralRegistry, overridden.Config.AllowedPushOrigins);
+        Assert.Null(overridden.Config.LastSyncedCommitSha); // repo changed -> stale SHA cleared
+
+        // ScrubForPersistence must never persist the env token
+        var scrubbed = RegistryConfigResolver.ScrubForPersistence(overridden.Config);
+        Assert.Null(scrubbed.EncryptedAccessToken);
+    }
 }

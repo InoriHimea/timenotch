@@ -53,6 +53,6 @@ VOLUME ["/config", "/media"]
 EXPOSE 5180
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:5180/api/v1/system/overview >/dev/null || exit 1
+    CMD curl -fsS http://127.0.0.1:5180/healthz >/dev/null || exit 1
 
 ENTRYPOINT ["dotnet", "TimeNotch.Server.dll"]

@@ -1,12 +1,15 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Bell,
+  ChevronDown,
   Download,
+  FolderSearch,
   HardDrive,
   History,
   Link2,
+  MoreHorizontal,
   Pencil,
   PlugZap,
   Plus,
@@ -19,13 +22,32 @@ import {
 import {
   apiFetch,
   BackgroundJobSnapshot,
+  formatEnumLabel,
+  IngestStatusSnapshotDto,
+  MountWatchMode,
   NotificationChannelDto,
   notifyJobStarted,
+  openScopedScanModal,
   SCAN_COMPLETED_EVENT,
   SegmentKind,
   WebhookQueueResponse
 } from "@/lib/api";
-import { EmptyState, Eyebrow, Field, Notice, PageHeader, ProviderBadge, Toggle } from "@/components/ui";
+import {
+  ActionButton,
+  EmptyState,
+  Eyebrow,
+  Field,
+  KindChip,
+  Notice,
+  PageHeader,
+  ProviderBadge,
+  SlidingSegmented,
+  StatusBadge,
+  Switch,
+  Toggle,
+  Tooltip
+} from "@/components/ui";
+import { useToast } from "@/components/ToastProvider";
 import { ProjectionJournalDrawer } from "@/components/ProjectionJournalDrawer";
 import { PullSeedsConnectorTarget, PullSeedsModal } from "@/components/PullSeedsModal";
 import { NotificationsAndWebhooksSection } from "@/components/NotificationsAndWebhooksSection";
@@ -33,6 +55,7 @@ import { NotificationsAndWebhooksSection } from "@/components/NotificationsAndWe
 type StorageKind = "Local" | "Nfs" | "Smb" | "ExternalPlugin";
 type FirstEpisodeIntroMode = "Normal" | "SuppressSkip" | "MarkerOnly";
 type SiloCreditsDeliveryMode = "NativeCredits" | "RemapToRecapPureSkip" | "Disabled";
+type ConnectionsTab = "all" | "storage" | "connectors" | "notifications" | "webhooks";
 
 interface PathMapping {
   targetKey: string;
@@ -52,6 +75,10 @@ interface Mount {
   readOnly: boolean;
   enabled: boolean;
   pathMappings: PathMapping[];
+  watchEnabled?: boolean;
+  watchMode?: MountWatchMode;
+  pollingIntervalSeconds?: number;
+  ingestQuietPeriodSeconds?: number;
 }
 
 interface Policy {
@@ -133,37 +160,53 @@ const emptyMount = (): Mount => ({
   localMountPath: "",
   readOnly: true,
   enabled: true,
-  pathMappings: []
+  pathMappings: [],
+  watchEnabled: true,
+  watchMode: "Auto",
+  pollingIntervalSeconds: 60,
+  ingestQuietPeriodSeconds: 15
 });
 
 export default function ConnectionsPage() {
-  const [activeTab, setActiveTab] = useState<"all" | "storage" | "connectors" | "notifications" | "webhooks">("all");
+  const { pushToast } = useToast();
+  const [activeTab, setActiveTab] = useState<ConnectionsTab>("all");
   const [mounts, setMounts] = useState<Mount[]>([]);
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [notifications, setNotifications] = useState<NotificationChannelDto[]>([]);
   const [webhookQueue, setWebhookQueue] = useState<WebhookQueueResponse | null>(null);
+  const [ingestStatus, setIngestStatus] = useState<IngestStatusSnapshotDto | null>(null);
+  const [savingSweep, setSavingSweep] = useState(false);
   const [connectorTypes, setConnectorTypes] = useState<PluginConnectorOption[]>(FALLBACK_CONNECTOR_TYPES);
   const [mountDraft, setMountDraft] = useState<Mount | null>(null);
   const [connDraft, setConnDraft] = useState<Connector | null>(null);
+  const [notifDraftOpen, setNotifDraftOpen] = useState(false);
   const [pullTarget, setPullTarget] = useState<PullSeedsConnectorTarget | null>(null);
   const [journalOpen, setJournalOpen] = useState(false);
   const [journalConnectorId, setJournalConnectorId] = useState("");
+  const [addConnMenuOpen, setAddConnMenuOpen] = useState(false);
+  const [openOverflowId, setOpenOverflowId] = useState<string | null>(null);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ tone: "ok" | "error" | "info"; text: string } | null>(null);
 
+  const addConnMenuRef = useRef<HTMLDivElement | null>(null);
+  const overflowRootRef = useRef<HTMLDivElement | null>(null);
+
   const load = useCallback(async () => {
     try {
-      const [m, c, p, n, wq] = await Promise.all([
+      const [m, c, p, n, wq, ing] = await Promise.all([
         apiFetch<Mount[]>("/mounts"),
         apiFetch<Connector[]>("/connectors"),
         apiFetch<{ connectors?: PluginConnectorOption[] }>("/plugins").catch(() => ({ connectors: undefined })),
         apiFetch<NotificationChannelDto[]>("/notifications").catch(() => []),
-        apiFetch<WebhookQueueResponse>("/webhooks/queue").catch(() => null)
+        apiFetch<WebhookQueueResponse>("/webhooks/queue").catch(() => null),
+        apiFetch<IngestStatusSnapshotDto>("/ingest/status").catch(() => null)
       ]);
       setMounts(m);
       setConnectors(c);
       setNotifications(n);
       setWebhookQueue(wq);
+      setIngestStatus(ing);
       if (p.connectors && p.connectors.length > 0) {
         setConnectorTypes(p.connectors);
       }
@@ -181,22 +224,115 @@ export default function ConnectionsPage() {
     return () => window.removeEventListener(SCAN_COMPLETED_EVENT, onDone);
   }, [load]);
 
+  useEffect(() => {
+    if (!addConnMenuOpen && !openOverflowId) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (addConnMenuOpen && addConnMenuRef.current && !addConnMenuRef.current.contains(target)) {
+        setAddConnMenuOpen(false);
+      }
+      if (openOverflowId && overflowRootRef.current && !overflowRootRef.current.contains(target)) {
+        setOpenOverflowId(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setAddConnMenuOpen(false);
+        setOpenOverflowId(null);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [addConnMenuOpen, openOverflowId]);
+
+  function handleTabChange(next: ConnectionsTab) {
+    setActiveTab(next);
+    window.requestAnimationFrame(() => {
+      const targetId =
+        next === "all"
+          ? "connections-top"
+          : next === "storage"
+            ? "section-storage"
+            : next === "connectors"
+              ? "section-connectors"
+              : next === "notifications"
+                ? "section-notifications"
+                : "section-webhooks";
+      const el = document.getElementById(targetId);
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        if (rect.top < 110 || rect.top > window.innerHeight * 0.65) {
+          el.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      }
+    });
+  }
+
   async function saveMount() {
     if (!mountDraft) return;
     if (!mountDraft.name.trim() || !mountDraft.localMountPath.trim()) {
       setMsg({ tone: "error", text: "请填写挂载名称与容器内挂载路径。" });
       return;
     }
+    const isNewMount = !mountDraft.mountId;
     setBusy(true);
     try {
-      await apiFetch("/mounts", { method: "POST", body: JSON.stringify(mountDraft) });
+      const saved = await apiFetch<Mount>("/mounts", { method: "POST", body: JSON.stringify(mountDraft) });
       setMountDraft(null);
-      setMsg({ tone: "ok", text: "存储挂载已保存，凭据已通过 AES-GCM 加密存储。" });
+      setMsg({
+        tone: "ok",
+        text: isNewMount
+          ? "新存储挂载已保存并启动实时入库监听！建议立即执行一次「首次初始化扫描」以建库，后续新文件将自动即时处理。"
+          : "存储挂载已保存，凭据已通过 AES-GCM 加密存储，监听配置已即时生效。"
+      });
+      pushToast(isNewMount ? "存储挂载已创建并开启实时监听" : "存储挂载已保存", "ok");
       await load();
+      if (isNewMount && saved.mountId) {
+        openScopedScanModal({ scope: "Mount", mountId: saved.mountId, mode: "Incremental" });
+      }
     } catch (e) {
       setMsg({ tone: "error", text: e instanceof Error ? e.message : "保存失败" });
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function updateSweepSchedule(minutes: number) {
+    setSavingSweep(true);
+    try {
+      await apiFetch("/ingest/sweep-schedule", {
+        method: "PUT",
+        body: JSON.stringify({ incrementalSweepMinutes: minutes })
+      });
+      pushToast(minutes > 0 ? `已开启兜底增量巡检：每 ${minutes} 分钟` : "已关闭定时巡检（仅使用实时监听与 Webhook）", "ok");
+      await load();
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : "保存巡检设置失败", "error");
+    } finally {
+      setSavingSweep(false);
+    }
+  }
+
+  async function toggleMountEnabled(m: Mount, nextEnabled: boolean) {
+    const id = m.mountId ?? m.name;
+    setTogglingId(`mount:${id}`);
+    try {
+      await apiFetch("/mounts", {
+        method: "POST",
+        body: JSON.stringify({ ...m, enabled: nextEnabled, plainCredentials: "", clearCredentials: false })
+      });
+      pushToast(nextEnabled ? `已启用挂载「${m.name}」` : `已暂停挂载「${m.name}」`, "ok");
+      await load();
+    } catch (e) {
+      const errText = e instanceof Error ? e.message : "切换挂载状态失败";
+      setMsg({ tone: "error", text: errText });
+      pushToast(errText, "error");
+    } finally {
+      setTogglingId(null);
     }
   }
 
@@ -219,6 +355,7 @@ export default function ConnectionsPage() {
       await apiFetch("/connectors", { method: "POST", body: JSON.stringify(payload) });
       setConnDraft(null);
       setMsg({ tone: "ok", text: "连接器与差异化下发策略已保存。" });
+      pushToast("连接器策略已保存", "ok");
       await load();
     } catch (e) {
       setMsg({ tone: "error", text: e instanceof Error ? e.message : "保存失败" });
@@ -227,18 +364,48 @@ export default function ConnectionsPage() {
     }
   }
 
-  async function testConnector(id: string) {
-    setBusy(true);
+  async function toggleConnectorEnabled(c: Connector, nextEnabled: boolean) {
+    const id = c.connectorId ?? c.name;
+    setTogglingId(`conn:${id}`);
+    try {
+      const payload: Connector = {
+        ...c,
+        enabled: nextEnabled,
+        plainAuthSecret: "",
+        clearAuthSecret: false,
+        policy: {
+          ...c.policy,
+          perKindStartOffset: cleanOffsetMap(c.policy.perKindStartOffset),
+          perKindEndOffset: cleanOffsetMap(c.policy.perKindEndOffset)
+        }
+      };
+      await apiFetch("/connectors", { method: "POST", body: JSON.stringify(payload) });
+      pushToast(nextEnabled ? `已启用连接器「${c.name}」` : `已暂停连接器「${c.name}」`, "ok");
+      await load();
+    } catch (e) {
+      const errText = e instanceof Error ? e.message : "切换连接器状态失败";
+      setMsg({ tone: "error", text: errText });
+      pushToast(errText, "error");
+    } finally {
+      setTogglingId(null);
+    }
+  }
+
+  async function testConnector(id: string): Promise<boolean> {
     try {
       const r = await apiFetch<{ connected: boolean; serverName: string; version: string; message: string }>(
         `/connectors/${id}/test`,
         { method: "POST" }
       );
-      setMsg({ tone: r.connected ? "ok" : "error", text: `${r.serverName} ${r.version}：${r.message}` });
+      const summary = `${r.serverName} ${r.version}：${r.message}`;
+      setMsg({ tone: r.connected ? "ok" : "error", text: summary });
+      pushToast(summary, r.connected ? "ok" : "error");
+      return r.connected;
     } catch (e) {
-      setMsg({ tone: "error", text: e instanceof Error ? e.message : "连接测试失败" });
-    } finally {
-      setBusy(false);
+      const errText = e instanceof Error ? e.message : "连接测试失败";
+      setMsg({ tone: "error", text: errText });
+      pushToast(errText, "error");
+      return false;
     }
   }
 
@@ -251,8 +418,11 @@ export default function ConnectionsPage() {
       });
       notifyJobStarted(job);
       setMsg({ tone: "ok", text: `全量下发任务已入队（#${job.jobId}），可在顶部实时进度条查看投射进展。` });
+      pushToast(`全量下发任务已入队 (#${job.jobId})`, "ok");
     } catch (e) {
-      setMsg({ tone: "error", text: e instanceof Error ? e.message : "下发失败" });
+      const errText = e instanceof Error ? e.message : "下发失败";
+      setMsg({ tone: "error", text: errText });
+      pushToast(errText, "error");
     } finally {
       setBusy(false);
     }
@@ -263,19 +433,65 @@ export default function ConnectionsPage() {
       return;
     }
     setBusy(true);
+    setOpenOverflowId(null);
     try {
       await apiFetch(path, { method: "DELETE" });
       setMsg({ tone: "ok", text: `已删除「${label}」。` });
+      pushToast(`已删除「${label}」`, "ok");
       await load();
     } catch (e) {
-      setMsg({ tone: "error", text: e instanceof Error ? e.message : "删除失败" });
+      const errText = e instanceof Error ? e.message : "删除失败";
+      setMsg({ tone: "error", text: errText });
+      pushToast(errText, "error");
     } finally {
       setBusy(false);
     }
   }
 
+  const totalCount = mounts.length + connectors.length + notifications.length;
+  const tabOptions: Array<{
+    value: ConnectionsTab;
+    label: string;
+    icon?: React.ReactNode;
+    badge?: React.ReactNode;
+  }> = [
+    {
+      value: "all",
+      label: "全部",
+      badge: <span className="font-mono-tech text-[10.5px] opacity-75 tabular-nums">{totalCount}</span>
+    },
+    {
+      value: "storage",
+      label: "存储",
+      icon: <HardDrive className="w-3.5 h-3.5" />,
+      badge: <span className="font-mono-tech text-[10.5px] opacity-75 tabular-nums">{mounts.length}</span>
+    },
+    {
+      value: "connectors",
+      label: "播放器",
+      icon: <Link2 className="w-3.5 h-3.5" />,
+      badge: <span className="font-mono-tech text-[10.5px] opacity-75 tabular-nums">{connectors.length}</span>
+    },
+    {
+      value: "notifications",
+      label: "通知",
+      icon: <Bell className="w-3.5 h-3.5" />,
+      badge: <span className="font-mono-tech text-[10.5px] opacity-75 tabular-nums">{notifications.length}</span>
+    },
+    {
+      value: "webhooks",
+      label: "Webhook",
+      icon: <Radio className="w-3.5 h-3.5" />,
+      badge: (
+        <span className="font-mono-tech text-[10.5px] opacity-75 tabular-nums">
+          {webhookQueue?.pendingCount ?? 0}
+        </span>
+      )
+    }
+  ];
+
   return (
-    <div>
+    <div id="connections-top">
       <PageHeader
         eyebrow="CONNECTIONS · 存储挂载与播放器策略"
         title="连接与策略"
@@ -288,11 +504,20 @@ export default function ConnectionsPage() {
                 setJournalConnectorId("");
                 setJournalOpen(true);
               }}
-              className="btn-ghost"
+              className="btn btn--secondary btn-ghost"
             >
               <History className="w-3.5 h-3.5" /> 投射流水
             </button>
-            <button type="button" onClick={projectAll} disabled={busy} className="btn-primary">
+            <button
+              type="button"
+              onClick={projectAll}
+              disabled={busy}
+              className={
+                mountDraft || connDraft || notifDraftOpen || pullTarget
+                  ? "btn btn--secondary btn-ghost"
+                  : "btn btn--primary btn-primary"
+              }
+            >
               {busy ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
               强制全量重新下发
             </button>
@@ -300,69 +525,107 @@ export default function ConnectionsPage() {
         }
       />
 
-      <div className="max-w-[1380px] mx-auto px-5 sm:px-6 flex flex-col gap-8">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 flex flex-col gap-8">
         {msg && <Notice tone={msg.tone}>{msg.text}</Notice>}
 
-        {/* CrossWatch-style Segmented View Tabs */}
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="cw-segmented flex-wrap">
-            <button
-              type="button"
-              onClick={() => setActiveTab("all")}
-              className={`cw-seg-item ${activeTab === "all" ? "cw-seg-item-active" : ""}`}
-              style={activeTab === "all" ? { color: "var(--tn-accent)" } : undefined}
-            >
-              全部视图 ({mounts.length + connectors.length + notifications.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab("storage")}
-              className={`cw-seg-item ${activeTab === "storage" ? "cw-seg-item-active" : ""}`}
-              style={activeTab === "storage" ? { color: "var(--tn-accent)" } : undefined}
-            >
-              <HardDrive className="w-3.5 h-3.5" /> 存储挂载 ({mounts.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab("connectors")}
-              className={`cw-seg-item ${activeTab === "connectors" ? "cw-seg-item-active" : ""}`}
-              style={activeTab === "connectors" ? { color: "var(--tn-accent)" } : undefined}
-            >
-              <Link2 className="w-3.5 h-3.5" /> 播放器连接器 ({connectors.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab("notifications")}
-              className={`cw-seg-item ${activeTab === "notifications" ? "cw-seg-item-active" : ""}`}
-              style={activeTab === "notifications" ? { color: "var(--tn-accent)" } : undefined}
-            >
-              <Bell className="w-3.5 h-3.5" /> 通知通道 ({notifications.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab("webhooks")}
-              className={`cw-seg-item ${activeTab === "webhooks" ? "cw-seg-item-active" : ""}`}
-              style={activeTab === "webhooks" ? { color: "var(--tn-accent)" } : undefined}
-            >
-              <Radio className="w-3.5 h-3.5" /> Webhook 触发 ({webhookQueue?.pendingCount ?? 0})
-            </button>
+        {/* Sticky Frosted Segmented Navigation Bar */}
+        <div
+          className="sticky top-[66px] z-20 rounded-[14px] px-2.5 py-2 flex items-center justify-between gap-3"
+          style={{
+            backgroundColor: "color-mix(in srgb, var(--surface) 84%, transparent)",
+            backdropFilter: "blur(14px)",
+            WebkitBackdropFilter: "blur(14px)",
+            border: "1px solid var(--line)",
+            boxShadow: "var(--shadow-sm)"
+          }}
+        >
+          <div className="max-w-full overflow-x-auto">
+            <SlidingSegmented<ConnectionsTab>
+              ariaLabel="连接与策略分类视图"
+              value={activeTab}
+              onChange={handleTabChange}
+              options={tabOptions}
+              className="whitespace-nowrap shrink-0"
+            />
+          </div>
+          <div className="hidden lg:flex items-center gap-2 font-mono-tech text-[11px] shrink-0 pr-1" style={{ color: "var(--ink-3)" }}>
+            <span className="tabular-nums">
+              ONLINE {connectors.filter((c) => c.enabled).length}/{connectors.length}
+            </span>
+            <span>·</span>
+            <span className="tabular-nums">
+              QUEUE {webhookQueue?.pendingCount ?? 0}
+            </span>
           </div>
         </div>
 
         {/* Storage Mounts */}
         {(activeTab === "all" || activeTab === "storage") && (
-          <section className="flex flex-col gap-5">
-            <div className="flex items-end justify-between gap-4">
+          <section id="section-storage" className="scroll-mt-[132px] flex flex-col gap-5">
+            <div className="flex flex-wrap items-end justify-between gap-4">
               <div>
-                <Eyebrow tone="accent">STORAGE BACKENDS · LOCAL / NFS / SMB / PLUGIN</Eyebrow>
-                <h2 className="font-display text-[22px] mt-1" style={{ color: "var(--tn-text)" }}>
-                  存储挂载
+                <Eyebrow>STORAGE BACKENDS · LOCAL / NFS / SMB / REALTIME INGEST</Eyebrow>
+                <h2 className="font-display text-[20px] mt-1" style={{ color: "var(--ink)" }}>
+                  存储挂载与新入库即时处理
                 </h2>
               </div>
-              <button type="button" onClick={() => setMountDraft(emptyMount())} className="btn-ghost">
-                <Plus className="w-4 h-4" /> 添加挂载
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openScopedScanModal({ scope: "AllMounts", mode: "Incremental" })}
+                  className="btn btn--secondary btn-ghost text-[12.5px]"
+                >
+                  <FolderSearch className="w-3.5 h-3.5" /> 首次扫描 / 范围重建
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMountDraft(emptyMount())}
+                  className="btn btn--secondary btn-ghost"
+                >
+                  <Plus className="w-4 h-4" /> 添加挂载
+                </button>
+              </div>
             </div>
+
+            {/* Realtime Ingest & Optional Safety-Net Incremental Sweep Bar */}
+            {ingestStatus && (
+              <div
+                className="rounded-[12px] px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+                style={{
+                  backgroundColor: "var(--surface)",
+                  border: "1px solid var(--line)"
+                }}
+              >
+                <div className="flex flex-wrap items-center gap-2.5 text-[12.5px]">
+                  <Radio className="w-4 h-4 shrink-0" style={{ color: ingestStatus.watcherActive ? "var(--ok)" : "var(--ink-3)" }} />
+                  <span className="font-semibold" style={{ color: "var(--ink)" }}>
+                    新入库即时处理{ingestStatus.watcherActive ? "运行中" : "未启动"}
+                  </span>
+                  <span style={{ color: "var(--ink-3)" }}>
+                    · 监听 {ingestStatus.activeMountCount} 个挂载
+                    {ingestStatus.pendingStabilizingCount > 0
+                      ? ` · ${ingestStatus.pendingStabilizingCount} 个新文件稳定检测中`
+                      : " · Local 走系统监听，NFS/SMB 自动增量轮询"}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2 text-[12px]">
+                  <span style={{ color: "var(--ink-3)" }}>兜底增量巡检：</span>
+                  <select
+                    aria-label="兜底定时增量巡检周期"
+                    disabled={savingSweep}
+                    value={ingestStatus.incrementalSweepMinutes}
+                    onChange={(e) => void updateSweepSchedule(Number(e.target.value))}
+                    className="tn-filter-select text-[12px] py-1"
+                  >
+                    <option value={0}>关闭（仅实时监听 + Webhook）</option>
+                    <option value={60}>每 60 分钟（仅增量）</option>
+                    <option value={360}>每 6 小时（仅增量）</option>
+                    <option value={1440}>每 24 小时（仅增量）</option>
+                  </select>
+                </div>
+              </div>
+            )}
 
             {mounts.length === 0 && !mountDraft && (
               <EmptyState
@@ -372,66 +635,109 @@ export default function ConnectionsPage() {
             )}
 
             <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-4">
-              {mounts.map((m) => (
-                <div key={m.mountId} className="cw-card cw-card-interactive flex flex-col gap-3">
-                  <div className="flex items-center justify-between">
-                    <span className="font-mono-tech text-[11px] uppercase" style={{ color: "var(--tn-text-muted)" }}>
-                      {m.kind} · {m.readOnly ? "READ-ONLY" : "READ-WRITE"}
-                    </span>
-                    <span
-                      className="inline-flex items-center gap-1.5 font-mono-tech text-[10.5px]"
-                      style={{ color: m.enabled ? "var(--tn-ok-text)" : "var(--tn-text-muted)" }}
+              {mounts.map((m, idx) => {
+                const mountKey = m.mountId ?? m.name;
+                return (
+                  <div
+                    key={mountKey}
+                    data-spotlight="true"
+                    style={{ "--i": idx } as React.CSSProperties}
+                    className={`card cw-card card--interactive cw-card-interactive tn-stagger flex flex-col gap-3 ${
+                      !m.enabled ? "card--disabled" : ""
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono-tech text-[11px] uppercase" style={{ color: "var(--ink-3)" }}>
+                        {formatEnumLabel(m.kind)} · {m.readOnly ? "Read-Only" : "Read-Write"}
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <StatusBadge tone={m.enabled ? "online" : "muted"}>
+                          {m.enabled ? "ACTIVE" : "PAUSED"}
+                        </StatusBadge>
+                        <Switch
+                          checked={m.enabled}
+                          disabled={togglingId === `mount:${mountKey}` || busy}
+                          ariaLabel={`切换挂载 ${m.name} 启用状态`}
+                          onChange={(next) => void toggleMountEnabled(m, next)}
+                        />
+                      </div>
+                    </div>
+                    <div className="font-display text-[19px] truncate" style={{ color: "var(--ink)" }}>
+                      {m.name}
+                    </div>
+                    <div
+                      className="font-mono-tech text-[12px] break-all rounded-[8px] px-2.5 py-1.5"
+                      style={{
+                        backgroundColor: "var(--surface-2)",
+                        border: "1px solid var(--line)",
+                        color: "var(--ink-2)"
+                      }}
                     >
-                      <span
-                        className="w-2 h-2 rounded-full"
-                        style={{ backgroundColor: m.enabled ? "#10b981" : "#64748b" }}
+                      {m.localMountPath}
+                    </div>
+                    {m.sourceUriOrUnc && (
+                      <div className="font-mono-tech text-[11px] break-all" style={{ color: "var(--ink-3)" }}>
+                        ← {m.sourceUriOrUnc}
+                      </div>
+                    )}
+                    {m.pathMappings.length > 0 && (
+                      <div className="pt-2.5 flex flex-col gap-1" style={{ borderTop: "1px solid var(--line)" }}>
+                        {m.pathMappings.map((pm, i) => (
+                          <div key={i} className="font-mono-tech text-[11px] break-all" style={{ color: "var(--ink-3)" }}>
+                            [{pm.targetKey}] {pm.hubPrefix} → {pm.targetPrefix}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="font-mono-tech text-[11px] flex flex-wrap items-center gap-1.5" style={{ color: "var(--ink-3)" }}>
+                      <Radio
+                        className="w-3 h-3 shrink-0"
+                        style={{ color: m.watchEnabled !== false && m.enabled ? "var(--ok)" : "var(--ink-3)" }}
                       />
-                      {m.enabled ? "ACTIVE" : "PAUSED"}
-                    </span>
-                  </div>
-                  <div className="font-display text-[19px]" style={{ color: "var(--tn-text)" }}>
-                    {m.name}
-                  </div>
-                  <div className="font-mono-tech text-[12px] break-all" style={{ color: "var(--tn-text-secondary)" }}>
-                    {m.localMountPath}
-                  </div>
-                  {m.sourceUriOrUnc && (
-                    <div className="font-mono-tech text-[11px] break-all" style={{ color: "var(--tn-text-muted)" }}>
-                      ← {m.sourceUriOrUnc}
+                      <span>
+                        {m.watchEnabled === false
+                          ? "即时监听已关闭"
+                          : `即时入库 (${m.watchMode === "Polling" || (m.watchMode !== "FileSystemWatcher" && m.kind !== "Local") ? `每 ${m.pollingIntervalSeconds ?? 60}s 轮询` : "实时监听"} · 静默 ${m.ingestQuietPeriodSeconds ?? 15}s)`}
+                      </span>
                     </div>
-                  )}
-                  {m.pathMappings.length > 0 && (
-                    <div className="pt-2.5 flex flex-col gap-1" style={{ borderTop: "1px solid var(--tn-border)" }}>
-                      {m.pathMappings.map((pm, i) => (
-                        <div key={i} className="font-mono-tech text-[11px] break-all" style={{ color: "var(--tn-text-muted)" }}>
-                          [{pm.targetKey}] {pm.hubPrefix} → {pm.targetPrefix}
-                        </div>
-                      ))}
+                    <div className="cw-card-footer">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openScopedScanModal({
+                            scope: "Mount",
+                            mountId: m.mountId,
+                            mode: "Incremental"
+                          })
+                        }
+                        className="btn btn--secondary btn-secondary-link py-1.5 px-3 text-[12.5px]"
+                        title="仅针对此挂载执行首次增量扫描或按需重建"
+                      >
+                        <FolderSearch className="w-3.5 h-3.5" /> 扫描
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMountDraft({ ...m, plainCredentials: "", clearCredentials: false })}
+                        className="btn btn--secondary btn-secondary-link py-1.5 px-3 text-[12.5px]"
+                      >
+                        <Pencil className="w-3.5 h-3.5" /> 编辑
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => remove(`/mounts/${m.mountId}`, m.name)}
+                        className="btn btn--danger btn-danger-ghost py-1.5 px-3 text-[12.5px] ml-auto"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> 删除
+                      </button>
                     </div>
-                  )}
-                  <div className="cw-card-footer">
-                    <button
-                      type="button"
-                      onClick={() => setMountDraft({ ...m, plainCredentials: "", clearCredentials: false })}
-                      className="btn-secondary-link"
-                    >
-                      <Pencil className="w-3.5 h-3.5" /> 编辑
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => remove(`/mounts/${m.mountId}`, m.name)}
-                      className="btn-danger-ghost ml-auto"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" /> 删除
-                    </button>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             {mountDraft && (
-              <div className="cw-card grid md:grid-cols-2 gap-4" style={{ borderColor: "var(--tn-accent)" }}>
+              <div className="card cw-card grid md:grid-cols-2 gap-4" style={{ borderColor: "var(--line-strong)" }}>
                 <Field label="名称">
                   <input
                     className="input-cw"
@@ -463,7 +769,11 @@ export default function ConnectionsPage() {
                 {mountDraft.kind !== "Local" && (
                   <Field
                     label="共享地址"
-                    hint={mountDraft.kind === "Nfs" ? "例如 192.168.1.10:/volume1/Download/Anime" : "例如 //192.168.1.10/Anime"}
+                    hint={
+                      mountDraft.kind === "Nfs"
+                        ? "例如 192.168.1.10:/volume1/Download/Anime"
+                        : "例如 //192.168.1.10/Anime"
+                    }
                   >
                     <input
                       className="input-cw font-mono-tech"
@@ -484,9 +794,13 @@ export default function ConnectionsPage() {
                     <input
                       type="password"
                       className="input-cw font-mono-tech"
-                      placeholder={mountDraft.encryptedCredentials ? "已加密保存（留空保持不变）" : "username=...,password=..."}
+                      placeholder={
+                        mountDraft.encryptedCredentials ? "已加密保存（留空保持不变）" : "username=...,password=..."
+                      }
                       value={mountDraft.plainCredentials ?? ""}
-                      onChange={(e) => setMountDraft({ ...mountDraft, plainCredentials: e.target.value, clearCredentials: false })}
+                      onChange={(e) =>
+                        setMountDraft({ ...mountDraft, plainCredentials: e.target.value, clearCredentials: false })
+                      }
                     />
                   </Field>
                 )}
@@ -510,13 +824,64 @@ export default function ConnectionsPage() {
                   )}
                 </div>
 
-                <div className="md:col-span-2 pt-3" style={{ borderTop: "1px solid var(--tn-border)" }}>
+                <div className="md:col-span-2 pt-3 grid sm:grid-cols-3 gap-3" style={{ borderTop: "1px solid var(--line)" }}>
+                  <div className="sm:col-span-3 flex items-center justify-between gap-2">
+                    <div>
+                      <Eyebrow>REALTIME INGEST · 新入库即时监听</Eyebrow>
+                      <p className="text-[12px] mt-0.5" style={{ color: "var(--ink-3)" }}>
+                        新文件落地并稳定后自动分析与投射；重扫仅在首次建库或手动重建时使用。
+                      </p>
+                    </div>
+                    <Toggle
+                      checked={mountDraft.watchEnabled ?? true}
+                      onChange={(v) => setMountDraft({ ...mountDraft, watchEnabled: v })}
+                      label="开启实时监听"
+                    />
+                  </div>
+                  {(mountDraft.watchEnabled ?? true) && (
+                    <>
+                      <Field label="感知方式">
+                        <select
+                          className="input-cw text-[12.5px]"
+                          value={mountDraft.watchMode ?? "Auto"}
+                          onChange={(e) => setMountDraft({ ...mountDraft, watchMode: e.target.value as MountWatchMode })}
+                        >
+                          <option value="Auto">Auto（Local 实时 / NFS·SMB 轻量轮询）</option>
+                          <option value="FileSystemWatcher">强制系统实时监听 (inotify)</option>
+                          <option value="Polling">强制轻量目录增量轮询</option>
+                        </select>
+                      </Field>
+                      <Field label="写入稳定静默期 (秒)" hint="确保下载/复制完成后再分析">
+                        <input
+                          type="number"
+                          min={2}
+                          max={300}
+                          className="input-cw font-mono-tech"
+                          value={mountDraft.ingestQuietPeriodSeconds ?? 15}
+                          onChange={(e) => setMountDraft({ ...mountDraft, ingestQuietPeriodSeconds: Number(e.target.value) || 15 })}
+                        />
+                      </Field>
+                      <Field label="轮询检测间隔 (秒)" hint="仅在 Polling 模式生效">
+                        <input
+                          type="number"
+                          min={10}
+                          max={3600}
+                          className="input-cw font-mono-tech"
+                          value={mountDraft.pollingIntervalSeconds ?? 60}
+                          onChange={(e) => setMountDraft({ ...mountDraft, pollingIntervalSeconds: Number(e.target.value) || 60 })}
+                        />
+                      </Field>
+                    </>
+                  )}
+                </div>
+
+                <div className="md:col-span-2 pt-3" style={{ borderTop: "1px solid var(--line)" }}>
                   <Eyebrow>PATH REMAPPING · 跨容器路径映射</Eyebrow>
-                  <p className="text-[12.5px] mt-1" style={{ color: "var(--tn-text-muted)" }}>
+                  <p className="text-[12.5px] mt-1" style={{ color: "var(--ink-3)" }}>
                     播放器看到的路径与 TimeNotch 不同时填写前缀映射。目标键可填连接器 ID，或用 * 匹配全部。
                   </p>
                   {mountDraft.pathMappings.map((pm, i) => (
-                    <div key={i} className="grid grid-cols-[110px_1fr_1fr_auto] gap-2.5 mt-2.5">
+                    <div key={i} className="grid grid-cols-1 sm:grid-cols-[110px_1fr_1fr_auto] gap-2.5 mt-2.5">
                       <input
                         className="input-cw font-mono-tech"
                         value={pm.targetKey}
@@ -548,7 +913,7 @@ export default function ConnectionsPage() {
                       />
                       <button
                         type="button"
-                        className="btn-danger-ghost px-2.5"
+                        className="btn btn--danger btn-danger-ghost px-2.5"
                         aria-label="删除映射规则"
                         onClick={() =>
                           setMountDraft({
@@ -563,7 +928,7 @@ export default function ConnectionsPage() {
                   ))}
                   <button
                     type="button"
-                    className="btn-secondary-link text-[13px] mt-2.5"
+                    className="btn btn--secondary btn-secondary-link text-[12.5px] py-1.5 px-3 mt-2.5"
                     onClick={() =>
                       setMountDraft({
                         ...mountDraft,
@@ -579,10 +944,10 @@ export default function ConnectionsPage() {
                 </div>
 
                 <div className="md:col-span-2 flex gap-3 pt-2">
-                  <button type="button" onClick={saveMount} disabled={busy} className="btn-primary">
+                  <button type="button" onClick={saveMount} disabled={busy} className="btn btn--primary btn-primary">
                     保存挂载
                   </button>
-                  <button type="button" onClick={() => setMountDraft(null)} className="btn-ghost">
+                  <button type="button" onClick={() => setMountDraft(null)} className="btn btn--secondary btn-ghost">
                     取消
                   </button>
                 </div>
@@ -593,33 +958,69 @@ export default function ConnectionsPage() {
 
         {/* Target Connectors */}
         {(activeTab === "all" || activeTab === "connectors") && (
-          <section className="flex flex-col gap-5">
+          <section id="section-connectors" className="scroll-mt-[132px] flex flex-col gap-5">
             <div className="flex flex-wrap items-end justify-between gap-4">
               <div>
-                <Eyebrow tone="accent">TARGET CONNECTORS · 差异化策略投射</Eyebrow>
-                <h2 className="font-display text-[22px] mt-1" style={{ color: "var(--tn-text)" }}>
+                <Eyebrow>TARGET CONNECTORS · 差异化策略投射</Eyebrow>
+                <h2 className="font-display text-[20px] mt-1" style={{ color: "var(--ink)" }}>
                   播放器连接器
                 </h2>
               </div>
-              <div className="flex flex-wrap gap-2">
-                {connectorTypes.map((t) => (
-                  <button
-                    key={t.pluginId}
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() =>
-                      setConnDraft({
-                        pluginId: t.pluginId,
-                        name: t.displayName,
-                        enabled: true,
-                        autoProjectOnChange: true,
-                        policy: defaultPolicy(t.pluginId)
-                      })
-                    }
+
+              {/* Consolidated "+ 添加连接器" Dropdown */}
+              <div ref={addConnMenuRef} className="relative">
+                <button
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded={addConnMenuOpen}
+                  onClick={() => setAddConnMenuOpen((v) => !v)}
+                  className="btn btn--secondary btn-ghost"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  添加连接器
+                  <ChevronDown
+                    className="w-3.5 h-3.5 transition-transform duration-150"
+                    style={{ transform: addConnMenuOpen ? "rotate(180deg)" : "rotate(0deg)" }}
+                  />
+                </button>
+                {addConnMenuOpen && (
+                  <div
+                    role="menu"
+                    className="tn-dropdown-menu absolute left-0 sm:left-auto sm:right-0 top-full mt-2 w-[280px] p-1.5"
                   >
-                    <Plus className="w-3.5 h-3.5" /> {t.displayName}
-                  </button>
-                ))}
+                    <div className="px-2.5 py-1.5 font-mono-tech text-[10.5px] uppercase tracking-wider" style={{ color: "var(--ink-3)" }}>
+                      选择目标连接器类型
+                    </div>
+                    {connectorTypes.map((t) => (
+                      <button
+                        key={t.pluginId}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setAddConnMenuOpen(false);
+                          setConnDraft({
+                            pluginId: t.pluginId,
+                            name: t.displayName,
+                            enabled: true,
+                            autoProjectOnChange: true,
+                            policy: defaultPolicy(t.pluginId)
+                          });
+                        }}
+                        className="w-full text-left px-2.5 py-2 rounded-[8px] flex flex-col gap-1 transition-colors cursor-pointer hover:bg-[var(--surface-2)]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[13px] font-medium" style={{ color: "var(--ink)" }}>
+                            {t.displayName}
+                          </span>
+                          <ProviderBadge pluginId={t.pluginId} />
+                        </div>
+                        <span className="font-mono-tech text-[10.5px] truncate" style={{ color: "var(--ink-3)" }}>
+                          {BUILTIN_CONNECTOR_HINTS[t.pluginId] ?? t.pluginId}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -630,148 +1031,240 @@ export default function ConnectionsPage() {
               />
             )}
 
-            <div className="grid md:grid-cols-2 gap-4">
-              {connectors.map((c) => {
+            <div ref={overflowRootRef} className="grid md:grid-cols-2 gap-4">
+              {connectors.map((c, idx) => {
                 const topAccent =
                   c.pluginId === "connector.jellyfin"
-                    ? "linear-gradient(90deg, #8b5cf6, #d946ef)"
+                    ? "#7c3aed"
                     : c.pluginId === "connector.silo"
-                      ? "linear-gradient(90deg, #10b981, #06b6d4)"
+                      ? "#059669"
                       : c.pluginId === "connector.tofa"
-                        ? "linear-gradient(90deg, #f43f5e, #a855f7)"
+                        ? "#e11d48"
                         : c.pluginId === "connector.edl"
-                          ? "linear-gradient(90deg, #f59e0b, #f97316)"
-                          : "linear-gradient(90deg, var(--tn-accent), var(--tn-accent-2))";
+                          ? "#d97706"
+                          : "var(--accent)";
+                const connKey = c.connectorId ?? c.name;
+                const menuOpen = openOverflowId === connKey;
                 return (
-                <div key={c.connectorId} className="cw-card cw-card-interactive overflow-hidden flex flex-col gap-3.5">
-                  <div className="h-[3px] -mx-5 -mt-5 mb-1" style={{ backgroundImage: topAccent }} />
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <ProviderBadge pluginId={c.pluginId} />
-                        <span
-                          className="font-mono-tech text-[10.5px]"
-                          style={{ color: c.enabled ? "var(--tn-ok-text)" : "var(--tn-text-muted)" }}
-                        >
-                          {c.enabled ? "ONLINE" : "DISABLED"}
-                        </span>
-                      </div>
-                      <div className="font-display text-[19px] mt-1.5 truncate" style={{ color: "var(--tn-text)" }}>
-                        {c.name}
-                      </div>
-                      {c.baseUrl && (
-                        <div className="font-mono-tech text-[11.5px] truncate mt-0.5" style={{ color: "var(--tn-text-muted)" }}>
-                          {c.baseUrl}
+                  <div
+                    key={connKey}
+                    data-spotlight="true"
+                    style={{ "--i": idx } as React.CSSProperties}
+                    className={`card cw-card card--interactive cw-card-interactive tn-stagger flex flex-col gap-3.5 ${
+                      !c.enabled ? "card--disabled" : ""
+                    } ${menuOpen ? "card--menu-open" : ""}`}
+                  >
+                    <div className="tn-card-top-bar" style={{ backgroundColor: topAccent }} />
+
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <ProviderBadge pluginId={c.pluginId} />
+                          <StatusBadge tone={c.enabled ? "online" : "muted"}>
+                            {c.enabled ? "ONLINE" : "DISABLED"}
+                          </StatusBadge>
                         </div>
+                        <div className="font-display text-[18px] mt-1.5 truncate" style={{ color: "var(--ink)" }}>
+                          {c.name}
+                        </div>
+                        {c.baseUrl && (
+                          <div className="font-mono-tech text-[11.5px] truncate mt-0.5" style={{ color: "var(--ink-3)" }}>
+                            {c.baseUrl}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="shrink-0 pt-0.5">
+                        <Switch
+                          checked={c.enabled}
+                          disabled={togglingId === `conn:${connKey}` || busy}
+                          ariaLabel={`切换连接器 ${c.name} 启用状态`}
+                          onChange={(next) => void toggleConnectorEnabled(c, next)}
+                        />
+                      </div>
+                    </div>
+
+                    {/* Compact Monospace Policy Chips with Tooltips */}
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono-tech text-[11px]">
+                      {c.policy.enabledKinds.map((k) => (
+                        <KindChip key={k} kind={k} size="xs" active />
+                      ))}
+                      <Tooltip content={`全局偏移：开始 ${c.policy.startOffsetSeconds >= 0 ? "+" : ""}${c.policy.startOffsetSeconds}s / 结束 ${c.policy.endOffsetSeconds >= 0 ? "+" : ""}${c.policy.endOffsetSeconds}s`}>
+                        <span className="chip-accent tabular-nums cursor-help">
+                          OFFSET {c.policy.startOffsetSeconds >= 0 ? "+" : ""}
+                          {c.policy.startOffsetSeconds}s / {c.policy.endOffsetSeconds >= 0 ? "+" : ""}
+                          {c.policy.endOffsetSeconds}s
+                        </span>
+                      </Tooltip>
+                      <Tooltip content={`片尾护栏：片尾/预告触底时截止于总时长 − ${c.policy.outroTailBufferSeconds}s`}>
+                        <span className="chip-accent tabular-nums cursor-help">
+                          TAIL −{c.policy.outroTailBufferSeconds}s
+                        </span>
+                      </Tooltip>
+                      {c.pluginId === "connector.silo" && (
+                        <Tooltip content="Silo 片尾映射策略（RemapToRecap 避免触发下一集遮罩）">
+                          <span className="chip-accent chip-accent-active cursor-help">
+                            {formatEnumLabel(c.policy.siloCreditsMode)}
+                          </span>
+                        </Tooltip>
                       )}
+                      {c.policy.firstEpisodeIntroMode !== "Normal" && (
+                        <Tooltip content="第一集片头下发策略">
+                          <span className="chip-accent cursor-help">
+                            EP1 {formatEnumLabel(c.policy.firstEpisodeIntroMode)}
+                          </span>
+                        </Tooltip>
+                      )}
+                      {ALL_KINDS.map((k) => {
+                        const ks = c.policy.perKindStartOffset?.[k] ?? 0;
+                        const ke = c.policy.perKindEndOffset?.[k] ?? 0;
+                        if (Math.abs(ks) < 1e-6 && Math.abs(ke) < 1e-6) return null;
+                        return (
+                          <Tooltip key={`pk-${k}`} content={`${k} 分类型叠加偏移`}>
+                            <span className="chip-accent tabular-nums cursor-help">
+                              {k} {ks >= 0 ? "+" : ""}
+                              {ks}s/{ke >= 0 ? "+" : ""}
+                              {ke}s
+                            </span>
+                          </Tooltip>
+                        );
+                      })}
+                    </div>
+
+                    <div className="cw-card-footer">
+                      <ActionButton
+                        disabled={busy || !c.connectorId}
+                        className="btn btn--secondary btn-secondary-link py-1.5 px-3 text-[12.5px]"
+                        successText="已连通"
+                        errorText="连接失败"
+                        onAction={() => testConnector(c.connectorId!)}
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <PlugZap className="w-3.5 h-3.5" /> 测试连接
+                        </span>
+                      </ActionButton>
+
+                      <div className="flex items-center gap-1.5">
+                        <Tooltip content="拉取种子（存量片段逆向导入）">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            aria-label={`从 ${c.name} 拉取种子`}
+                            className="btn btn--icon"
+                            onClick={() =>
+                              setPullTarget({
+                                connectorId: c.connectorId!,
+                                name: c.name,
+                                pluginId: c.pluginId
+                              })
+                            }
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                          </button>
+                        </Tooltip>
+
+                        <Tooltip content="投射流水与排错">
+                          <button
+                            type="button"
+                            aria-label={`查看 ${c.name} 投射流水`}
+                            className="btn btn--icon"
+                            onClick={() => {
+                              setJournalConnectorId(c.connectorId ?? "");
+                              setJournalOpen(true);
+                            }}
+                          >
+                            <History className="w-3.5 h-3.5" />
+                          </button>
+                        </Tooltip>
+
+                        <Tooltip content="编辑连接器与下发策略">
+                          <button
+                            type="button"
+                            aria-label={`编辑 ${c.name} 策略`}
+                            className="btn btn--icon"
+                            onClick={() =>
+                              setConnDraft({
+                                ...c,
+                                policy: {
+                                  ...c.policy,
+                                  perKindStartOffset: c.policy.perKindStartOffset ?? {},
+                                  perKindEndOffset: c.policy.perKindEndOffset ?? {}
+                                },
+                                plainAuthSecret: "",
+                                clearAuthSecret: false
+                              })
+                            }
+                          >
+                            <SlidersHorizontal className="w-3.5 h-3.5" />
+                          </button>
+                        </Tooltip>
+                      </div>
+
+                      {/* Overflow "⋯" Menu */}
+                      <div className="relative ml-auto">
+                        <button
+                          type="button"
+                          aria-label={`${c.name} 更多操作`}
+                          aria-haspopup="menu"
+                          aria-expanded={menuOpen}
+                          className="btn btn--icon"
+                          onClick={() => setOpenOverflowId((cur) => (cur === connKey ? null : connKey))}
+                        >
+                          <MoreHorizontal className="w-4 h-4" />
+                        </button>
+                        {menuOpen && (
+                          <div
+                            role="menu"
+                            className="tn-dropdown-menu absolute right-0 bottom-full mb-2 w-[176px] p-1.5"
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setOpenOverflowId(null);
+                                setConnDraft({
+                                  ...c,
+                                  policy: {
+                                    ...c.policy,
+                                    perKindStartOffset: c.policy.perKindStartOffset ?? {},
+                                    perKindEndOffset: c.policy.perKindEndOffset ?? {}
+                                  },
+                                  plainAuthSecret: "",
+                                  clearAuthSecret: false
+                                });
+                              }}
+                              className="w-full text-left px-2.5 py-1.5 rounded-[8px] text-[12.5px] flex items-center gap-2 cursor-pointer hover:bg-[var(--surface-2)]"
+                              style={{ color: "var(--ink)" }}
+                            >
+                              <SlidersHorizontal className="w-3.5 h-3.5" style={{ color: "var(--ink-3)" }} />
+                              编辑策略
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              disabled={busy}
+                              onClick={() => void remove(`/connectors/${c.connectorId}`, c.name)}
+                              className="w-full text-left px-2.5 py-1.5 rounded-[8px] text-[12.5px] flex items-center gap-2 cursor-pointer hover:bg-[var(--danger-soft)]"
+                              style={{ color: "var(--danger-fg)" }}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              删除连接器
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
-
-                  <div className="flex flex-wrap gap-1.5 font-mono-tech text-[10.5px] uppercase">
-                    {c.policy.enabledKinds.map((k) => (
-                      <span key={k} className="chip-accent chip-accent-active text-[10px]">
-                        {k}
-                      </span>
-                    ))}
-                    <span className="chip-accent">
-                      OFFSET {c.policy.startOffsetSeconds >= 0 ? "+" : ""}
-                      {c.policy.startOffsetSeconds}s / {c.policy.endOffsetSeconds >= 0 ? "+" : ""}
-                      {c.policy.endOffsetSeconds}s
-                    </span>
-                    <span className="chip-accent">TAIL −{c.policy.outroTailBufferSeconds}s</span>
-                    {c.pluginId === "connector.silo" && (
-                      <span className="chip-accent" style={{ borderColor: "var(--tn-accent)", color: "var(--tn-accent)" }}>
-                        {c.policy.siloCreditsMode === "RemapToRecapPureSkip" ? "ED → RECAP" : c.policy.siloCreditsMode}
-                      </span>
-                    )}
-                    {c.policy.firstEpisodeIntroMode !== "Normal" && (
-                      <span className="chip-accent">EP1 {c.policy.firstEpisodeIntroMode}</span>
-                    )}
-                    {ALL_KINDS.map((k) => {
-                      const ks = c.policy.perKindStartOffset?.[k] ?? 0;
-                      const ke = c.policy.perKindEndOffset?.[k] ?? 0;
-                      if (Math.abs(ks) < 1e-6 && Math.abs(ke) < 1e-6) return null;
-                      return (
-                        <span key={`pk-${k}`} className="chip-accent">
-                          {k} {ks >= 0 ? "+" : ""}
-                          {ks}s/{ke >= 0 ? "+" : ""}
-                          {ke}s
-                        </span>
-                      );
-                    })}
-                  </div>
-
-                  <div className="cw-card-footer">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      className="btn-secondary-link"
-                      onClick={() => testConnector(c.connectorId!)}
-                    >
-                      <PlugZap className="w-3.5 h-3.5" /> 测试连接
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      className="btn-secondary-link"
-                      onClick={() =>
-                        setPullTarget({
-                          connectorId: c.connectorId!,
-                          name: c.name,
-                          pluginId: c.pluginId
-                        })
-                      }
-                    >
-                      <Download className="w-3.5 h-3.5" /> 拉取种子
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-secondary-link"
-                      onClick={() => {
-                        setJournalConnectorId(c.connectorId ?? "");
-                        setJournalOpen(true);
-                      }}
-                    >
-                      <History className="w-3.5 h-3.5" /> 流水
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-secondary-link"
-                      onClick={() =>
-                        setConnDraft({
-                          ...c,
-                          policy: {
-                            ...c.policy,
-                            perKindStartOffset: c.policy.perKindStartOffset ?? {},
-                            perKindEndOffset: c.policy.perKindEndOffset ?? {}
-                          },
-                          plainAuthSecret: "",
-                          clearAuthSecret: false
-                        })
-                      }
-                    >
-                      <SlidersHorizontal className="w-3.5 h-3.5" /> 编辑策略
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      className="btn-danger-ghost ml-auto"
-                      onClick={() => remove(`/connectors/${c.connectorId}`, c.name)}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" /> 删除
-                    </button>
-                  </div>
-                </div>
                 );
               })}
             </div>
 
             {connDraft && (
-              <div className="cw-card grid md:grid-cols-2 gap-4" style={{ borderColor: "var(--tn-accent)" }}>
+              <div className="card cw-card grid md:grid-cols-2 gap-4" style={{ borderColor: "var(--line-strong)" }}>
                 <div className="md:col-span-2 flex items-center justify-between gap-3">
                   <div>
                     <ProviderBadge pluginId={connDraft.pluginId} />
-                    <div className="text-[12.5px] mt-1.5" style={{ color: "var(--tn-text-muted)" }}>
+                    <div className="text-[12.5px] mt-1.5" style={{ color: "var(--ink-3)" }}>
                       {BUILTIN_CONNECTOR_HINTS[connDraft.pluginId] ?? `外部连接器插件 (${connDraft.pluginId})`}
                     </div>
                   </div>
@@ -805,9 +1298,13 @@ export default function ConnectionsPage() {
                       <input
                         type="password"
                         className="input-cw font-mono-tech"
-                        placeholder={connDraft.encryptedAuthSecret ? "已加密保存（留空保持不变）" : "粘贴 API Key / Bearer Token"}
+                        placeholder={
+                          connDraft.encryptedAuthSecret ? "已加密保存（留空保持不变）" : "粘贴 API Key / Bearer Token"
+                        }
                         value={connDraft.plainAuthSecret ?? ""}
-                        onChange={(e) => setConnDraft({ ...connDraft, plainAuthSecret: e.target.value, clearAuthSecret: false })}
+                        onChange={(e) =>
+                          setConnDraft({ ...connDraft, plainAuthSecret: e.target.value, clearAuthSecret: false })
+                        }
                       />
                     </Field>
                   </>
@@ -822,7 +1319,7 @@ export default function ConnectionsPage() {
                   </Field>
                 )}
 
-                <div className="md:col-span-2 pt-3" style={{ borderTop: "1px solid var(--tn-border)" }}>
+                <div className="md:col-span-2 pt-3" style={{ borderTop: "1px solid var(--line)" }}>
                   <Eyebrow>DELIVERY POLICY · 下发策略</Eyebrow>
                   <div className="flex flex-wrap gap-2 mt-2.5">
                     {ALL_KINDS.map((k) => {
@@ -844,9 +1341,7 @@ export default function ConnectionsPage() {
                             })
                           }
                         >
-                          <span className={`chip-accent font-mono-tech text-[11px] uppercase ${on ? "chip-accent-active" : ""}`}>
-                            {k}
-                          </span>
+                          <KindChip kind={k} active={on} showCheck />
                         </button>
                       );
                     })}
@@ -925,14 +1420,12 @@ export default function ConnectionsPage() {
                     <option value="MarkerOnly">仅标记（EDL 强制动作码 2）</option>
                   </select>
                 </Field>
-                <div className="md:col-span-2 pt-3" style={{ borderTop: "1px solid var(--tn-border)" }}>
+                <div className="md:col-span-2 pt-3" style={{ borderTop: "1px solid var(--line)" }}>
                   <Eyebrow>PER-KIND OFFSETS · 分类型独立偏移微调（可选，叠加在全局偏移之上）</Eyebrow>
                   <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2.5 mt-2.5">
                     {ALL_KINDS.map((k) => (
                       <div key={k} className="cw-card-subtle p-2.5 flex flex-col gap-1.5">
-                        <span className="font-mono-tech text-[10.5px] font-semibold uppercase" style={{ color: "var(--tn-accent)" }}>
-                          {k}
-                        </span>
+                        <KindChip kind={k} size="xs" active />
                         <div className="grid grid-cols-2 gap-1.5">
                           <input
                             type="number"
@@ -1033,10 +1526,10 @@ export default function ConnectionsPage() {
                 </div>
 
                 <div className="md:col-span-2 flex gap-3 pt-2">
-                  <button type="button" onClick={saveConnector} disabled={busy} className="btn-primary">
+                  <button type="button" onClick={saveConnector} disabled={busy} className="btn btn--primary btn-primary">
                     保存连接器
                   </button>
-                  <button type="button" onClick={() => setConnDraft(null)} className="btn-ghost">
+                  <button type="button" onClick={() => setConnDraft(null)} className="btn btn--secondary btn-ghost">
                     取消
                   </button>
                 </div>
@@ -1053,18 +1546,20 @@ export default function ConnectionsPage() {
           webhookQueue={webhookQueue}
           onRefresh={load}
           onMessage={setMsg}
+          onDraftOpenChange={setNotifDraftOpen}
         />
       </div>
 
       <PullSeedsModal
         connector={pullTarget}
         onClose={() => setPullTarget(null)}
-        onStarted={(job) =>
+        onStarted={(job) => {
           setMsg({
             tone: "ok",
             text: `已提交「${job.label}」后台任务（#${job.jobId}），可在顶部实时进度条查看导入结果。`
-          })
-        }
+          });
+          pushToast(`已提交「${job.label}」(#${job.jobId})`, "ok");
+        }}
       />
 
       <ProjectionJournalDrawer

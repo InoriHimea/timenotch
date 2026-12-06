@@ -77,30 +77,31 @@ export function PullSeedsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-sm"
       onClick={() => !busy && onClose()}
       role="dialog"
       aria-modal="true"
       aria-label="拉取存量播放器片段种子"
     >
       <div
-        className="w-full max-w-[640px] cw-card p-6 flex flex-col gap-5 max-h-[90vh] overflow-y-auto"
+        className="w-full max-w-[640px] card cw-card p-6 flex flex-col gap-5 max-h-[90vh] overflow-y-auto"
         style={{
-          backgroundColor: "var(--tn-surface-solid)",
-          borderColor: "var(--tn-accent)"
+          backgroundColor: "var(--surface)",
+          borderColor: "var(--line-strong)",
+          boxShadow: "var(--shadow-lg)"
         }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <ProviderBadge pluginId={connector.pluginId} />
-              <Eyebrow tone="accent">PULL SEEDS · 存量片段逆向导入</Eyebrow>
+              <Eyebrow>PULL SEEDS · 存量片段逆向导入</Eyebrow>
             </div>
-            <h2 className="font-display text-[22px] mt-1.5" style={{ color: "var(--tn-text)" }}>
+            <h2 className="font-display text-[22px] mt-1.5" style={{ color: "var(--ink)" }}>
               从「{connector.name}」拉取历史片段
             </h2>
-            <p className="text-[13px] mt-1" style={{ color: "var(--tn-text-secondary)" }}>
+            <p className="text-[13px] mt-1" style={{ color: "var(--ink-2)" }}>
               将播放器中已积累的历史时间轴以 <span className="font-mono-tech">ExternalSeed</span>{" "}
               血缘导入候选池并参与仲裁，可还原历史偏移与尾缓冲截断。
             </p>
@@ -109,7 +110,7 @@ export function PullSeedsModal({
             type="button"
             onClick={onClose}
             disabled={busy}
-            className="btn-ghost p-2 shrink-0"
+            className="btn btn--icon shrink-0"
             aria-label="关闭弹窗"
           >
             <X className="w-4 h-4" />
@@ -119,15 +120,15 @@ export function PullSeedsModal({
         <div
           className="rounded-[12px] p-3.5 flex items-start gap-2.5 text-[12.5px]"
           style={{
-            backgroundColor: "var(--tn-accent-soft)",
-            border: "1px solid color-mix(in srgb, var(--tn-accent) 32%, transparent)",
-            color: "var(--tn-text-secondary)"
+            backgroundColor: "var(--accent-soft)",
+            border: "1px solid color-mix(in srgb, var(--accent) 32%, transparent)",
+            color: "var(--ink-2)"
           }}
         >
-          <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" style={{ color: "var(--tn-accent)" }} />
+          <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" style={{ color: "var(--accent-text)" }} />
           <span>
             安全边界：仅匹配当前媒体库已收录且时长容差在 ±1500ms 内的剧集；所有已锁定的{" "}
-            <strong style={{ color: "var(--tn-text)" }}>ManualUser</strong> 人工精修片段与已写入墓碑的类型绝不会被覆盖。
+            <strong style={{ color: "var(--ink)" }}>ManualUser</strong> 人工精修片段与已写入墓碑的类型绝不会被覆盖。
           </span>
         </div>
 
@@ -205,11 +206,11 @@ export function PullSeedsModal({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-3 pt-2" style={{ borderTop: "1px solid var(--tn-border)" }}>
-          <button type="button" onClick={onClose} disabled={busy} className="btn-ghost">
+        <div className="flex flex-wrap items-center justify-end gap-3 pt-3" style={{ borderTop: "1px solid var(--line)" }}>
+          <button type="button" onClick={onClose} disabled={busy} className="btn btn--secondary btn-ghost">
             取消
           </button>
-          <button type="button" onClick={submit} disabled={busy} className="btn-primary">
+          <button type="button" onClick={submit} disabled={busy} className="btn btn--primary btn-primary">
             {busy ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
             启动后台拉取任务
           </button>

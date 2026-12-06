@@ -27,10 +27,10 @@
 - 方法：挑选单集测试剧集通过精修台保存后，只读查询目标播放器 API 与客户端播放跳过按钮表现。
 - 通过标准：投射流水状态为 `Synced`，目标播放器客户端按各自独立偏移与护栏正常显示跳过。
 
-## [待验证] V-004 — 真实 GitHub 仓库原子推送与 GitHub Pages 静态回填（2026-12-02）
+## [待验证] V-004 — 真实 GitHub 仓库原子推送与非空数据包 Pages 回填（2026-12-03）
 
-- 对象：`TimeNotch.Registry.GitHub` 与 `deploy/registry-template/`（F-004 / F-008）。
-- 待验证：使用 `deploy/registry-template/` 初始化测试仓库，在 `/registry/` 配置细粒度 PAT 执行异步推送，验证 Git Trees 单次原子提交、GitHub Actions 自动构建 `_site/v1/` 及清空本地库后从 Pages 秒级回填。
-- 当前状态：已完成脱敏打包、时长变体匹配单测与控制台预览验收；尚未在真实 GitHub 仓库与 Pages 站点验证推拉。
-- 方法：检查目标仓库提交历史与 `https://<owner>.github.io/<repo>/v1/catalog.json`，验证 JSON 内零本地路径/密钥。
-- 通过标准：单次 commit 成功、Pages 静态索引 200 可访问、跨 ID 回填命中准确。
+- 对象：`TimeNotch.Registry.GitHub`、`RegistryConfigResolver` 与公开中央库 `InoriHimea/timenotch-registry`（F-004 / F-008）。
+- 待验证：通过环境变量 `TIMENOTCH_REGISTRY_TOKEN` 注入细粒度 PAT 后执行一次异步推送，验证 Git Trees 单次原子提交写入非空剧集数据包、GitHub Actions 自动重编 `_site/v1/` 及清空本地库后从 Pages 秒级回填。
+- 当前状态：已完成脱敏打包、时长变体匹配、环境变量覆盖解析单测；已创建开源中央库 `InoriHimea/timenotch-registry` 并成功部署 GitHub Pages（`https://inorihimea.github.io/timenotch-registry/v1/catalog.json`、首页与 Schema 均实测 HTTP 200）；尚待注入真实写权限 PAT 完成一次非空推送与回填实测。
+- 方法：在容器注入 `TIMENOTCH_REGISTRY_TOKEN` 触发 `POST /api/v1/jobs/registry-push`，核对仓库提交历史与 `https://inorihimea.github.io/timenotch-registry/v1/catalog.json` 中零本地路径/密钥。
+- 通过标准：单次 commit 成功、Pages 静态索引包含对应剧集、跨 ID 回填命中准确。

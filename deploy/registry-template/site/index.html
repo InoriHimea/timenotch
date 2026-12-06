@@ -3,19 +3,21 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>TimeNotch 静态时间轴中央归档库</title>
+  <title>TimeNotch 开源静态时间轴中央库</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=JetBrains+Mono:wght@400&family=Noto+Sans+SC:wght@400;500&family=Space+Grotesk:wght@400&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap" rel="stylesheet">
   <style>
     :root {
-      --canvas: #ffffff;
-      --soft-stone: #eeece7;
-      --primary: #17171c;
-      --ink: #212121;
-      --muted: #75758a;
-      --hairline: #d9d9dd;
-      --coral: #ff7759;
-      --coral-soft: #ffad9b;
+      --canvas: #F7F6F2;
+      --surface: #FFFFFF;
+      --well: #F4F3EE;
+      --ink: #18181B;
+      --secondary: #52525B;
+      --muted: #71717A;
+      --hairline: rgba(24, 24, 27, 0.08);
+      --accent: #D97706;
+      --accent-text: #B45309;
+      --accent-soft: rgba(217, 119, 6, 0.10);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -23,59 +25,132 @@
       color: var(--ink);
       font-family: "Inter", "Noto Sans SC", system-ui, sans-serif;
       line-height: 1.5;
-      padding: 40px 24px 80px;
-      max-width: 1200px;
+      padding: 36px 24px 72px;
+      max-width: 1120px;
       margin: 0 auto;
     }
-    .mono { font-family: "JetBrains Mono", monospace; font-size: 13px; letter-spacing: 0.02em; font-variant-numeric: tabular-nums; }
-    h1 { font-family: "Space Grotesk", "Noto Sans SC", sans-serif; font-weight: 400; font-size: 48px; letter-spacing: -0.02em; line-height: 1.1; margin-top: 8px; }
-    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin: 32px 0; }
-    .card { background: var(--soft-stone); border-radius: 8px; padding: 24px; }
-    input {
-      width: 100%; padding: 12px 16px; border: 1px solid var(--hairline); border-radius: 4px;
-      font-size: 16px; outline: none; margin-bottom: 24px;
+    .mono { font-family: "JetBrains Mono", monospace; font-size: 12px; letter-spacing: 0.02em; font-variant-numeric: tabular-nums; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 16px; margin-bottom: 24px; }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .mark {
+      width: 32px; height: 32px; border-radius: 8px;
+      background: var(--accent-soft); border: 1px solid rgba(217, 119, 6, 0.28);
+      display: flex; align-items: center; justify-content: center;
     }
-    input:focus { border-color: #9b60aa; }
+    h1 { font-family: "Space Grotesk", "Noto Sans SC", sans-serif; font-weight: 600; font-size: 28px; letter-spacing: -0.02em; line-height: 1.2; margin-top: 4px; }
+    .lead { color: var(--secondary); font-size: 14px; margin-top: 6px; max-width: 680px; }
+    .nav-links { display: flex; gap: 10px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 8px;
+      font-size: 13px; font-weight: 500; text-decoration: none;
+      background: var(--surface); color: var(--ink); border: 1px solid var(--hairline);
+      box-shadow: 0 1px 2px rgba(24, 24, 27, 0.04);
+    }
+    .btn:hover { background: var(--well); }
+    .stats {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+      background: var(--surface); border: 1px solid var(--hairline); border-radius: 12px;
+      box-shadow: 0 1px 2px rgba(24, 24, 27, 0.04); overflow: hidden; margin-bottom: 20px;
+    }
+    .stat { padding: 18px 22px; border-right: 1px solid var(--hairline); }
+    .stat:last-child { border-right: none; }
+    .stat-label { font-size: 12px; color: var(--muted); font-weight: 500; }
+    .stat-val { font-family: "Space Grotesk", sans-serif; font-size: 26px; font-weight: 600; margin-top: 4px; }
+    .panel {
+      background: var(--surface); border: 1px solid var(--hairline); border-radius: 12px;
+      box-shadow: 0 1px 2px rgba(24, 24, 27, 0.04); padding: 20px;
+    }
+    input {
+      width: 100%; padding: 10px 14px; border: 1px solid var(--hairline); border-radius: 8px;
+      background: var(--well); color: var(--ink); font-size: 14px; outline: none; margin-bottom: 16px;
+    }
+    input:focus { border-color: var(--accent); background: var(--surface); }
     .row {
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-      padding: 18px 0; border-top: 1px solid var(--hairline); gap: 12px;
+      padding: 14px 0; border-top: 1px solid var(--hairline); gap: 12px;
     }
+    .row:first-child { border-top: none; }
     .chip {
-      display: inline-block; padding: 4px 10px; border: 1px solid var(--coral-soft);
-      color: var(--coral); border-radius: 8px; font-size: 12px; margin-right: 6px;
+      display: inline-block; padding: 3px 9px; border: 1px solid rgba(217, 119, 6, 0.25);
+      background: var(--accent-soft); color: var(--accent-text);
+      border-radius: 6px; font-size: 12px; margin-right: 6px; text-decoration: none;
     }
-    a { color: #1863dc; text-decoration: underline; font-size: 14px; }
+    .chip:hover { border-color: var(--accent); }
+    .empty { padding: 28px 12px; text-align: center; color: var(--muted); font-size: 13.5px; }
+    @media (max-width: 640px) {
+      .stats { grid-template-columns: 1fr; }
+      .stat { border-right: none; border-bottom: 1px solid var(--hairline); }
+      .stat:last-child { border-bottom: none; }
+    }
   </style>
 </head>
 <body>
-  <div class="mono" style="color: var(--coral);">TIMENOTCH · STATIC CENTRAL REGISTRY V1</div>
-  <h1>媒体片段时间轴归档目录</h1>
+  <header>
+    <div>
+      <div class="brand">
+        <div class="mark">
+          <svg width="18" height="18" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <path d="M4 16H10.5L13.8 9.5L18.2 22.5L21.5 16H28" stroke="#D97706" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="13.8" cy="9.5" r="2.2" fill="#D97706"/>
+            <circle cx="18.2" cy="22.5" r="2.2" fill="#D97706"/>
+          </svg>
+        </div>
+        <span class="mono" style="color: var(--muted);">TIMENOTCH · OPEN STATIC REGISTRY V1</span>
+      </div>
+      <h1>开源媒体片段时间轴中央库</h1>
+      <p class="lead">零成本静态 JSON 索引（按 TMDB / Bangumi / TVDB 分桶，零本地路径与密钥），TimeNotch 默认内置自动拉取回填。</p>
+    </div>
+    <div class="nav-links">
+      <a class="btn" href="./v1/catalog.json">catalog.json</a>
+      <a class="btn" href="https://github.com/InoriHimea/timenotch" target="_blank" rel="noreferrer">TimeNotch 主仓库</a>
+    </div>
+  </header>
+
   <div class="stats">
-    <div class="card"><div class="mono" style="color: var(--muted);">ARCHIVED SERIES</div><div id="seriesCount" style="font-size: 32px; margin-top: 6px;">0</div></div>
-    <div class="card"><div class="mono" style="color: var(--muted);">TOTAL SEGMENTS</div><div id="segCount" style="font-size: 32px; margin-top: 6px;">0</div></div>
-    <div class="card"><div class="mono" style="color: var(--muted);">API ENDPOINT</div><div class="mono" style="margin-top: 10px;">/v1/catalog.json</div></div>
+    <div class="stat">
+      <div class="stat-label">已收录剧集</div>
+      <div id="seriesCount" class="stat-val">0</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">脱敏时间轴片段</div>
+      <div id="segCount" class="stat-val">0</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">静态索引接口</div>
+      <div class="mono" style="margin-top: 10px; color: var(--accent-text);">/v1/catalog.json</div>
+    </div>
   </div>
-  <input id="q" type="search" placeholder="按作品名、TMDB / TVDB / MAL / Bangumi ID 检索..." />
-  <div id="list"></div>
+
+  <div class="panel">
+    <input id="q" type="search" placeholder="按作品名、TMDB / TVDB / MAL / Bangumi ID 检索…" />
+    <div id="list"><div class="empty">正在读取静态目录…</div></div>
+  </div>
+
   <script>
     let items = [];
+    const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
     const render = (filter = "") => {
       const kw = filter.trim().toLowerCase();
       const matched = items.filter(s =>
         !kw ||
-        s.title.toLowerCase().includes(kw) ||
+        (s.title || "").toLowerCase().includes(kw) ||
         (s.original_title && s.original_title.toLowerCase().includes(kw)) ||
         Object.values(s.ids || {}).some(v => String(v).toLowerCase().includes(kw))
       );
-      document.getElementById("list").innerHTML = matched.map(s => `
+      const listEl = document.getElementById("list");
+      if (matched.length === 0) {
+        listEl.innerHTML = `<div class="empty">${items.length === 0 ? "当前中央库尚未归档剧集数据包，欢迎通过 TimeNotch 或 Pull Request 贡献脱敏时间轴。" : "未找到匹配的剧集记录。"}</div>`;
+        return;
+      }
+      listEl.innerHTML = matched.map(s => `
         <div class="row">
           <div>
-            <div style="font-size: 18px;">${s.title} ${s.year ? `<span style="color:#75758a">(${s.year})</span>` : ""}</div>
-            <div class="mono" style="color:#75758a; margin-top:4px;">${Object.entries(s.ids || {}).map(([k,v]) => `${k.toUpperCase()}:${v}`).join(" · ")}</div>
+            <div style="font-size: 16px; font-weight: 500;">${esc(s.title)} ${s.year ? `<span style="color:var(--muted)">(${esc(s.year)})</span>` : ""}</div>
+            <div class="mono" style="color:var(--muted); margin-top:4px;">${Object.entries(s.ids || {}).map(([k,v]) => `${esc(k.toUpperCase())}:${esc(v)}`).join(" · ")}</div>
           </div>
           <div>
-            ${(s.seasons || []).map(n => `<a class="chip mono" href="./${s.series_base}/s${String(n).padStart(2,"0")}.json">S${String(n).padStart(2,"0")}</a>`).join("")}
-            <span class="mono" style="margin-left:8px;">${s.segment_count} 片段</span>
+            ${(s.seasons || []).map(n => `<a class="chip mono" href="./${esc(s.series_base)}/s${String(n).padStart(2,"0")}.json">S${String(n).padStart(2,"0")}</a>`).join("")}
+            <span class="mono" style="margin-left:6px; color: var(--secondary);">${Number(s.segment_count) || 0} 片段</span>
           </div>
         </div>
       `).join("");
@@ -85,7 +160,9 @@
       document.getElementById("seriesCount").textContent = items.length;
       document.getElementById("segCount").textContent = items.reduce((a, b) => a + (b.segment_count || 0), 0);
       render();
-    }).catch(() => {});
+    }).catch(() => {
+      document.getElementById("list").innerHTML = `<div class="empty">暂时无法加载 /v1/catalog.json。</div>`;
+    });
     document.getElementById("q").addEventListener("input", e => render(e.target.value));
   </script>
 </body>

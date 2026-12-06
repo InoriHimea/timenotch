@@ -92,7 +92,16 @@ builder.Services.AddSingleton(sp =>
         .First());
 
 builder.Services.AddSingleton<TimeNotchEngine>();
+builder.Services.AddSingleton<RealtimeIngestTracker>();
+builder.Services.AddSingleton(sp => new OptionalAuthService(signingSeed: Path.Combine(dataDir, ".master.key")));
+builder.Services.AddSingleton(sp => new MediaArtworkAndStreamService(
+    dataDir,
+    ffmpegProbe,
+    () => sp.GetRequiredService<IHttpClientFactory>().CreateClient(),
+    sp.GetRequiredService<ILogger<MediaArtworkAndStreamService>>()));
 builder.Services.AddHostedService<QuietPeriodSchedulerHostedService>();
+builder.Services.AddHostedService<MediaIngestWatcherHostedService>();
+builder.Services.AddHostedService<IncrementalSweepSchedulerHostedService>();
 builder.Services.AddHostedService<RegistryBatchSyncHostedService>();
 
 var app = builder.Build();
@@ -103,8 +112,11 @@ await dataStore.InitializeAsync();
 
 var pluginRegistry = app.Services.GetRequiredService<TimeNotchPluginRegistry>();
 var engine = app.Services.GetRequiredService<TimeNotchEngine>();
+var artworkStreamService = app.Services.GetRequiredService<MediaArtworkAndStreamService>();
 var jobCoordinator = app.Services.GetRequiredService<BackgroundJobCoordinator>();
 var multiNotifier = app.Services.GetRequiredService<ConfiguredMultiChannelNotifier>();
+var ingestTracker = app.Services.GetRequiredService<RealtimeIngestTracker>();
+var authService = app.Services.GetRequiredService<OptionalAuthService>();
 
 // ============================================================================
 // Static Next.js Export Hosting (wwwroot/) — MUST run before UseRouting() so
@@ -142,11 +154,121 @@ app.UseStaticFiles();
 app.UseRouting();
 app.UseCors();
 
+// Optional zero-friction authentication middleware (disabled by default unless TIMENOTCH_ADMIN_PASSWORD or TIMENOTCH_API_KEY is set)
+app.Use(async (context, next) =>
+{
+    var path = context.Request.Path.Value ?? "";
+    if (!authService.AuthRequired ||
+        !path.StartsWith("/api/v1/", StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWith("/api/v1/auth/", StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWith("/api/v1/webhooks/", StringComparison.OrdinalIgnoreCase))
+    {
+        await next();
+        return;
+    }
+
+    if (authService.IsRequestAuthenticated(context.Request))
+    {
+        await next();
+        return;
+    }
+
+    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+    await context.Response.WriteAsJsonAsync(new
+    {
+        error = "需要登录或提供有效 API Key 才能访问 TimeNotch API。",
+        authRequired = true,
+        passwordLoginEnabled = authService.PasswordLoginEnabled,
+        apiKeyEnabled = authService.ApiKeyEnabled
+    });
+});
+
+// Lightweight unauthenticated health probe for Docker/Kubernetes HEALTHCHECK
+app.MapGet("/healthz", () => Results.Ok(new { status = "ok", utc = DateTimeOffset.UtcNow }));
+
 // ============================================================================
 // REST API v1
 // ============================================================================
 
 var api = app.MapGroup("/api/v1");
+
+// --- Optional Auth Endpoints ---
+
+api.MapGet("/auth/status", (HttpRequest request) => Results.Ok(new
+{
+    authRequired = authService.AuthRequired,
+    authenticated = authService.IsRequestAuthenticated(request),
+    passwordLoginEnabled = authService.PasswordLoginEnabled,
+    apiKeyEnabled = authService.ApiKeyEnabled,
+    webhookSecretEnabled = authService.WebhookSecretEnabled
+}));
+
+api.MapPost("/auth/login", (AuthLoginDto dto, HttpResponse response) =>
+{
+    if (!authService.AuthRequired)
+    {
+        return Results.Ok(new { authenticated = true, authRequired = false });
+    }
+
+    if (!authService.PasswordLoginEnabled || !authService.VerifyAdminPassword(dto.Password))
+    {
+        return Results.Json(new { error = "管理员密码不正确。" }, statusCode: StatusCodes.Status401Unauthorized);
+    }
+
+    var token = authService.IssueSessionToken();
+    response.Cookies.Append(OptionalAuthService.SessionCookieName, token, new CookieOptions
+    {
+        HttpOnly = true,
+        SameSite = SameSiteMode.Lax,
+        Path = "/",
+        MaxAge = TimeSpan.FromDays(14)
+    });
+    return Results.Ok(new { authenticated = true, authRequired = true });
+});
+
+api.MapPost("/auth/logout", (HttpResponse response) =>
+{
+    response.Cookies.Delete(OptionalAuthService.SessionCookieName, new CookieOptions { Path = "/" });
+    return Results.Ok(new { authenticated = false });
+});
+
+// --- Realtime Ingest & Incremental Sweep Status ---
+
+api.MapGet("/ingest/status", () => Results.Ok(ingestTracker.Snapshot()));
+
+api.MapPut("/ingest/sweep-schedule", async (SweepScheduleUpdateDto dto, CancellationToken ct) =>
+{
+    var minutes = dto.IncrementalSweepMinutes <= 0 ? 0 : Math.Clamp(dto.IncrementalSweepMinutes, 15, 10080);
+    await dataStore.Settings.SetKeyValueAsync(IncrementalSweepSchedulerHostedService.SettingKey, minutes.ToString(), ct);
+    ingestTracker.IncrementalSweepMinutes = minutes;
+    ingestTracker.NextSweepUtc = minutes > 0 ? DateTimeOffset.UtcNow.AddMinutes(minutes) : null;
+    return Results.Ok(new
+    {
+        incrementalSweepMinutes = minutes,
+        nextSweepUtc = ingestTracker.NextSweepUtc
+    });
+});
+
+api.MapPost("/ingest/trigger-path", (IngestPathTriggerDto dto) =>
+{
+    if (string.IsNullOrWhiteSpace(dto.Path))
+    {
+        return Results.BadRequest(new { error = "Path is required." });
+    }
+
+    var job = jobCoordinator.Enqueue(
+        BackgroundJobKind.RealtimeIngest,
+        $"即时处理: {Path.GetFileName(dto.Path)}",
+        async (progress, ct) =>
+        {
+            var summary = await engine.ProcessIncomingFilePathsAsync([dto.Path], "手动即时入库", ct, progress.Report);
+            ingestTracker.RecordRecentEvent("手动即时入库", summary);
+            return new BackgroundJobWorkResult(
+                $"即时处理完成：分析 {summary.AnalyzedFiles} 个文件，落库 {summary.CanonicalSegmentsSaved} 条时间轴，投射 {summary.ProjectedOperations} 次。",
+                summary.Warnings);
+        });
+    return Results.Accepted($"/api/v1/jobs/{job.JobId}", job);
+});
 
 api.MapGet("/system/overview", async (CancellationToken ct) =>
 {
@@ -156,11 +278,12 @@ api.MapGet("/system/overview", async (CancellationToken ct) =>
     var mounts = await dataStore.Settings.ListStorageMountsAsync(ct);
     var connectors = await dataStore.Settings.ListConnectorsAsync(ct);
     var journals = await dataStore.Projections.ListJournalsAsync(ct: ct);
-    var regConfig = await dataStore.Settings.GetRegistryConfigAsync(ct);
+    var persistedRegConfig = await dataStore.Settings.GetRegistryConfigAsync(ct);
+    var resolvedRegistry = RegistryConfigResolver.Resolve(persistedRegConfig);
+    var regConfig = resolvedRegistry.Config;
     var notifChannels = await NotificationSettingsStore.ListAsync(dataStore.Settings, ct);
     var ffmpegReady = await ffmpegProbe.IsAvailableAsync(ct);
-    var rawRegMinutes = Environment.GetEnvironmentVariable("TIMENOTCH_REGISTRY_SYNC_INTERVAL_MINUTES");
-    var registrySyncIntervalMinutes = int.TryParse(rawRegMinutes, out var rm) && rm >= 5 ? rm : 360;
+    var registrySyncIntervalMinutes = resolvedRegistry.SyncIntervalMinutes;
 
     var byOrigin = Enum.GetValues<SegmentOriginKind>()
         .ToDictionary(
@@ -203,7 +326,10 @@ api.MapGet("/system/overview", async (CancellationToken ct) =>
             regConfig.Enabled,
             regConfig.RepositoryOwner,
             regConfig.RepositoryName,
+            regConfig.Branch,
             regConfig.PagesBaseUrl,
+            hasAccessToken = resolvedRegistry.HasAccessToken,
+            isOverriddenByEnv = resolvedRegistry.IsOverriddenByEnv,
             regConfig.LastSyncedCommitSha,
             regConfig.LastSyncedAtUtc
         },
@@ -215,6 +341,310 @@ api.MapGet("/system/overview", async (CancellationToken ct) =>
 
 api.MapGet("/series", async (CancellationToken ct) =>
     Results.Ok(await dataStore.MediaCatalog.ListSeriesAsync(ct)));
+
+api.MapGet("/series/catalog", async (CancellationToken ct) =>
+{
+    var allSeries = await dataStore.MediaCatalog.ListSeriesAsync(ct);
+    var allFiles = await dataStore.MediaCatalog.ListMediaFilesAsync(ct: ct);
+    var allSegments = await dataStore.Segments.ListSegmentsAsync(ct: ct);
+
+    var filesBySeries = allFiles
+        .Where(f => f.SeriesId.HasValue)
+        .GroupBy(f => f.SeriesId!.Value)
+        .ToDictionary(
+            g => g.Key,
+            g => g.OrderBy(x => x.SeasonNumber ?? 999).ThenBy(x => x.EpisodeNumber ?? 9999).ThenBy(x => x.Title).ToList());
+
+    var segsByFile = allSegments
+        .GroupBy(s => s.MediaFileId)
+        .ToDictionary(g => g.Key, g => g.OrderBy(x => x.StartSeconds).ToList());
+
+    var catalog = allSeries.Select(s =>
+    {
+        filesBySeries.TryGetValue(s.SeriesId, out var sFiles);
+        sFiles ??= [];
+
+        var seasonNumbers = sFiles
+            .Where(f => f.SeasonNumber.HasValue)
+            .Select(f => f.SeasonNumber!.Value)
+            .Distinct()
+            .OrderBy(n => n)
+            .ToList();
+
+        var totalSegs = 0;
+        var verifiedSegs = 0;
+        var conflictedSegs = 0;
+        var coveredFiles = 0;
+        var kindCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var origins = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Guid? firstConflictedFileId = null;
+        var latestTouch = s.UpdatedAtUtc;
+
+        foreach (var f in sFiles)
+        {
+            if (f.LastWriteUtc > latestTouch) latestTouch = f.LastWriteUtc;
+            if (f.LastAnalyzedUtc.HasValue && f.LastAnalyzedUtc.Value > latestTouch) latestTouch = f.LastAnalyzedUtc.Value;
+
+            if (segsByFile.TryGetValue(f.MediaFileId, out var fSegs) && fSegs.Count > 0)
+            {
+                coveredFiles++;
+                totalSegs += fSegs.Count;
+                foreach (var seg in fSegs)
+                {
+                    if (seg.UpdatedAtUtc > latestTouch) latestTouch = seg.UpdatedAtUtc;
+                    var k = seg.Kind.ToString();
+                    kindCounts[k] = kindCounts.TryGetValue(k, out var c) ? c + 1 : 1;
+                    origins.Add(seg.Provenance.OriginKind.ToString());
+                    if (seg.Provenance.VerificationState == SegmentVerificationState.UserVerified)
+                    {
+                        verifiedSegs++;
+                    }
+                    else if (seg.Provenance.VerificationState == SegmentVerificationState.Conflicted)
+                    {
+                        conflictedSegs++;
+                        firstConflictedFileId ??= f.MediaFileId;
+                    }
+                }
+            }
+        }
+
+        var coveragePercent = sFiles.Count > 0 ? (int)Math.Round((double)coveredFiles / sFiles.Count * 100.0) : 0;
+
+        return new
+        {
+            series = s,
+            episodeCount = sFiles.Count,
+            seasonNumbers,
+            coveredEpisodeCount = coveredFiles,
+            coveragePercent,
+            totalSegmentCount = totalSegs,
+            verifiedSegmentCount = verifiedSegs,
+            conflictedSegmentCount = conflictedSegs,
+            allEpisodesCovered = sFiles.Count > 0 && coveredFiles == sFiles.Count,
+            allSegmentsVerified = totalSegs > 0 && verifiedSegs == totalSegs,
+            segmentKindCounts = kindCounts,
+            origins = origins.ToList(),
+            firstFileId = sFiles.FirstOrDefault()?.MediaFileId,
+            firstConflictedFileId,
+            latestUpdatedUtc = latestTouch,
+            posterUrl = $"/api/v1/series/{s.SeriesId}/poster",
+            backdropUrl = $"/api/v1/series/{s.SeriesId}/backdrop",
+            hasLocalPoster = artworkStreamService.HasLocalArtwork(s, ArtworkKind.Poster),
+            hasLocalBackdrop = artworkStreamService.HasLocalArtwork(s, ArtworkKind.Backdrop),
+            hasCustomPoster = artworkStreamService.HasCustomArtwork(s.SeriesId, ArtworkKind.Poster),
+            hasCustomBackdrop = artworkStreamService.HasCustomArtwork(s.SeriesId, ArtworkKind.Backdrop)
+        };
+    })
+    .OrderByDescending(x => x.latestUpdatedUtc)
+    .ToList();
+
+    return Results.Ok(catalog);
+});
+
+api.MapGet("/series/{seriesId:guid}/poster", async (Guid seriesId, bool? refresh, HttpResponse response, CancellationToken ct) =>
+{
+    var series = await dataStore.MediaCatalog.GetSeriesAsync(seriesId, ct);
+    if (series is null) return Results.NotFound();
+
+    var art = await artworkStreamService.ResolveSeriesArtworkAsync(series, ArtworkKind.Poster, refresh == true, ct);
+    if (art is null) return Results.NotFound();
+
+    response.Headers.CacheControl = refresh == true ? "no-cache" : "public, max-age=3600";
+    return Results.File(art.FilePath, art.ContentType);
+});
+
+api.MapGet("/series/{seriesId:guid}/backdrop", async (Guid seriesId, bool? refresh, HttpResponse response, CancellationToken ct) =>
+{
+    var series = await dataStore.MediaCatalog.GetSeriesAsync(seriesId, ct);
+    if (series is null) return Results.NotFound();
+
+    var art = await artworkStreamService.ResolveSeriesArtworkAsync(series, ArtworkKind.Backdrop, refresh == true, ct)
+              ?? await artworkStreamService.ResolveSeriesArtworkAsync(series, ArtworkKind.Poster, false, ct);
+    if (art is null) return Results.NotFound();
+
+    response.Headers.CacheControl = refresh == true ? "no-cache" : "public, max-age=3600";
+    return Results.File(art.FilePath, art.ContentType);
+});
+
+api.MapPost("/series/{seriesId:guid}/artwork/refresh", async (Guid seriesId, CancellationToken ct) =>
+{
+    var series = await dataStore.MediaCatalog.GetSeriesAsync(seriesId, ct);
+    if (series is null) return Results.NotFound();
+
+    artworkStreamService.ClearSeriesArtworkCache(seriesId);
+    var poster = await artworkStreamService.ResolveSeriesArtworkAsync(series, ArtworkKind.Poster, true, ct);
+    var backdrop = await artworkStreamService.ResolveSeriesArtworkAsync(series, ArtworkKind.Backdrop, true, ct);
+
+    return Results.Ok(new
+    {
+        refreshed = true,
+        hasPoster = poster is not null,
+        posterSource = poster?.Source,
+        hasBackdrop = backdrop is not null,
+        backdropSource = backdrop?.Source,
+        hasCustomPoster = artworkStreamService.HasCustomArtwork(seriesId, ArtworkKind.Poster),
+        hasCustomBackdrop = artworkStreamService.HasCustomArtwork(seriesId, ArtworkKind.Backdrop)
+    });
+});
+
+api.MapPut("/series/{seriesId:guid}/metadata", async (Guid seriesId, SeriesMetadataUpdateDto dto, CancellationToken ct) =>
+{
+    var existing = await dataStore.MediaCatalog.GetSeriesAsync(seriesId, ct);
+    if (existing is null) return Results.NotFound();
+
+    var updated = existing with
+    {
+        Title = string.IsNullOrWhiteSpace(dto.Title) ? existing.Title : dto.Title.Trim(),
+        OriginalTitle = dto.OriginalTitle is null ? existing.OriginalTitle : (string.IsNullOrWhiteSpace(dto.OriginalTitle) ? null : dto.OriginalTitle.Trim()),
+        EnglishTitle = dto.EnglishTitle is null ? existing.EnglishTitle : (string.IsNullOrWhiteSpace(dto.EnglishTitle) ? null : dto.EnglishTitle.Trim()),
+        Year = dto.Year ?? existing.Year,
+        IsAnime = dto.IsAnime ?? existing.IsAnime,
+        ProviderIds = dto.ProviderIds is null
+            ? existing.ProviderIds
+            : new ExternalProviderIds
+            {
+                TmdbId = TrimOrNull(dto.ProviderIds.TmdbId),
+                TvdbId = TrimOrNull(dto.ProviderIds.TvdbId),
+                ImdbId = TrimOrNull(dto.ProviderIds.ImdbId),
+                AniListId = TrimOrNull(dto.ProviderIds.AniListId),
+                MalId = TrimOrNull(dto.ProviderIds.MalId),
+                AniDbId = TrimOrNull(dto.ProviderIds.AniDbId),
+                BangumiId = TrimOrNull(dto.ProviderIds.BangumiId),
+                TraktId = TrimOrNull(dto.ProviderIds.TraktId)
+            },
+        UpdatedAtUtc = DateTimeOffset.UtcNow
+    };
+
+    var saved = await dataStore.MediaCatalog.UpsertSeriesAsync(updated, ct);
+    if (dto.RefreshArtwork == true)
+    {
+        artworkStreamService.ClearSeriesArtworkCache(seriesId);
+        await artworkStreamService.ResolveSeriesArtworkAsync(saved, ArtworkKind.Poster, true, ct);
+        await artworkStreamService.ResolveSeriesArtworkAsync(saved, ArtworkKind.Backdrop, true, ct);
+    }
+
+    return Results.Ok(saved);
+});
+
+api.MapPost("/series/{seriesId:guid}/artwork/custom", async (Guid seriesId, HttpRequest request, CancellationToken ct) =>
+{
+    var series = await dataStore.MediaCatalog.GetSeriesAsync(seriesId, ct);
+    if (series is null) return Results.NotFound();
+
+    try
+    {
+        if (request.HasFormContentType)
+        {
+            var form = await request.ReadFormAsync(ct);
+            var kindStr = form["kind"].FirstOrDefault() ?? "poster";
+            var kind = kindStr.Equals("backdrop", StringComparison.OrdinalIgnoreCase) ? ArtworkKind.Backdrop : ArtworkKind.Poster;
+            var uploadedFile = form.Files.FirstOrDefault();
+            if (uploadedFile is null || uploadedFile.Length == 0)
+            {
+                return Results.BadRequest(new { error = "请选择要上传的图片文件。" });
+            }
+
+            await using var ms = new MemoryStream();
+            await uploadedFile.CopyToAsync(ms, ct);
+            var saved = await artworkStreamService.SaveCustomSeriesArtworkAsync(
+                seriesId,
+                kind,
+                ms.ToArray(),
+                uploadedFile.ContentType ?? "image/jpeg",
+                ct);
+            return Results.Ok(new { saved = true, kind = kind.ToString().ToLowerInvariant(), source = saved.Source });
+        }
+
+        var dto = await request.ReadFromJsonAsync<CustomArtworkUrlDto>(ct);
+        if (dto is null || string.IsNullOrWhiteSpace(dto.ImageUrl))
+        {
+            return Results.BadRequest(new { error = "请提供图片 URL 或上传图片文件。" });
+        }
+
+        var urlKind = string.Equals(dto.Kind, "backdrop", StringComparison.OrdinalIgnoreCase) ? ArtworkKind.Backdrop : ArtworkKind.Poster;
+        var res = await artworkStreamService.SaveCustomSeriesArtworkFromUrlAsync(seriesId, urlKind, dto.ImageUrl, ct);
+        return Results.Ok(new { saved = res is not null, kind = urlKind.ToString().ToLowerInvariant(), source = res?.Source });
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+api.MapDelete("/series/{seriesId:guid}/artwork/custom", async (Guid seriesId, string? kind, CancellationToken ct) =>
+{
+    var series = await dataStore.MediaCatalog.GetSeriesAsync(seriesId, ct);
+    if (series is null) return Results.NotFound();
+
+    ArtworkKind? parsed = kind?.ToLowerInvariant() switch
+    {
+        "poster" => ArtworkKind.Poster,
+        "backdrop" => ArtworkKind.Backdrop,
+        _ => null
+    };
+    artworkStreamService.ClearCustomSeriesArtwork(seriesId, parsed);
+    return Results.Ok(new { cleared = true });
+});
+
+api.MapPost("/series/{seriesId:guid}/analyze", async (Guid seriesId, ScopedActionDto? dto, CancellationToken ct) =>
+{
+    var series = await dataStore.MediaCatalog.GetSeriesAsync(seriesId, ct);
+    if (series is null) return Results.NotFound();
+
+    var mode = dto?.Mode ?? ScanExecutionMode.RebuildAuto;
+    var hasSeason = dto?.SeasonNumber.HasValue == true;
+    var request = new ScanScopeRequest
+    {
+        Scope = hasSeason ? ScanScopeKind.Season : ScanScopeKind.Series,
+        Mode = mode,
+        SeriesId = seriesId,
+        SeasonNumber = dto?.SeasonNumber,
+        ImportEdlSeeds = dto?.ImportEdlSeeds ?? true,
+        QueryCommunity = dto?.QueryCommunity ?? true,
+        ProjectAfterScan = dto?.ProjectAfterScan ?? true,
+        PreserveManualSegments = dto?.PreserveManualSegments ?? true
+    };
+
+    var label = hasSeason
+        ? $"{series.Title} S{dto!.SeasonNumber!.Value:D2} ({DescribeModeShort(mode)})"
+        : $"{series.Title} ({DescribeModeShort(mode)})";
+
+    var job = jobCoordinator.Enqueue(
+        BackgroundJobKind.ScanAndAnalyze,
+        label,
+        async (progress, runCt) =>
+        {
+            var summary = await engine.ScanAndAnalyzeScopedAsync(request, runCt, progress.Report);
+            return new BackgroundJobWorkResult(
+                $"完成：分析 {summary.AnalyzedFiles} 集（跳过未变更 {summary.SkippedUnchangedFiles} 集），落库 {summary.CanonicalSegmentsSaved} 条时间轴，投射 {summary.ProjectedOperations} 次。",
+                summary.Warnings);
+        });
+
+    return Results.Accepted($"/api/v1/jobs/{job.JobId}", job);
+});
+
+api.MapPost("/series/{seriesId:guid}/project", async (Guid seriesId, ScopedProjectDto? dto, CancellationToken ct) =>
+{
+    var series = await dataStore.MediaCatalog.GetSeriesAsync(seriesId, ct);
+    if (series is null) return Results.NotFound();
+
+    var label = dto?.SeasonNumber.HasValue == true
+        ? $"定向投射 {series.Title} S{dto.SeasonNumber.Value:D2}"
+        : $"定向投射 {series.Title}";
+
+    var job = jobCoordinator.Enqueue(
+        BackgroundJobKind.ProjectAll,
+        label,
+        async (progress, runCt) =>
+        {
+            var summary = await engine.ProjectScopeAsync(seriesId, dto?.SeasonNumber, null, dto?.Force ?? true, runCt, progress.Report);
+            return new BackgroundJobWorkResult(
+                $"定向投射完成：处理 {summary.FilesProcessed} 集，成功 {summary.ProjectedOperations} 次" +
+                (summary.FailedOperations > 0 ? $"（{summary.FailedOperations} 次失败）" : "") + "。");
+        });
+
+    return Results.Accepted($"/api/v1/jobs/{job.JobId}", job);
+});
 
 api.MapGet("/files", async (
     Guid? seriesId,
@@ -380,6 +810,178 @@ api.MapGet("/files/{mediaFileId:guid}/thumbnail", async (
     return Results.File(jpeg, "image/jpeg");
 });
 
+api.MapGet("/files/{mediaFileId:guid}/still", async (
+    Guid mediaFileId,
+    HttpResponse response,
+    CancellationToken ct) =>
+{
+    var file = await dataStore.MediaCatalog.GetMediaFileAsync(mediaFileId, ct);
+    if (file is null) return Results.NotFound();
+
+    var still = await artworkStreamService.ResolveEpisodeStillAsync(file, ct);
+    if (still is null) return Results.NotFound();
+
+    response.Headers.CacheControl = "public, max-age=86400";
+    return Results.File(still.FilePath, still.ContentType);
+});
+
+api.MapGet("/files/{mediaFileId:guid}/playback-info", async (Guid mediaFileId, CancellationToken ct) =>
+{
+    var file = await dataStore.MediaCatalog.GetMediaFileAsync(mediaFileId, ct);
+    if (file is null) return Results.NotFound();
+
+    var info = await artworkStreamService.ProbePlaybackInfoAsync(file, ct);
+    return Results.Ok(new
+    {
+        mediaFileId,
+        info.FileExists,
+        info.DirectPlay,
+        info.CanRemuxVideoCopy,
+        info.DurationSeconds,
+        info.Width,
+        info.Height,
+        info.VideoCodec,
+        info.AudioCodec,
+        info.PixelFormat,
+        info.HasAudio,
+        info.HasSubtitles,
+        audioTracks = info.AudioTracks ?? [],
+        subtitleTracks = info.SubtitleTracks ?? [],
+        streamUrl = $"/api/v1/files/{mediaFileId}/stream",
+        subtitlesUrl = info.HasSubtitles ? $"/api/v1/files/{mediaFileId}/subtitles.vtt" : null
+    });
+});
+
+api.MapGet("/files/{mediaFileId:guid}/stream", async (
+    Guid mediaFileId,
+    double? start,
+    bool? transcode,
+    int? audioTrack,
+    HttpContext httpContext,
+    CancellationToken ct) =>
+{
+    var file = await dataStore.MediaCatalog.GetMediaFileAsync(mediaFileId, ct);
+    if (file is null || !File.Exists(file.CanonicalPath))
+    {
+        return Results.NotFound(new { error = "媒体文件不存在或挂载离线。" });
+    }
+
+    var info = await artworkStreamService.ProbePlaybackInfoAsync(file, ct);
+    var requestingNonDefaultAudio = audioTrack.HasValue && audioTrack.Value > 0;
+    if (info.DirectPlay && transcode != true && !requestingNonDefaultAudio && (start is null || start <= 0.01))
+    {
+        return Results.File(file.CanonicalPath, info.ContentType, enableRangeProcessing: true);
+    }
+
+    await artworkStreamService.StreamTranscodedMp4Async(
+        file,
+        start ?? 0,
+        info,
+        httpContext.Response,
+        ct,
+        audioOrderIndex: audioTrack,
+        forceVideoTranscode: transcode == true);
+    return Results.Empty;
+});
+
+api.MapGet("/files/{mediaFileId:guid}/subtitles.vtt", async (Guid mediaFileId, string? track, CancellationToken ct) =>
+{
+    var file = await dataStore.MediaCatalog.GetMediaFileAsync(mediaFileId, ct);
+    if (file is null) return Results.NotFound();
+
+    var vtt = await artworkStreamService.BuildWebVttAsync(file, ct, track);
+    if (string.IsNullOrWhiteSpace(vtt)) return Results.NotFound();
+
+    return Results.Text(vtt, "text/vtt; charset=utf-8");
+});
+
+api.MapPost("/files/{mediaFileId:guid}/analyze", async (Guid mediaFileId, ScopedActionDto? dto, CancellationToken ct) =>
+{
+    var file = await dataStore.MediaCatalog.GetMediaFileAsync(mediaFileId, ct);
+    if (file is null) return Results.NotFound();
+
+    var mode = dto?.Mode ?? ScanExecutionMode.RebuildAuto;
+    var request = new ScanScopeRequest
+    {
+        Scope = ScanScopeKind.File,
+        Mode = mode,
+        MediaFileId = mediaFileId,
+        ImportEdlSeeds = dto?.ImportEdlSeeds ?? true,
+        QueryCommunity = dto?.QueryCommunity ?? true,
+        ProjectAfterScan = dto?.ProjectAfterScan ?? true,
+        PreserveManualSegments = dto?.PreserveManualSegments ?? true
+    };
+
+    var summary = await engine.ScanAndAnalyzeScopedAsync(request, ct);
+    return Results.Ok(summary);
+});
+
+api.MapPost("/files/{mediaFileId:guid}/project", async (Guid mediaFileId, ScopedProjectDto? dto, CancellationToken ct) =>
+{
+    var file = await dataStore.MediaCatalog.GetMediaFileAsync(mediaFileId, ct);
+    if (file is null) return Results.NotFound();
+
+    var summary = await engine.ProjectScopeAsync(null, null, [mediaFileId], dto?.Force ?? true, ct);
+    return Results.Ok(summary);
+});
+
+api.MapPost("/files/batch/verify", async (BatchVerifyDto dto, CancellationToken ct) =>
+{
+    if (dto.MediaFileIds is null || dto.MediaFileIds.Count == 0)
+    {
+        return Results.BadRequest(new { error = "请至少选择一个媒体文件。" });
+    }
+
+    var summary = await engine.BatchVerifyFilesAsync(dto.MediaFileIds, dto.Kinds, dto.ProjectAfter ?? true, ct);
+    return Results.Ok(summary);
+});
+
+api.MapPost("/files/batch/project", (BatchProjectDto dto) =>
+{
+    if (dto.MediaFileIds is null || dto.MediaFileIds.Count == 0)
+    {
+        return Results.BadRequest(new { error = "请至少选择一个媒体文件。" });
+    }
+
+    var job = jobCoordinator.Enqueue(
+        BackgroundJobKind.ProjectAll,
+        $"批量定向投射 ({dto.MediaFileIds.Count} 集)",
+        async (progress, runCt) =>
+        {
+            var summary = await engine.ProjectScopeAsync(null, null, dto.MediaFileIds, dto.Force ?? true, runCt, progress.Report);
+            return new BackgroundJobWorkResult(
+                $"批量投射完成：处理 {summary.FilesProcessed} 集，成功 {summary.ProjectedOperations} 次" +
+                (summary.FailedOperations > 0 ? $"（{summary.FailedOperations} 次失败）" : "") + "。");
+        });
+
+    return Results.Accepted($"/api/v1/jobs/{job.JobId}", job);
+});
+
+api.MapPost("/files/batch/apply-template", async (BatchApplyTemplateDto dto, CancellationToken ct) =>
+{
+    if (dto.TargetMediaFileIds is null || dto.TargetMediaFileIds.Count == 0 || dto.Kinds is null || dto.Kinds.Count == 0)
+    {
+        return Results.BadRequest(new { error = "请选择目标单集及至少一种片段类型。" });
+    }
+
+    try
+    {
+        var summary = await engine.BatchApplySegmentTemplateAsync(
+            dto.SourceMediaFileId,
+            dto.TargetMediaFileIds,
+            dto.Kinds,
+            dto.RelativeTailForCredits ?? true,
+            dto.OverwriteManual ?? false,
+            dto.ProjectAfter ?? true,
+            ct);
+        return Results.Ok(summary);
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.NotFound(new { error = ex.Message });
+    }
+});
+
 // --- Storage Mounts & Manual Scan ---
 
 api.MapGet("/mounts", async (CancellationToken ct) =>
@@ -412,27 +1014,29 @@ api.MapPost("/mounts", async (StorageMountUpsertDto dto, CancellationToken ct) =
         EncryptedCredentials = encryptedCreds,
         ReadOnly = dto.ReadOnly,
         Enabled = dto.Enabled,
-        PathMappings = dto.PathMappings ?? []
+        PathMappings = dto.PathMappings ?? [],
+        WatchEnabled = dto.WatchEnabled ?? existing?.WatchEnabled ?? true,
+        WatchMode = dto.WatchMode ?? existing?.WatchMode ?? MountWatchMode.Auto,
+        PollingIntervalSeconds = Math.Clamp(dto.PollingIntervalSeconds ?? existing?.PollingIntervalSeconds ?? 60, 10, 3600),
+        IngestQuietPeriodSeconds = Math.Clamp(dto.IngestQuietPeriodSeconds ?? existing?.IngestQuietPeriodSeconds ?? 15, 2, 300)
     };
 
     await dataStore.Settings.UpsertStorageMountAsync(mount, ct);
+    ingestTracker.NotifyMountsChanged();
     return Results.Ok(mount with { EncryptedCredentials = encryptedCreds is null ? null : "***ENCRYPTED***" });
 });
 
 api.MapDelete("/mounts/{mountId}", async (string mountId, CancellationToken ct) =>
 {
     await dataStore.Settings.DeleteStorageMountAsync(mountId, ct);
+    ingestTracker.NotifyMountsChanged();
     return Results.Ok(new { deleted = true });
 });
 
 api.MapPost("/mounts/scan", async (ScanTriggerDto? dto, CancellationToken ct) =>
 {
-    var summary = await engine.ScanAndAnalyzeMountAsync(
-        dto?.MountId,
-        dto?.ImportEdlSeeds ?? true,
-        dto?.QueryCommunity ?? true,
-        dto?.EdlOptions,
-        ct);
+    var request = ToScanScopeRequest(dto);
+    var summary = await engine.ScanAndAnalyzeScopedAsync(request, ct);
     return Results.Ok(summary);
 });
 
@@ -543,24 +1147,26 @@ api.MapPost("/jobs/scan", (ScanTriggerDto? dto) =>
         return Results.Accepted(value: jobCoordinator.GetActiveJob(BackgroundJobKind.ScanAndAnalyze));
     }
 
-    var label = string.IsNullOrWhiteSpace(dto?.MountId)
-        ? "全库扫描与多模态分析"
-        : $"挂载扫描 ({dto!.MountId})";
+    var request = ToScanScopeRequest(dto);
+    var scopeTag = request.Scope switch
+    {
+        ScanScopeKind.Mount => $"挂载 ({request.MountId})",
+        ScanScopeKind.Series => "指定剧集",
+        ScanScopeKind.Season => $"指定季 S{(request.SeasonNumber ?? 1):D2}",
+        ScanScopeKind.File => "指定单集",
+        ScanScopeKind.PathPrefix => "指定目录",
+        _ => "全库"
+    };
+    var label = $"{scopeTag} · {DescribeModeShort(request.Mode)}";
 
     var job = jobCoordinator.Enqueue(
         BackgroundJobKind.ScanAndAnalyze,
         label,
         async (progress, ct) =>
         {
-            var summary = await engine.ScanAndAnalyzeMountAsync(
-                dto?.MountId,
-                dto?.ImportEdlSeeds ?? true,
-                dto?.QueryCommunity ?? true,
-                dto?.EdlOptions,
-                ct,
-                progress.Report);
+            var summary = await engine.ScanAndAnalyzeScopedAsync(request, ct, progress.Report);
             return new BackgroundJobWorkResult(
-                $"扫描完成：巡检 {summary.ScannedFiles} 个文件，更新 {summary.UpdatedSeries} 部剧集，仲裁保存 {summary.CanonicalSegmentsSaved} 条时间轴，完成 {summary.ProjectedOperations} 次投射。",
+                $"{summary.ScopeDescription}完成：分析 {summary.AnalyzedFiles} 个文件（跳过未变更 {summary.SkippedUnchangedFiles} 个），仲裁保存 {summary.CanonicalSegmentsSaved} 条时间轴，完成 {summary.ProjectedOperations} 次投射。",
                 summary.Warnings);
         });
 
@@ -609,11 +1215,25 @@ api.MapPost("/jobs/pull-seeds/{connectorId}", async (
     return Results.Accepted($"/api/v1/jobs/{job.JobId}", job);
 });
 
-api.MapPost("/jobs/registry-push", () =>
+api.MapPost("/jobs/registry-push", async (CancellationToken preCt) =>
 {
     if (jobCoordinator.HasActiveJob(BackgroundJobKind.RegistryPush))
     {
         return Results.Accepted(value: jobCoordinator.GetActiveJob(BackgroundJobKind.RegistryPush));
+    }
+
+    var preResolved = RegistryConfigResolver.Resolve(await dataStore.Settings.GetRegistryConfigAsync(preCt));
+    if (!preResolved.Config.Enabled)
+    {
+        return Results.BadRequest(new { error = "Git 中央库已被环境变量 TIMENOTCH_REGISTRY_ENABLED=false 禁用。" });
+    }
+
+    if (!preResolved.HasAccessToken)
+    {
+        return Results.BadRequest(new
+        {
+            error = "当前为开源中央库只读拉取模式；如需推送备份，请通过环境变量 TIMENOTCH_REGISTRY_TOKEN 提供 GitHub 访问令牌（并可通过 TIMENOTCH_REGISTRY_REPO 指定目标仓库）。"
+        });
     }
 
     var job = jobCoordinator.Enqueue(
@@ -622,7 +1242,8 @@ api.MapPost("/jobs/registry-push", () =>
         async (progress, ct) =>
         {
             progress.Report("读取中央库配置与脱敏时间轴", 0, 2);
-            var cfg = await dataStore.Settings.GetRegistryConfigAsync(ct);
+            var resolved = RegistryConfigResolver.Resolve(await dataStore.Settings.GetRegistryConfigAsync(ct));
+            var cfg = resolved.Config;
             var provider = pluginRegistry.RegistrySyncProviders.FirstOrDefault(
                 p => p.PluginId.Equals(cfg.ProviderPluginId, StringComparison.OrdinalIgnoreCase));
             if (provider is null)
@@ -638,11 +1259,12 @@ api.MapPost("/jobs/registry-push", () =>
             var summary = await provider.PushSanitizedBatchAsync(cfg, allSeries, allFiles, allSegments, ct);
             if (summary.Pushed && !string.IsNullOrWhiteSpace(summary.CommitSha))
             {
-                await dataStore.Settings.SaveRegistryConfigAsync(cfg with
-                {
-                    LastSyncedCommitSha = summary.CommitSha,
-                    LastSyncedAtUtc = DateTimeOffset.UtcNow
-                }, ct);
+                await dataStore.Settings.SaveRegistryConfigAsync(
+                    RegistryConfigResolver.ScrubForPersistence(cfg) with
+                    {
+                        LastSyncedCommitSha = summary.CommitSha,
+                        LastSyncedAtUtc = DateTimeOffset.UtcNow
+                    }, ct);
 
                 await engine.DispatchNotificationsAsync(
                     "registry_push",
@@ -758,51 +1380,48 @@ api.MapGet("/journals", async (
     return Results.Ok(filtered.ToList());
 });
 
-// --- Central Git + GitHub Pages Registry ---
+// --- Central Git + GitHub Pages Registry (Built-in Open-Source Default + Env Overrides) ---
 
 api.MapGet("/registry/config", async (CancellationToken ct) =>
 {
-    var cfg = await dataStore.Settings.GetRegistryConfigAsync(ct);
-    return Results.Ok(cfg with
+    var persisted = await dataStore.Settings.GetRegistryConfigAsync(ct);
+    var resolved = RegistryConfigResolver.Resolve(persisted);
+    var cfg = resolved.Config;
+    return Results.Ok(new
     {
-        EncryptedAccessToken = string.IsNullOrWhiteSpace(cfg.EncryptedAccessToken) ? null : "***ENCRYPTED***"
+        cfg.ProviderPluginId,
+        cfg.RepositoryOwner,
+        cfg.RepositoryName,
+        cfg.Branch,
+        cfg.PagesBaseUrl,
+        cfg.Enabled,
+        cfg.AutoPullBeforeLocalAnalysis,
+        cfg.AutoPushBatch,
+        cfg.AllowedPushOrigins,
+        cfg.MinConfidenceToPush,
+        cfg.DurationToleranceMs,
+        cfg.LastSyncedCommitSha,
+        cfg.LastSyncedAtUtc,
+        hasAccessToken = resolved.HasAccessToken,
+        isOverriddenByEnv = resolved.IsOverriddenByEnv,
+        activeEnvOverrides = resolved.ActiveEnvOverrides,
+        syncIntervalMinutes = resolved.SyncIntervalMinutes,
+        managedByEnvironment = true,
+        defaultRepository = $"{RegistrySyncConfig.DefaultRepositoryOwner}/{RegistrySyncConfig.DefaultRepositoryName}",
+        defaultPagesBaseUrl = RegistrySyncConfig.DefaultPagesBaseUrl
     });
 });
 
-api.MapPut("/registry/config", async (RegistryConfigUpsertDto dto, CancellationToken ct) =>
-{
-    var current = await dataStore.Settings.GetRegistryConfigAsync(ct);
-    var encryptedToken = dto.ClearAccessToken
-        ? null
-        : !string.IsNullOrWhiteSpace(dto.PlainAccessToken) && dto.PlainAccessToken != "***ENCRYPTED***"
-            ? secretProtector.Protect(dto.PlainAccessToken)
-            : current.EncryptedAccessToken;
-
-    var updated = new RegistrySyncConfig
+api.MapPut("/registry/config", () => Results.Json(
+    new
     {
-        ProviderPluginId = dto.ProviderPluginId ?? "registry.github",
-        RepositoryOwner = dto.RepositoryOwner ?? "",
-        RepositoryName = dto.RepositoryName ?? "timenotch-registry",
-        Branch = dto.Branch ?? "main",
-        PagesBaseUrl = dto.PagesBaseUrl,
-        EncryptedAccessToken = encryptedToken,
-        Enabled = dto.Enabled,
-        AutoPullBeforeLocalAnalysis = dto.AutoPullBeforeLocalAnalysis,
-        AutoPushBatch = dto.AutoPushBatch,
-        AllowedPushOrigins = dto.AllowedPushOrigins ?? current.AllowedPushOrigins,
-        MinConfidenceToPush = dto.MinConfidenceToPush,
-        DurationToleranceMs = dto.DurationToleranceMs > 0 ? dto.DurationToleranceMs : DurationVariantMatcher.DefaultToleranceMs,
-        LastSyncedCommitSha = current.LastSyncedCommitSha,
-        LastSyncedAtUtc = current.LastSyncedAtUtc
-    };
-
-    await dataStore.Settings.SaveRegistryConfigAsync(updated, ct);
-    return Results.Ok(updated with { EncryptedAccessToken = encryptedToken is null ? null : "***ENCRYPTED***" });
-});
+        error = "Git 中央库已内置默认开源仓库（InoriHimea/timenotch-registry），无需在界面配置；如需替换或授权推送，请通过 TIMENOTCH_REGISTRY_* 环境变量修改。"
+    },
+    statusCode: StatusCodes.Status405MethodNotAllowed));
 
 api.MapPost("/registry/preview", async (CancellationToken ct) =>
 {
-    var cfg = await dataStore.Settings.GetRegistryConfigAsync(ct);
+    var cfg = RegistryConfigResolver.Resolve(await dataStore.Settings.GetRegistryConfigAsync(ct)).Config;
     var provider = pluginRegistry.RegistrySyncProviders.FirstOrDefault(
         p => p.PluginId.Equals(cfg.ProviderPluginId, StringComparison.OrdinalIgnoreCase));
     if (provider is null) return Results.BadRequest(new { error = "Registry provider plugin not found." });
@@ -816,7 +1435,21 @@ api.MapPost("/registry/preview", async (CancellationToken ct) =>
 
 api.MapPost("/registry/push", async (CancellationToken ct) =>
 {
-    var cfg = await dataStore.Settings.GetRegistryConfigAsync(ct);
+    var resolved = RegistryConfigResolver.Resolve(await dataStore.Settings.GetRegistryConfigAsync(ct));
+    var cfg = resolved.Config;
+    if (!cfg.Enabled)
+    {
+        return Results.BadRequest(new { error = "Git 中央库已被环境变量 TIMENOTCH_REGISTRY_ENABLED=false 禁用。" });
+    }
+
+    if (!resolved.HasAccessToken)
+    {
+        return Results.BadRequest(new
+        {
+            error = "当前为只读拉取模式；如需推送备份，请通过环境变量 TIMENOTCH_REGISTRY_TOKEN 提供 GitHub 访问令牌。"
+        });
+    }
+
     var provider = pluginRegistry.RegistrySyncProviders.FirstOrDefault(
         p => p.PluginId.Equals(cfg.ProviderPluginId, StringComparison.OrdinalIgnoreCase));
     if (provider is null) return Results.BadRequest(new { error = "Registry provider plugin not found." });
@@ -828,11 +1461,12 @@ api.MapPost("/registry/push", async (CancellationToken ct) =>
 
     if (summary.Pushed && !string.IsNullOrWhiteSpace(summary.CommitSha))
     {
-        await dataStore.Settings.SaveRegistryConfigAsync(cfg with
-        {
-            LastSyncedCommitSha = summary.CommitSha,
-            LastSyncedAtUtc = DateTimeOffset.UtcNow
-        }, ct);
+        await dataStore.Settings.SaveRegistryConfigAsync(
+            RegistryConfigResolver.ScrubForPersistence(cfg) with
+            {
+                LastSyncedCommitSha = summary.CommitSha,
+                LastSyncedAtUtc = DateTimeOffset.UtcNow
+            }, ct);
 
         await engine.DispatchNotificationsAsync(
             "registry_push",
@@ -967,6 +1601,11 @@ api.MapGet("/webhooks/queue", () => Results.Ok(new
 
 api.MapPost("/webhooks/{source}", async (string source, HttpRequest request, CancellationToken ct) =>
 {
+    if (!authService.VerifyWebhookSecret(request))
+    {
+        return Results.Json(new { error = "Webhook Secret 校验失败（请检查 ?secret= 或 X-TimeNotch-Secret）。" }, statusCode: StatusCodes.Status401Unauthorized);
+    }
+
     using var reader = new StreamReader(request.Body);
     var body = await reader.ReadToEndAsync(ct);
 
@@ -994,9 +1633,97 @@ app.MapFallbackToFile("index.html");
 
 app.Run();
 
+static string? TrimOrNull(string? v) => string.IsNullOrWhiteSpace(v) ? null : v.Trim();
+
+static string DescribeModeShort(ScanExecutionMode mode) => mode switch
+{
+    ScanExecutionMode.Incremental => "增量补齐",
+    ScanExecutionMode.RebuildAuto => "重建自动片段",
+    ScanExecutionMode.RebuildAll => "彻底重建",
+    _ => "扫描"
+};
+
+static ScanScopeRequest ToScanScopeRequest(ScanTriggerDto? dto)
+{
+    if (dto is null)
+    {
+        return new ScanScopeRequest();
+    }
+
+    var inferredScope = dto.Scope ?? (
+        dto.MediaFileId.HasValue ? ScanScopeKind.File :
+        dto.SeriesId.HasValue && dto.SeasonNumber.HasValue ? ScanScopeKind.Season :
+        dto.SeriesId.HasValue ? ScanScopeKind.Series :
+        !string.IsNullOrWhiteSpace(dto.PathPrefix) ? ScanScopeKind.PathPrefix :
+        !string.IsNullOrWhiteSpace(dto.MountId) ? ScanScopeKind.Mount :
+        ScanScopeKind.AllMounts);
+
+    return new ScanScopeRequest
+    {
+        Scope = inferredScope,
+        Mode = dto.Mode ?? ScanExecutionMode.Incremental,
+        MountId = dto.MountId,
+        SeriesId = dto.SeriesId,
+        SeasonNumber = dto.SeasonNumber,
+        MediaFileId = dto.MediaFileId,
+        PathPrefix = dto.PathPrefix,
+        ImportEdlSeeds = dto.ImportEdlSeeds,
+        QueryCommunity = dto.QueryCommunity,
+        ProjectAfterScan = dto.ProjectAfterScan,
+        PreserveManualSegments = dto.PreserveManualSegments,
+        EdlOptions = dto.EdlOptions
+    };
+}
+
 // ============================================================================
 // Request DTOs
 // ============================================================================
+
+public sealed record AuthLoginDto(string Password);
+
+public sealed record SweepScheduleUpdateDto(int IncrementalSweepMinutes);
+
+public sealed record IngestPathTriggerDto(string Path);
+
+public sealed record CustomArtworkUrlDto(string Kind, string ImageUrl);
+
+public sealed record SeriesMetadataUpdateDto(
+    string? Title,
+    string? OriginalTitle,
+    string? EnglishTitle,
+    int? Year,
+    bool? IsAnime,
+    ExternalProviderIds? ProviderIds,
+    bool? RefreshArtwork = true);
+
+public sealed record ScopedActionDto(
+    int? SeasonNumber = null,
+    ScanExecutionMode? Mode = null,
+    bool? ImportEdlSeeds = null,
+    bool? QueryCommunity = null,
+    bool? ProjectAfterScan = null,
+    bool? PreserveManualSegments = null);
+
+public sealed record ScopedProjectDto(
+    int? SeasonNumber = null,
+    bool? Force = true);
+
+public sealed record BatchVerifyDto(
+    List<Guid> MediaFileIds,
+    List<SegmentKind>? Kinds = null,
+    bool? ProjectAfter = true);
+
+public sealed record BatchProjectDto(
+    List<Guid> MediaFileIds,
+    bool? Force = true);
+
+public sealed record BatchApplyTemplateDto(
+    Guid SourceMediaFileId,
+    List<Guid> TargetMediaFileIds,
+    List<SegmentKind> Kinds,
+    bool? RelativeTailForCredits = true,
+    bool? OverwriteManual = false,
+    bool? ProjectAfter = true);
 
 public sealed record ManualSegmentSaveDto(
     SegmentKind Kind,
@@ -1013,13 +1740,25 @@ public sealed record StorageMountUpsertDto(
     bool ReadOnly,
     bool Enabled,
     List<PathPrefixMapping>? PathMappings,
-    bool ClearCredentials = false);
+    bool ClearCredentials = false,
+    bool? WatchEnabled = null,
+    MountWatchMode? WatchMode = null,
+    int? PollingIntervalSeconds = null,
+    int? IngestQuietPeriodSeconds = null);
 
 public sealed record ScanTriggerDto(
-    string? MountId,
+    string? MountId = null,
     bool ImportEdlSeeds = true,
     bool QueryCommunity = true,
-    EdlImportOptions? EdlOptions = null);
+    EdlImportOptions? EdlOptions = null,
+    ScanScopeKind? Scope = null,
+    ScanExecutionMode? Mode = null,
+    Guid? SeriesId = null,
+    int? SeasonNumber = null,
+    Guid? MediaFileId = null,
+    string? PathPrefix = null,
+    bool ProjectAfterScan = true,
+    bool PreserveManualSegments = true);
 
 public sealed record ConnectorUpsertDto(
     string? ConnectorId,
@@ -1033,21 +1772,6 @@ public sealed record ConnectorUpsertDto(
     ConnectorDeliveryPolicy? Policy,
     Dictionary<string, string>? ExtraSettings,
     bool ClearAuthSecret = false);
-
-public sealed record RegistryConfigUpsertDto(
-    string? ProviderPluginId,
-    string? RepositoryOwner,
-    string? RepositoryName,
-    string? Branch,
-    string? PagesBaseUrl,
-    string? PlainAccessToken,
-    bool Enabled,
-    bool AutoPullBeforeLocalAnalysis,
-    bool AutoPushBatch,
-    HashSet<SegmentOriginKind>? AllowedPushOrigins,
-    double MinConfidenceToPush = 0.75,
-    long DurationToleranceMs = 1500,
-    bool ClearAccessToken = false);
 
 public sealed record SeedPullRequestDto(
     EdlImportOptions? NormalizeOptions = null);

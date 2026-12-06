@@ -281,17 +281,26 @@ public sealed class GitHubRegistryProvider(
         client.Timeout = TimeSpan.FromSeconds(15);
         client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "TimeNotch/1.0.0");
 
-        string? seasonPackUrl = null;
+        RegistrySeasonPack? pack = null;
         var shard = ResolvePrimaryShard(series.ProviderIds);
         if (shard is not null)
         {
-            seasonPackUrl = $"{baseUrl}/v1/series/{shard.Value.Namespace}/{shard.Value.PrimaryId}/s{season:D2}.json";
+            var directUrl = $"{baseUrl}/v1/series/{shard.Value.Namespace}/{shard.Value.PrimaryId}/s{season:D2}.json";
+            var directResp = await client.GetAsync(directUrl, ct);
+            if (directResp.IsSuccessStatusCode)
+            {
+                pack = await directResp.Content.ReadFromJsonAsync<RegistrySeasonPack>(cancellationToken: ct);
+            }
         }
-        else
+
+        if (pack is null)
         {
-            // Try cross-ID static pointer lookup (/v1/lookup/{mal|imdb|anilist}/{id}.json)
+            // Try cross-ID static pointer lookup (/v1/lookup/{tmdb|tvdb|bangumi|mal|imdb|anilist}/{id}.json)
             var lookups = new (string Source, string? Id)[]
             {
+                ("tmdb", series.ProviderIds.TmdbId),
+                ("tvdb", series.ProviderIds.TvdbId),
+                ("bangumi", series.ProviderIds.BangumiId),
                 ("mal", series.ProviderIds.MalId),
                 ("imdb", series.ProviderIds.ImdbId),
                 ("anilist", series.ProviderIds.AniListId)
@@ -300,29 +309,22 @@ public sealed class GitHubRegistryProvider(
             foreach (var (src, id) in lookups)
             {
                 if (string.IsNullOrWhiteSpace(id)) continue;
-                var ptrResp = await client.GetAsync($"{baseUrl}/v1/lookup/{src}/{Uri.EscapeDataString(id)}.json", ct);
+                var ptrResp = await client.GetAsync($"{baseUrl}/v1/lookup/{src}/{Uri.EscapeDataString(id.Trim())}.json", ct);
                 if (!ptrResp.IsSuccessStatusCode) continue;
                 using var ptrDoc = JsonDocument.Parse(await ptrResp.Content.ReadAsStringAsync(ct));
                 if (ptrDoc.RootElement.TryGetProperty("series_base", out var sbProp) && !string.IsNullOrWhiteSpace(sbProp.GetString()))
                 {
-                    seasonPackUrl = $"{baseUrl}/{sbProp.GetString()!.TrimStart('/')}/s{season:D2}.json";
-                    break;
+                    var fallbackUrl = $"{baseUrl}/{sbProp.GetString()!.TrimStart('/')}/s{season:D2}.json";
+                    var resp = await client.GetAsync(fallbackUrl, ct);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        pack = await resp.Content.ReadFromJsonAsync<RegistrySeasonPack>(cancellationToken: ct);
+                        if (pack is not null) break;
+                    }
                 }
             }
         }
 
-        if (seasonPackUrl is null)
-        {
-            return [];
-        }
-
-        var resp = await client.GetAsync(seasonPackUrl, ct);
-        if (!resp.IsSuccessStatusCode)
-        {
-            return [];
-        }
-
-        var pack = await resp.Content.ReadFromJsonAsync<RegistrySeasonPack>(cancellationToken: ct);
         if (pack is null)
         {
             return [];
@@ -410,7 +412,7 @@ public sealed class GitHubRegistryProvider(
                 packs.Count(p => p.RelativeGitPath.EndsWith("meta.json", StringComparison.Ordinal)),
                 allSegments.Count,
                 null,
-                "GitHub repository owner/name or token is not configured.",
+                "当前为只读拉取模式；如需推送至 Git 中央库，请设置环境变量 TIMENOTCH_REGISTRY_TOKEN（如需自定义仓库可同时设置 TIMENOTCH_REGISTRY_REPO）。",
                 [.. packs.Select(p => p.RelativeGitPath)]);
         }
 

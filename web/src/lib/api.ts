@@ -86,7 +86,156 @@ export interface FileWithSegmentsRow {
   segments: SegmentDto[];
 }
 
-export type BackgroundJobKind = "ScanAndAnalyze" | "PullConnectorSeeds" | "ProjectAll" | "RegistryPush";
+export interface SeriesCatalogItemDto {
+  series: MediaSeriesDto;
+  episodeCount: number;
+  seasonNumbers: number[];
+  coveredEpisodeCount: number;
+  coveragePercent: number;
+  totalSegmentCount: number;
+  verifiedSegmentCount: number;
+  conflictedSegmentCount: number;
+  allEpisodesCovered: boolean;
+  allSegmentsVerified: boolean;
+  segmentKindCounts: Record<string, number>;
+  origins: string[];
+  firstFileId?: string;
+  firstConflictedFileId?: string;
+  latestUpdatedUtc: string;
+  posterUrl: string;
+  backdropUrl: string;
+  hasLocalPoster: boolean;
+  hasLocalBackdrop: boolean;
+  hasCustomPoster?: boolean;
+  hasCustomBackdrop?: boolean;
+}
+
+export interface PlaybackAudioTrackDto {
+  streamIndex: number;
+  audioIndex: number;
+  codec?: string;
+  language?: string;
+  title?: string;
+  channels?: number;
+  isDefault: boolean;
+}
+
+export interface PlaybackSubtitleTrackDto {
+  trackId: string;
+  source: "sidecar" | "embedded";
+  streamIndex?: number;
+  codec?: string;
+  language?: string;
+  title?: string;
+  isDefault: boolean;
+}
+
+export interface PlaybackInfoDto {
+  mediaFileId: string;
+  fileExists: boolean;
+  directPlay: boolean;
+  canRemuxVideoCopy: boolean;
+  durationSeconds: number;
+  width?: number;
+  height?: number;
+  videoCodec?: string;
+  audioCodec?: string;
+  pixelFormat?: string;
+  hasAudio: boolean;
+  hasSubtitles: boolean;
+  audioTracks?: PlaybackAudioTrackDto[];
+  subtitleTracks?: PlaybackSubtitleTrackDto[];
+  streamUrl: string;
+  subtitlesUrl?: string;
+}
+
+export interface ArtworkRefreshResultDto {
+  refreshed: boolean;
+  hasPoster: boolean;
+  posterSource?: string;
+  hasBackdrop: boolean;
+  backdropSource?: string;
+  hasCustomPoster?: boolean;
+  hasCustomBackdrop?: boolean;
+}
+
+export type MountWatchMode = "Auto" | "FileSystemWatcher" | "Polling";
+export type ScanScopeKind = "AllMounts" | "Mount" | "Series" | "Season" | "File" | "PathPrefix";
+export type ScanExecutionMode = "Incremental" | "RebuildAuto" | "RebuildAll";
+
+export interface ScanTriggerRequest {
+  scope?: ScanScopeKind;
+  mode?: ScanExecutionMode;
+  mountId?: string;
+  seriesId?: string;
+  seasonNumber?: number;
+  mediaFileId?: string;
+  pathPrefix?: string;
+  importEdlSeeds?: boolean;
+  queryCommunity?: boolean;
+  projectAfterScan?: boolean;
+  preserveManualSegments?: boolean;
+}
+
+export interface MountWatcherStatusDto {
+  mountId: string;
+  mountName: string;
+  kind: "Local" | "Nfs" | "Smb";
+  watchEnabled: boolean;
+  activeStrategy: string;
+  quietPeriodSeconds: number;
+  pollingIntervalSeconds: number;
+  healthy: boolean;
+  note?: string;
+}
+
+export interface PendingIngestFileDto {
+  fullPath: string;
+  fileName: string;
+  mountId: string;
+  source: string;
+  lastSeenSizeBytes: number;
+  readyAtUtc: string;
+  secondsRemaining: number;
+}
+
+export interface RecentIngestEventDto {
+  processedAtUtc: string;
+  source: string;
+  filesProcessed: number;
+  segmentsSaved: number;
+  projectedOperations: number;
+  summary: string;
+}
+
+export interface IngestStatusSnapshotDto {
+  watcherActive: boolean;
+  activeMountCount: number;
+  pendingStabilizingCount: number;
+  incrementalSweepMinutes: number;
+  nextSweepUtc?: string;
+  mounts: MountWatcherStatusDto[];
+  pendingFiles: PendingIngestFileDto[];
+  recentEvents: RecentIngestEventDto[];
+}
+
+export interface AuthStatusDto {
+  authRequired: boolean;
+  authenticated: boolean;
+  passwordLoginEnabled: boolean;
+  apiKeyEnabled: boolean;
+  webhookSecretEnabled: boolean;
+}
+
+export interface BatchOperationSummaryDto {
+  filesAffected: number;
+  segmentsUpdated: number;
+  skippedProtected: number;
+  projectedOperations: number;
+  warnings: string[];
+}
+
+export type BackgroundJobKind = "ScanAndAnalyze" | "RealtimeIngest" | "PullConnectorSeeds" | "ProjectAll" | "RegistryPush";
 export type BackgroundJobStatus = "Queued" | "Running" | "Succeeded" | "Failed" | "Cancelled";
 
 export interface BackgroundJobSnapshot {
@@ -193,7 +342,10 @@ export interface OverviewResponse {
     enabled: boolean;
     repositoryOwner: string;
     repositoryName: string;
+    branch?: string;
     pagesBaseUrl?: string;
+    hasAccessToken?: boolean;
+    isOverriddenByEnv?: boolean;
     lastSyncedCommitSha?: string;
     lastSyncedAtUtc?: string;
   };
@@ -202,10 +354,18 @@ export interface OverviewResponse {
 
 export const SCAN_COMPLETED_EVENT = "timenotch:scan-completed";
 export const JOB_STARTED_EVENT = "timenotch:job-started";
+export const OPEN_SCOPED_SCAN_EVENT = "timenotch:open-scoped-scan";
+export const AUTH_REQUIRED_EVENT = "timenotch:auth-required";
 
 export function notifyJobStarted(job: BackgroundJobSnapshot) {
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(JOB_STARTED_EVENT, { detail: job }));
+  }
+}
+
+export function openScopedScanModal(preset?: Partial<ScanTriggerRequest>) {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(OPEN_SCOPED_SCAN_EVENT, { detail: preset ?? {} }));
   }
 }
 
@@ -229,9 +389,14 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   }
 
   const res = await fetch(`${getApiBase()}${path}`, {
+    credentials: "include",
     ...init,
     headers
   });
+
+  if (res.status === 401 && typeof window !== "undefined" && !path.startsWith("/auth/")) {
+    window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT));
+  }
 
   if (!res.ok) {
     const raw = await res.text().catch(() => res.statusText);
@@ -287,7 +452,41 @@ export const KIND_LABELS: Record<SegmentKind, string> = {
 export const ORIGIN_LABELS: Record<SegmentOriginKind, string> = {
   ManualUser: "人工精修锁定",
   CentralRegistry: "Git 中央库回填",
-  ExternalSeed: "外部种子 (.edl/存量)",
+  ExternalSeed: "外部种子 (.edl / 存量)",
   LocalAnalysis: "系统本地多模态分析",
   ThirdPartyPlatform: "第三方社区平台"
 };
+
+const ENUM_DISPLAY_MAP: Record<string, string> = {
+  ManualUser: "Manual User",
+  CentralRegistry: "Central Registry",
+  ExternalSeed: "External Seed",
+  LocalAnalysis: "Local Analysis",
+  ThirdPartyPlatform: "Third-Party Platform",
+  StorageBackend: "Storage Backend",
+  DataStore: "Data Store",
+  MetadataProvider: "Metadata Provider",
+  SegmentAnalyzer: "Segment Analyzer",
+  CommunitySource: "Community Source",
+  SeedImporter: "Seed Importer",
+  RegistrySync: "Registry Sync",
+  SegmentConnector: "Segment Connector",
+  TriggerSource: "Trigger Source",
+  NotificationChannel: "Notification Channel",
+  BuiltInAssembly: "Built-in",
+  DynamicDotNetAssembly: ".NET DLL",
+  HttpJsonRpc: "HTTP / JSON",
+  GenericWebhook: "Generic Webhook",
+  ExternalPlugin: "External Plugin",
+  SuppressSkip: "Suppress Skip",
+  MarkerOnly: "Marker Only",
+  NativeCredits: "Native Credits",
+  RemapToRecapPureSkip: "ED → Recap",
+  SkippedByPolicy: "Skipped"
+};
+
+export function formatEnumLabel(value: string): string {
+  if (!value) return value;
+  if (ENUM_DISPLAY_MAP[value]) return ENUM_DISPLAY_MAP[value];
+  return value.replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+}

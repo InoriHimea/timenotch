@@ -94,5 +94,9 @@ fs.writeFileSync(
 if (fs.existsSync(siteTemplate)) {
   fs.copyFileSync(siteTemplate, path.join(siteOut, "index.html"));
 }
+const schemaDir = path.join(rootDir, "schema");
+if (fs.existsSync(schemaDir)) {
+  fs.cpSync(schemaDir, path.join(siteOut, "schema"), { recursive: true });
+}
 fs.writeFileSync(path.join(siteOut, ".nojekyll"), "");
 console.log(`Built static TimeNotch registry: ${catalog.length} series.`);

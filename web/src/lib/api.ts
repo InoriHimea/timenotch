@@ -137,6 +137,9 @@ export interface PlaybackInfoDto {
   canRemuxVideoCopy: boolean;
   canRemuxHevcCopy?: boolean;
   canCopyAudio?: boolean;
+  transcodeEncoder?: string;
+  availableHardwareEncoders?: string[];
+  hasStyledAssSubtitles?: boolean;
   durationSeconds: number;
   width?: number;
   height?: number;
@@ -352,6 +355,248 @@ export interface OverviewResponse {
     lastSyncedAtUtc?: string;
   };
   recentJournals: ProjectionJournalDto[];
+}
+
+export interface EdlImportOptionsDto {
+  inverseOffsetEnabled: boolean;
+  historicalStartOffsetSeconds: number;
+  historicalEndOffsetSeconds: number;
+  restoreTailBufferTruncation: boolean;
+  historicalTailBufferSeconds: number;
+  tailRestoreToleranceSeconds: number;
+}
+
+export type HardwareTranscodeMode = "Auto" | "Software" | "Vaapi" | "Qsv" | "Nvenc";
+
+export interface GlobalAnalyzerSettingsDto {
+  enableChapterAnalyzer: boolean;
+  enableChromaprintAnalyzer: boolean;
+  enableKeyframeCreditsAnalyzer: boolean;
+  enableSubtitleCueAnalyzer: boolean;
+  enableDerivedPreview: boolean;
+  enableCommunitySources: boolean;
+  enableEdlSeedImport: boolean;
+  chromaprintConsensusClusterToleranceSeconds: number;
+  chromaprintEofSnapWindowSeconds: number;
+  enableBoundarySnapToCut: boolean;
+  boundarySnapSearchRadiusSeconds: number;
+  silenceNoiseThresholdDb: number;
+  silenceMinDurationSeconds: number;
+  blackDetectMinDurationSeconds: number;
+  playbackTranscodeMode?: HardwareTranscodeMode;
+  vaapiDevicePath?: string;
+  defaultEdlImport: EdlImportOptionsDto;
+}
+
+export interface BenchmarkExpectedSegmentDto {
+  kind: SegmentKind;
+  startSeconds: number;
+  endSeconds: number;
+}
+
+export interface BenchmarkCandidateInputDto {
+  kind: SegmentKind;
+  startSeconds: number;
+  endSeconds: number;
+  durationMs: number;
+  originKind: SegmentOriginKind;
+  providerId: string;
+  confidence: number;
+}
+
+export interface BenchmarkEpisodeCaseDto {
+  episodeKey: string;
+  seasonNumber: number;
+  episodeNumber: number;
+  durationMs: number;
+  expected: BenchmarkExpectedSegmentDto[];
+  candidates: BenchmarkCandidateInputDto[];
+}
+
+export interface BenchmarkSeasonCaseDto {
+  label: string;
+  mediaKind: string;
+  episodes: BenchmarkEpisodeCaseDto[];
+}
+
+export interface BenchmarkDatasetDto {
+  name: string;
+  schemaVersion: string;
+  exportedAtUtc: string;
+  boundaryToleranceSeconds: number;
+  seasons: BenchmarkSeasonCaseDto[];
+}
+
+export interface BenchmarkMismatchDetailDto {
+  seasonLabel: string;
+  episodeKey: string;
+  kind: SegmentKind;
+  issueType: string;
+  expectedStart?: number | null;
+  expectedEnd?: number | null;
+  predictedStart?: number | null;
+  predictedEnd?: number | null;
+  startErrorSeconds?: number | null;
+  endErrorSeconds?: number | null;
+  predictedProviderId?: string | null;
+}
+
+export interface BenchmarkKindMetricsDto {
+  expectedCount: number;
+  predictedCount: number;
+  truePositives: number;
+  falsePositives: number;
+  falseNegatives: number;
+  withinToleranceCount: number;
+  precision: number;
+  recall: number;
+  f1Score: number;
+  boundaryMaeSeconds: number;
+  boundaryP95Seconds: number;
+}
+
+export interface BenchmarkEvaluationReportDto {
+  datasetName: string;
+  evaluatedAtUtc: string;
+  toleranceSeconds: number;
+  totalSeasons: number;
+  totalEpisodes: number;
+  totalExpectedSegments: number;
+  totalPredictedSegments: number;
+  truePositives: number;
+  falsePositives: number;
+  falseNegatives: number;
+  withinToleranceCount: number;
+  precision: number;
+  recall: number;
+  f1Score: number;
+  withinToleranceRate: number;
+  startMaeSeconds: number;
+  endMaeSeconds: number;
+  boundaryMaeSeconds: number;
+  boundaryP95Seconds: number;
+  maxBoundaryErrorSeconds: number;
+  byKind: Record<string, BenchmarkKindMetricsDto>;
+  mismatches: BenchmarkMismatchDetailDto[];
+}
+
+export type ReconcileItemStatus =
+  | "Synced"
+  | "Drifted"
+  | "Missing"
+  | "ExtraOnTarget"
+  | "UnresolvedTarget"
+  | "Failed";
+
+export interface ReconcileSegmentDiffDto {
+  targetKind: string;
+  expectedStartSeconds?: number | null;
+  expectedEndSeconds?: number | null;
+  actualStartSeconds?: number | null;
+  actualEndSeconds?: number | null;
+  maxDeltaSeconds?: number | null;
+  status: ReconcileItemStatus;
+}
+
+export interface ReconcileFileItemDto {
+  mediaFileId: string;
+  title: string;
+  seriesTitle?: string | null;
+  seasonNumber?: number | null;
+  episodeNumber?: number | null;
+  status: ReconcileItemStatus;
+  repaired: boolean;
+  message?: string | null;
+  diffs: ReconcileSegmentDiffDto[];
+}
+
+export interface ConnectorReconcileReportDto {
+  connectorId: string;
+  connectorName: string;
+  pluginId: string;
+  checkedAtUtc: string;
+  toleranceSeconds: number;
+  autoRepair: boolean;
+  totalChecked: number;
+  syncedCount: number;
+  driftedCount: number;
+  missingCount: number;
+  extraOnTargetCount: number;
+  unresolvedCount: number;
+  failedCount: number;
+  repairedCount: number;
+  items: ReconcileFileItemDto[];
+}
+
+export interface SegmentAuditEntryDto {
+  auditId: string;
+  mediaFileId: string;
+  kind: SegmentKind;
+  action: string;
+  oldStartSeconds?: number | null;
+  oldEndSeconds?: number | null;
+  newStartSeconds?: number | null;
+  newEndSeconds?: number | null;
+  providerId?: string | null;
+  note?: string | null;
+  timestampUtc: string;
+}
+
+export interface BackupFileInfoDto {
+  fileName: string;
+  sizeBytes: number;
+  createdAtUtc: string;
+}
+
+export interface BackupsListResponseDto {
+  supported: boolean;
+  intervalHours: number;
+  retentionCount: number;
+  databaseSizeBytes: number;
+  backups: BackupFileInfoDto[];
+}
+
+export interface SystemMetricsDto {
+  startedAtUtc: string;
+  uptimeSeconds: number;
+  dataStoreId: string;
+  databaseSizeBytes: number;
+  backup: {
+    supported: boolean;
+    intervalHours: number;
+    retentionCount: number;
+    backupCount: number;
+    lastBackupAtUtc?: string | null;
+  };
+  jobs: {
+    activeCount: number;
+    queuedCount: number;
+    succeededCount: number;
+    failedCount: number;
+    totalRecorded: number;
+  };
+  projections: {
+    totalJournals: number;
+    syncedCount: number;
+    failedCount: number;
+    skippedCount: number;
+    successRate: number;
+  };
+  catalog: {
+    seriesCount: number;
+    filesCount: number;
+    segmentsCount: number;
+    verifiedSegmentsCount: number;
+    conflictedSegmentsCount: number;
+    tombstonesCount: number;
+  };
+  security: {
+    authRequired: boolean;
+    passwordLoginEnabled: boolean;
+    apiKeyEnabled: boolean;
+    webhookSecretEnabled: boolean;
+    mediaStreamExposedWithoutAuth: boolean;
+  };
 }
 
 export const SCAN_COMPLETED_EVENT = "timenotch:scan-completed";

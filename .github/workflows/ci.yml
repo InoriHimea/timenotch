@@ -61,6 +61,9 @@ jobs:
       - name: TypeScript typecheck
         run: pnpm --dir web typecheck
 
+      - name: Run frontend unit tests (Vitest)
+        run: pnpm --dir web test
+
       - name: Build static export
         env:
           NEXT_TELEMETRY_DISABLED: "1"
@@ -107,7 +110,7 @@ jobs:
           done
 
           curl -fsS http://127.0.0.1:5180/api/v1/system/overview | grep -q '"dataStoreId":"datastore.sqlite"'
-          for route in "/" "/library" "/connections" "/registry" "/plugins"; do
+          for route in "/" "/library" "/connections" "/registry" "/plugins" "/settings"; do
             code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:5180${route}")"
             echo "GET ${route} -> ${code}"
             test "$code" = "200"

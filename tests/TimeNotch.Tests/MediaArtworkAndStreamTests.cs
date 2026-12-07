@@ -108,4 +108,53 @@ public sealed class MediaArtworkAndStreamTests : IDisposable
         var probe = await svc.ProbePlaybackInfoAsync(file);
         Assert.False(probe.FileExists);
     }
+
+    [Fact]
+    public void BuildTranscodeArguments_SupportsNvencVaapiQsvAndSoftwareFallback()
+    {
+        var hevcInfo = new PlaybackStreamInfo(
+            FileExists: true,
+            DirectPlay: false,
+            CanRemuxVideoCopy: false,
+            DurationSeconds: 1440,
+            Width: 1920,
+            Height: 1080,
+            VideoCodec: "hevc",
+            AudioCodec: "aac",
+            PixelFormat: "yuv420p10le",
+            HasAudio: true,
+            HasSubtitles: true,
+            ContentType: "video/mp4",
+            CanRemuxHevcCopy: true,
+            CanCopyAudio: true);
+
+        // 1. Native HEVC copy when browser supports hvc1
+        var copyArgs = MediaArtworkAndStreamService.BuildTranscodeArguments(
+            "/media/ep01.mkv", 120.0, hevcInfo, 0, forceVideoTranscode: false, allowHevcCopy: true, HardwareTranscodeMode.Nvenc);
+        Assert.Contains("copy", copyArgs);
+        Assert.Contains("hvc1", copyArgs);
+
+        // 2. NVENC hardware fallback when HEVC copy disabled
+        var nvencArgs = MediaArtworkAndStreamService.BuildTranscodeArguments(
+            "/media/ep01.mkv", 120.0, hevcInfo, 0, forceVideoTranscode: false, allowHevcCopy: false, HardwareTranscodeMode.Nvenc);
+        Assert.Contains("h264_nvenc", nvencArgs);
+        Assert.Contains("-avoid_negative_ts", nvencArgs);
+
+        // 3. VAAPI hardware fallback includes -vaapi_device & hwupload
+        var vaapiArgs = MediaArtworkAndStreamService.BuildTranscodeArguments(
+            "/media/ep01.mkv", 0, hevcInfo, 0, forceVideoTranscode: true, allowHevcCopy: false, HardwareTranscodeMode.Vaapi, "/dev/dri/renderD129");
+        Assert.Contains("-vaapi_device", vaapiArgs);
+        Assert.Contains("/dev/dri/renderD129", vaapiArgs);
+        Assert.Contains("h264_vaapi", vaapiArgs);
+
+        // 4. QSV hardware fallback
+        var qsvArgs = MediaArtworkAndStreamService.BuildTranscodeArguments(
+            "/media/ep01.mkv", 0, hevcInfo, 0, forceVideoTranscode: true, allowHevcCopy: false, HardwareTranscodeMode.Qsv);
+        Assert.Contains("h264_qsv", qsvArgs);
+
+        // 5. Software libx264 fallback
+        var swArgs = MediaArtworkAndStreamService.BuildTranscodeArguments(
+            "/media/ep01.mkv", 0, hevcInfo, 0, forceVideoTranscode: true, allowHevcCopy: false, HardwareTranscodeMode.Software);
+        Assert.Contains("libx264", swArgs);
+    }
 }

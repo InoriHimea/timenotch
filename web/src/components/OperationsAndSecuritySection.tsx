@@ -1,0 +1,215 @@
+"use client";
+
+import React, { useCallback, useEffect, useState } from "react";
+import { Database, Download, HardDrive, RefreshCw, ShieldAlert, ShieldCheck, Trash2 } from "lucide-react";
+import { apiFetch, BackupsListResponseDto, getApiBase, SystemMetricsDto } from "@/lib/api";
+import { Eyebrow, Notice, StatusBadge } from "@/components/ui";
+import { useToast } from "@/components/ToastProvider";
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatUptime(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}天 ${h}小时 ${m}分`;
+  if (h > 0) return `${h}小时 ${m}分`;
+  return `${m}分 ${s % 60}秒`;
+}
+
+export function OperationsAndSecuritySection() {
+  const { pushToast } = useToast();
+  const [metrics, setMetrics] = useState<SystemMetricsDto | null>(null);
+  const [backups, setBackups] = useState<BackupsListResponseDto | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [creating, setCreating] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [m, b] = await Promise.all([
+        apiFetch<SystemMetricsDto>("/system/metrics"),
+        apiFetch<BackupsListResponseDto>("/system/backups")
+      ]);
+      setMetrics(m);
+      setBackups(b);
+    } catch (err) {
+      pushToast(`加载运维指标失败：${err instanceof Error ? err.message : String(err)}`, "error", 3500);
+    } finally {
+      setLoading(false);
+    }
+  }, [pushToast]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleCreateBackup = async () => {
+    setCreating(true);
+    try {
+      const created = await apiFetch<{ fileName: string; sizeBytes: number }>("/system/backups", {
+        method: "POST"
+      });
+      pushToast(`在线热备份成功：${created.fileName} (${formatBytes(created.sizeBytes)})`, "ok", 3500);
+      await load();
+    } catch (err) {
+      pushToast(`备份失败：${err instanceof Error ? err.message : String(err)}`, "error", 4000);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleDeleteBackup = async (fileName: string) => {
+    if (!window.confirm(`确定删除备份文件 ${fileName} 吗？`)) return;
+    try {
+      await apiFetch(`/system/backups/${encodeURIComponent(fileName)}`, { method: "DELETE" });
+      pushToast(`已删除备份 ${fileName}`, "info");
+      await load();
+    } catch (err) {
+      pushToast(`删除失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    }
+  };
+
+  const apiBase = getApiBase();
+
+  return (
+    <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+      {/* Card: Runtime Metrics & Security Posture */}
+      <section className="cw-card p-5 space-y-4">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <Eyebrow>F-021 · OBSERVABILITY & SECURITY</Eyebrow>
+            <h2 className="text-base font-semibold text-[var(--fg-primary)] flex items-center gap-2 mt-1">
+              {metrics?.security.authRequired ? (
+                <ShieldCheck className="w-4 h-4 text-[var(--status-ok)]" />
+              ) : (
+                <ShieldAlert className="w-4 h-4 text-[var(--warn)]" />
+              )}
+              运行指标与访问安全状态
+            </h2>
+          </div>
+          <button type="button" onClick={load} disabled={loading} className="btn-ghost text-xs">
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+            刷新
+          </button>
+        </div>
+
+        {metrics && (
+          <>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {[
+                ["运行时长", formatUptime(metrics.uptimeSeconds)],
+                ["数据库体积", formatBytes(metrics.databaseSizeBytes)],
+                ["投递成功率", `${(metrics.projections.successRate * 100).toFixed(1)}%`],
+                ["任务队列", `运行 ${metrics.jobs.activeCount} / 排队 ${metrics.jobs.queuedCount}`],
+                ["剧集 / 文件", `${metrics.catalog.seriesCount} / ${metrics.catalog.filesCount}`],
+                ["已确认片段", String(metrics.catalog.verifiedSegmentsCount)],
+                ["投递失败流水", String(metrics.projections.failedCount)],
+                ["墓碑保护数", String(metrics.catalog.tombstonesCount)]
+              ].map(([k, v]) => (
+                <div
+                  key={k}
+                  className="p-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-inset)]"
+                >
+                  <div className="text-[11px] text-[var(--fg-muted)]">{k}</div>
+                  <div className="text-xs font-mono font-semibold text-[var(--fg-primary)] mt-0.5">{v}</div>
+                </div>
+              ))}
+            </div>
+
+            {metrics.security.mediaStreamExposedWithoutAuth ? (
+              <Notice tone="warn">
+                <strong>当前未启用访问鉴权（开放局域网模式）：</strong>
+                Web 控制台与媒体流接口（<code>/api/v1/files/*/stream</code>）当前无需登录即可访问。若通过反代暴露到公网或不受信网段，强烈建议在容器环境变量中设置{" "}
+                <code>TIMENOTCH_ADMIN_PASSWORD</code>（Web 锁屏密码）和/或{" "}
+                <code>TIMENOTCH_API_KEY</code>，并为 Webhook 配置 <code>TIMENOTCH_WEBHOOK_SECRET</code>。
+              </Notice>
+            ) : (
+              <Notice tone="ok">
+                <strong>访问鉴权已启用：</strong>
+                Web 密码登录（{metrics.security.passwordLoginEnabled ? "已开启" : "未开启"}）· API Key（
+                {metrics.security.apiKeyEnabled ? "已开启" : "未开启"}）· Webhook 密钥（
+                {metrics.security.webhookSecretEnabled ? "已开启" : "未开启"}）。
+              </Notice>
+            )}
+          </>
+        )}
+      </section>
+
+      {/* Card: SQLite Online Hot Backup */}
+      <section className="cw-card p-5 space-y-4">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <Eyebrow>SQLITE VACUUM INTO · HOT BACKUP</Eyebrow>
+            <h2 className="text-base font-semibold text-[var(--fg-primary)] flex items-center gap-2 mt-1">
+              <Database className="w-4 h-4 text-[var(--accent)]" />
+              SQLite 在线热备份与轮转
+            </h2>
+          </div>
+          <div className="flex items-center gap-2">
+            <StatusBadge tone={backups?.supported ? "ok" : "muted"}>
+              {backups?.supported ? `每 ${backups.intervalHours}h · 留 ${backups.retentionCount} 份` : "非 SQLite 模式"}
+            </StatusBadge>
+            <button
+              type="button"
+              disabled={creating || !backups?.supported}
+              onClick={handleCreateBackup}
+              className="btn-primary text-xs"
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+              {creating ? "备份中…" : "立即热备份"}
+            </button>
+          </div>
+        </div>
+
+        <p className="text-xs text-[var(--fg-muted)] leading-relaxed">
+          使用 SQLite <code>VACUUM INTO</code> 在不停服、不中断写入的情况下生成一致性快照至数据目录{" "}
+          <code>backups/</code>；下载接口严格隔离主密钥 <code>.master.key</code>。
+        </p>
+
+        {!backups || backups.backups.length === 0 ? (
+          <div className="text-xs text-[var(--fg-muted)] py-4 text-center rounded-lg border border-dashed border-[var(--border-subtle)]">
+            尚无历史热备份文件，可点击右上角「立即热备份」生成第一份快照。
+          </div>
+        ) : (
+          <div className="max-h-48 overflow-y-auto divide-y divide-[var(--border-subtle)] rounded-lg border border-[var(--border-subtle)]">
+            {backups.backups.map((b) => (
+              <div key={b.fileName} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                <div className="min-w-0">
+                  <div className="font-mono text-[var(--fg-primary)] truncate">{b.fileName}</div>
+                  <div className="text-[11px] text-[var(--fg-muted)]">
+                    {formatBytes(b.sizeBytes)} · {new Date(b.createdAtUtc).toLocaleString()}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <a
+                    href={`${apiBase}/system/backups/${encodeURIComponent(b.fileName)}/download`}
+                    className="btn-ghost text-xs !py-1 !px-2"
+                    download={b.fileName}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    下载
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteBackup(b.fileName)}
+                    className="btn-ghost text-xs !py-1 !px-2"
+                    aria-label={`删除 ${b.fileName}`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

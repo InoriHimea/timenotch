@@ -19,6 +19,7 @@ import {
   Radio,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Sun,
@@ -45,7 +46,8 @@ const NAV_ITEMS = [
   { href: "/library/", label: "剧集库", short: "剧集库", icon: Film },
   { href: "/connections/", label: "连接与策略", short: "连接器", icon: Link2 },
   { href: "/registry/", label: "中央库", short: "中央库", icon: GitBranch },
-  { href: "/plugins/", label: "插件", short: "插件", icon: Puzzle }
+  { href: "/plugins/", label: "插件", short: "插件", icon: Puzzle },
+  { href: "/settings/", label: "系统设置", short: "设置", icon: SlidersHorizontal }
 ];
 
 function TimeNotchMark() {
@@ -357,7 +359,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     className="w-1.5 h-1.5 rounded-full"
                     style={{ backgroundColor: overview?.ffmpegAvailable ? "var(--ok)" : "var(--warn)" }}
                   />
-                  v{overview?.version ?? "1.0.4"}
+                  v{overview?.version ?? "1.1.0"}
                 </span>
               </div>
             </Link>

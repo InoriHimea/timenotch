@@ -65,3 +65,28 @@
   - 真实 Chromaprint + CJK 字幕 + FFmpeg 抽帧 + `.edl` 实测：无章节双集合成 MKV 通过 `analyzer.chromaprint` 准确对齐共享 40s 片头、`analyzer.subtitle_cjk` 识别下集预告、抽帧接口返回合法 JPEG，`.edl` 正确输出分类型偏移与尾部 5s 护栏。
   - PostgreSQL 16 共享库独立 Schema 实测（**结案 `V-006`**）：在含既有 `public.existing_other_app` 表的 `postgres:16-alpine` 共享库中启用 `TIMENOTCH_DATASTORE=postgres` + `TIMENOTCH_POSTGRES_SCHEMA=timenotch`，容器 7s `healthy`；自动幂等创建全部 7 张 `tn_*` 表、8 个索引与 5 个原生 `jsonb` 列（`ProvenanceJson`、`EpisodeProviderIdsJson`、`ProviderIdsJson`、`ValueJson`），`public` 既有表完全不受影响；扫描、`ManualUser` 精修保存、墓碑写入与加密 Gotify 通道配置（脱敏返回 `***ENCRYPTED***`）在 `docker restart` 后完整持久化。
   - 容器与本机单元测试：Linux `mcr.microsoft.com/dotnet/sdk:10.0` 容器内与本机 macOS 均通过全套 Release 测试，测试结束后远端临时容器与构建目录全部清理干净。
+
+## [已完成／现网已部署] T-006 — Unraid 实机模板部署、v1.0.0~v1.0.4 发布与现网精度/播控迭代（2026-12-07）
+
+- 对应任务与特性：结案 `T-006`，并完成交付 `F-011`（v1.0.0 ~ v1.0.3 实时入库、海报墙与多模态季级共识精度加固）与 `F-012`（v1.0.4 全局默认投递策略、单播放器独立覆写、零 CPU Remux/HEVC Copy 与 60 FPS 播控）。
+- 发布与部署证据：GitHub Actions Release 流水线已成功构建并推送 `v1.0.0` ~ `v1.0.4` 多架构 GHCR 镜像；Unraid 实机已通过模板部署并升级至 `1.0.4`，验证 `dotnet test -c Release` 47/47 通过、`tsc --noEmit` 0 错误及真实番剧库全季重建准确。
+
+## [已完成／本地已验证] T-007 / T-008 / T-009 — F-013 精度基准套件、F-014 全局系统设置页与 F-015 Chromaprint 静音/黑场边界吸附（2026-12-07）
+
+- `T-007`（F-013）：新增 `AccuracyBenchmarkRunner`、`ExportBenchmarkDatasetAsync`、`/api/v1/benchmark/export` 与 `/api/v1/benchmark/evaluate`，内置 2 季 10 集痛点回归金标准与零路径脱敏单测（`AccuracyBenchmarkTests`）。
+- `T-008`（F-014）：新增 `GlobalAnalyzerSettings` 持久化配置、`/api/v1/settings/analyzer`（GET/PUT/reset）与引擎动态开关/选项透传；新增 `/settings` 独立页面并接入导航栏，内置可视化基准评测面板。
+- `T-009`（F-015）：新增 `FFmpegMediaProbeService.DetectSilenceIntervalsAsync` 与帧级小窗口黑场检测，升级 `ChromaprintSeasonAnalyzer` v1.2.0 实现 `SnapBoundaryToCut`（黑场/静音双证据吸附、超长暗场过滤与溯源落盘）。
+- 本地验证证据（2026-12-07）：`dotnet test TimeNotch.sln -c Release --nologo -v minimal` → **55/55 通过，0 失败，0 跳过**；`cd web && npx tsc --noEmit && npm run build` → TypeScript 0 错误，10/10 静态路由（含 `/settings`）导出并同步至 `src/TimeNotch.Server/wwwroot`。
+
+## [已完成／全套单测与实机冒烟已验证] T-010 ~ T-015 — F-016 ~ F-021 规划全量交付与端到端验证（2026-12-08）
+
+- `T-010`（F-016）：实现 `DeliveryReconciler`、`ReconcileConnectorAsync`、`RetryFailedProjectionsAsync`、`ReconcileEndpoints`、`ReconcileModal` 及流水抽屉失败重试按钮，支持按连接器回读对账与一键修复。
+- `T-011`（F-017）：实现 `TimeNotchEngine.BatchAndAudit.cs`、`BatchAndAuditEndpoints.cs`（整季相对偏移、按来源批量采纳、单集 30 条修改审计日志），在剧集详情页补齐批量工具栏并在精修台接入 `useEditHistory`（`Cmd+Z` / `Cmd+Shift+Z`）与 `AuditHistoryPanel`。
+- `T-012`（F-018）：实现 `MediaArtworkAndStreamService` 硬件编码器探测与 `VAAPI / QSV / NVENC` 回退转码（首包预读失败自动无缝回退 `libx264`），并在 `/settings` 与 `Workbench` 暴露编码器与 ASS→VTT 状态。
+- `T-013`（F-019）：将 `TimeNotchEngine.cs`、`Program.cs`、`Workbench.tsx` 三大核心单文件按领域与功能模块拆分为清晰子文件，0 警告 0 回归。
+- `T-014`（F-020）：在 `web/` 接入 `vitest 5.1.2` 单测（`web/src/__tests__/core.test.ts`），在后端新增 `WebApplicationFactory<Program>` + 本地 Mock Jellyfin/Silo HTTP 服务器端到端集成测试，并接入 `.github/workflows/ci.yml`。
+- `T-015`（F-021）：新增 SQLite `VACUUM INTO` 在线热备份与轮转服务（严格拦截 `.master.key` 与路径遍历）、`GET /api/v1/system/metrics` 运行指标端点与 `/settings` 运维安全引导面板。
+- 实测验收证据（2026-12-08）：
+  - 后端全量构建与测试：`dotnet test TimeNotch.sln -c Release --nologo -v minimal` → **62/62 通过，0 失败，0 跳过，0 警告**（含 Mock Jellyfin/Silo HTTP E2E 与 SQLite 热备份实测）。
+  - 前端类型检查、Vitest 与静态导出：`pnpm --dir web typecheck` 0 错误；`pnpm --dir web test` **6/6 通过**；`pnpm --dir web build` **10/10 静态路由**成功导出并同步至 `wwwroot`。
+  - 真实 Release 进程实机冒烟：在独立临时 `TIMENOTCH_DATA_DIR` 启动 Release `TimeNotch.Server` 实测 `/healthz`、`GET /` `/library` `/connections` `/registry` `/plugins` `/settings` 全部 HTTP 200（`/settings` 精确命中独立页面），`/settings/analyzer`、`/delivery-policy/global`、`/system/metrics`、`/benchmark/export` 全 200，在线热备份下载为有效 `SQLite format 3` 快照且 `.master.key` 下载返回 HTTP 404。

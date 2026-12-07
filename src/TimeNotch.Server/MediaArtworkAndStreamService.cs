@@ -58,7 +58,10 @@ public sealed record PlaybackStreamInfo(
     IReadOnlyList<PlaybackAudioTrack>? AudioTracks = null,
     IReadOnlyList<PlaybackSubtitleTrack>? SubtitleTracks = null,
     bool CanRemuxHevcCopy = false,
-    bool CanCopyAudio = false);
+    bool CanCopyAudio = false,
+    string TranscodeEncoder = "libx264",
+    IReadOnlyList<string>? AvailableHardwareEncoders = null,
+    bool HasStyledAssSubtitles = false);
 
 public sealed class MediaArtworkAndStreamService
 {
@@ -73,6 +76,9 @@ public sealed class MediaArtworkAndStreamService
     private readonly string _cacheDir;
     private readonly string _customDir;
     private readonly FFmpegMediaProbeService _ffmpegProbe;
+    private readonly SemaphoreSlim _hwProbeLock = new(1, 1);
+    private IReadOnlyList<string>? _availableHwEncoders;
+    private readonly ConcurrentDictionary<HardwareTranscodeMode, bool> _failedHwEncoders = new();
     private readonly Func<HttpClient> _httpClientFactory;
     private readonly ILogger<MediaArtworkAndStreamService> _logger;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _fetchLocks = new(StringComparer.OrdinalIgnoreCase);
@@ -503,6 +509,12 @@ public sealed class MediaArtworkAndStreamService
             _ => "video/mp4"
         };
 
+        var hasStyledAss = subtitleTracks.Any(t =>
+            string.Equals(t.Codec, "ass", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(t.Codec, "ssa", StringComparison.OrdinalIgnoreCase));
+
+        var availableHw = await ProbeAvailableHardwareEncodersAsync(ct);
+
         var info = new PlaybackStreamInfo(
             FileExists: true,
             DirectPlay: directPlay,
@@ -519,21 +531,140 @@ public sealed class MediaArtworkAndStreamService
             AudioTracks: audioTracks,
             SubtitleTracks: subtitleTracks,
             CanRemuxHevcCopy: videoIsHevc,
-            CanCopyAudio: audioMp4CopySafe);
+            CanCopyAudio: audioMp4CopySafe,
+            TranscodeEncoder: ResolveEffectiveEncoderName(HardwareTranscodeMode.Auto, availableHw, "/dev/dri/renderD128"),
+            AvailableHardwareEncoders: availableHw,
+            HasStyledAssSubtitles: hasStyledAss);
 
         _probeCache[cacheKey] = info;
         return info;
     }
 
-    public async Task StreamTranscodedMp4Async(
-        MediaFileItem file,
+    public async Task<IReadOnlyList<string>> ProbeAvailableHardwareEncodersAsync(CancellationToken ct = default)
+    {
+        if (_availableHwEncoders is not null)
+        {
+            return _availableHwEncoders;
+        }
+
+        await _hwProbeLock.WaitAsync(ct);
+        try
+        {
+            if (_availableHwEncoders is not null)
+            {
+                return _availableHwEncoders;
+            }
+
+            var detected = new List<string>();
+            try
+            {
+                var psi = new ProcessStartInfo(_ffmpegProbe.FFmpegExecutable)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                psi.ArgumentList.Add("-hide_banner");
+                psi.ArgumentList.Add("-encoders");
+
+                using var proc = Process.Start(psi);
+                if (proc is not null)
+                {
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    cts.CancelAfter(TimeSpan.FromSeconds(5));
+                    var stdout = await proc.StandardOutput.ReadToEndAsync(cts.Token);
+                    await proc.WaitForExitAsync(cts.Token);
+
+                    var hasNvidiaDevice = File.Exists("/dev/nvidia0") || File.Exists("/dev/nvidiactl");
+                    var hasDriDevice = Directory.Exists("/dev/dri") && Directory.EnumerateFiles("/dev/dri", "renderD*").Any();
+
+                    if (stdout.Contains("h264_nvenc", StringComparison.OrdinalIgnoreCase) && hasNvidiaDevice)
+                    {
+                        detected.Add("h264_nvenc");
+                    }
+                    if (stdout.Contains("h264_qsv", StringComparison.OrdinalIgnoreCase) && hasDriDevice)
+                    {
+                        detected.Add("h264_qsv");
+                    }
+                    if (stdout.Contains("h264_vaapi", StringComparison.OrdinalIgnoreCase) && hasDriDevice)
+                    {
+                        detected.Add("h264_vaapi");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Hardware encoder probe failed; defaulting to software libx264.");
+            }
+
+            _availableHwEncoders = detected;
+            return _availableHwEncoders;
+        }
+        finally
+        {
+            _hwProbeLock.Release();
+        }
+    }
+
+    public HardwareTranscodeMode ResolveEffectiveTranscodeMode(
+        HardwareTranscodeMode requestedMode,
+        IReadOnlyList<string> availableEncoders,
+        string vaapiDevicePath = "/dev/dri/renderD128")
+    {
+        if (requestedMode == HardwareTranscodeMode.Software)
+        {
+            return HardwareTranscodeMode.Software;
+        }
+
+        bool CanUse(HardwareTranscodeMode mode, string encoderName)
+        {
+            if (_failedHwEncoders.ContainsKey(mode))
+            {
+                return false;
+            }
+            if (mode == HardwareTranscodeMode.Vaapi && !File.Exists(vaapiDevicePath))
+            {
+                return false;
+            }
+            return availableEncoders.Contains(encoderName, StringComparer.OrdinalIgnoreCase);
+        }
+
+        if (requestedMode == HardwareTranscodeMode.Nvenc)
+            return CanUse(HardwareTranscodeMode.Nvenc, "h264_nvenc") ? HardwareTranscodeMode.Nvenc : HardwareTranscodeMode.Software;
+        if (requestedMode == HardwareTranscodeMode.Qsv)
+            return CanUse(HardwareTranscodeMode.Qsv, "h264_qsv") ? HardwareTranscodeMode.Qsv : HardwareTranscodeMode.Software;
+        if (requestedMode == HardwareTranscodeMode.Vaapi)
+            return CanUse(HardwareTranscodeMode.Vaapi, "h264_vaapi") ? HardwareTranscodeMode.Vaapi : HardwareTranscodeMode.Software;
+
+        // Auto priority: NVENC -> QSV -> VAAPI -> Software
+        if (CanUse(HardwareTranscodeMode.Nvenc, "h264_nvenc")) return HardwareTranscodeMode.Nvenc;
+        if (CanUse(HardwareTranscodeMode.Qsv, "h264_qsv")) return HardwareTranscodeMode.Qsv;
+        if (CanUse(HardwareTranscodeMode.Vaapi, "h264_vaapi")) return HardwareTranscodeMode.Vaapi;
+        return HardwareTranscodeMode.Software;
+    }
+
+    public string ResolveEffectiveEncoderName(
+        HardwareTranscodeMode requestedMode,
+        IReadOnlyList<string> availableEncoders,
+        string vaapiDevicePath = "/dev/dri/renderD128") =>
+        ResolveEffectiveTranscodeMode(requestedMode, availableEncoders, vaapiDevicePath) switch
+        {
+            HardwareTranscodeMode.Nvenc => "h264_nvenc",
+            HardwareTranscodeMode.Qsv => "h264_qsv",
+            HardwareTranscodeMode.Vaapi => "h264_vaapi",
+            _ => "libx264"
+        };
+
+    public static IReadOnlyList<string> BuildTranscodeArguments(
+        string filePath,
         double startSeconds,
         PlaybackStreamInfo info,
-        HttpResponse response,
-        CancellationToken ct,
-        int? audioOrderIndex = null,
-        bool forceVideoTranscode = false,
-        bool allowHevcCopy = false)
+        int selectedAudioIdx,
+        bool forceVideoTranscode,
+        bool allowHevcCopy,
+        HardwareTranscodeMode transcodeMode,
+        string vaapiDevicePath = "/dev/dri/renderD128")
     {
         var clampedStart = Math.Max(0, startSeconds);
         var useH264Copy = !forceVideoTranscode && info.CanRemuxVideoCopy;
@@ -550,6 +681,10 @@ public sealed class MediaArtworkAndStreamService
         {
             args.AddRange(["-fflags", "+genpts"]);
         }
+        else if (transcodeMode == HardwareTranscodeMode.Vaapi)
+        {
+            args.AddRange(["-vaapi_device", string.IsNullOrWhiteSpace(vaapiDevicePath) ? "/dev/dri/renderD128" : vaapiDevicePath]);
+        }
 
         if (clampedStart > 0.05)
         {
@@ -558,11 +693,10 @@ public sealed class MediaArtworkAndStreamService
         }
 
         args.Add("-i");
-        args.Add(file.CanonicalPath);
+        args.Add(filePath);
         args.Add("-map");
         args.Add("0:v:0");
 
-        var selectedAudioIdx = Math.Max(0, audioOrderIndex ?? 0);
         if (info.HasAudio)
         {
             args.Add("-map");
@@ -571,28 +705,59 @@ public sealed class MediaArtworkAndStreamService
 
         if (useH264Copy)
         {
-            // Zero-CPU lossless H.264 remux (works on both initial load and fast input-side seek)
             args.AddRange(["-c:v", "copy"]);
         }
         else if (useHevcCopy)
         {
-            // Zero-CPU lossless HEVC 8-bit/10-bit remux with hvc1 tag for native GPU hardware decode in Chrome/Edge/Safari
             args.AddRange(["-c:v", "copy", "-tag:v", "hvc1"]);
         }
         else
         {
-            // Fast browser-compatible H.264 fallback transcode with short 1s GOP for rapid first-frame startup
-            args.AddRange([
-                "-c:v", "libx264",
-                "-preset", "ultrafast",
-                "-tune", "zerolatency",
-                "-crf", "24",
-                "-g", "30",
-                "-keyint_min", "15",
-                "-sc_threshold", "0",
-                "-pix_fmt", "yuv420p",
-                "-vf", "scale='min(1280,iw)':-2"
-            ]);
+            switch (transcodeMode)
+            {
+                case HardwareTranscodeMode.Nvenc:
+                    args.AddRange([
+                        "-c:v", "h264_nvenc",
+                        "-preset", "p1",
+                        "-tune", "ull",
+                        "-rc", "vbr",
+                        "-cq", "25",
+                        "-g", "30",
+                        "-pix_fmt", "yuv420p",
+                        "-vf", "scale='min(1280,iw)':-2"
+                    ]);
+                    break;
+                case HardwareTranscodeMode.Qsv:
+                    args.AddRange([
+                        "-c:v", "h264_qsv",
+                        "-preset", "veryfast",
+                        "-global_quality", "24",
+                        "-g", "30",
+                        "-vf", "scale='min(1280,iw)':-2"
+                    ]);
+                    break;
+                case HardwareTranscodeMode.Vaapi:
+                    args.AddRange([
+                        "-vf", "format=nv12,hwupload,scale_vaapi=w='min(1280,iw)':h=-2",
+                        "-c:v", "h264_vaapi",
+                        "-qp", "24",
+                        "-g", "30"
+                    ]);
+                    break;
+                default:
+                    args.AddRange([
+                        "-c:v", "libx264",
+                        "-preset", "ultrafast",
+                        "-tune", "zerolatency",
+                        "-crf", "24",
+                        "-g", "30",
+                        "-keyint_min", "15",
+                        "-sc_threshold", "0",
+                        "-pix_fmt", "yuv420p",
+                        "-vf", "scale='min(1280,iw)':-2"
+                    ]);
+                    break;
+            }
         }
 
         if (info.HasAudio)
@@ -630,6 +795,62 @@ public sealed class MediaArtworkAndStreamService
             "pipe:1"
         ]);
 
+        return args;
+    }
+
+    public async Task StreamTranscodedMp4Async(
+        MediaFileItem file,
+        double startSeconds,
+        PlaybackStreamInfo info,
+        HttpResponse response,
+        CancellationToken ct,
+        int? audioOrderIndex = null,
+        bool forceVideoTranscode = false,
+        bool allowHevcCopy = false,
+        HardwareTranscodeMode requestedTranscodeMode = HardwareTranscodeMode.Auto,
+        string vaapiDevicePath = "/dev/dri/renderD128")
+    {
+        var selectedAudioIdx = Math.Max(0, audioOrderIndex ?? 0);
+        var availableHw = await ProbeAvailableHardwareEncodersAsync(ct);
+        var effectiveMode = ResolveEffectiveTranscodeMode(requestedTranscodeMode, availableHw, vaapiDevicePath);
+
+        var streamed = await TryStreamWithModeAsync(
+            file, startSeconds, info, selectedAudioIdx, forceVideoTranscode, allowHevcCopy, effectiveMode, vaapiDevicePath, response, ct);
+
+        if (!streamed && effectiveMode != HardwareTranscodeMode.Software && !ct.IsCancellationRequested)
+        {
+            _failedHwEncoders[effectiveMode] = true;
+            _logger.LogWarning(
+                "Hardware transcode ({Mode}) failed to produce initial MP4 bytes for {File}; transparently falling back to software libx264.",
+                effectiveMode, file.Title);
+
+            await TryStreamWithModeAsync(
+                file, startSeconds, info, selectedAudioIdx, forceVideoTranscode, allowHevcCopy, HardwareTranscodeMode.Software, vaapiDevicePath, response, ct);
+        }
+    }
+
+    private async Task<bool> TryStreamWithModeAsync(
+        MediaFileItem file,
+        double startSeconds,
+        PlaybackStreamInfo info,
+        int selectedAudioIdx,
+        bool forceVideoTranscode,
+        bool allowHevcCopy,
+        HardwareTranscodeMode mode,
+        string vaapiDevicePath,
+        HttpResponse response,
+        CancellationToken ct)
+    {
+        var args = BuildTranscodeArguments(
+            file.CanonicalPath,
+            startSeconds,
+            info,
+            selectedAudioIdx,
+            forceVideoTranscode,
+            allowHevcCopy,
+            mode,
+            vaapiDevicePath);
+
         var psi = new ProcessStartInfo(_ffmpegProbe.FFmpegExecutable)
         {
             UseShellExecute = false,
@@ -642,24 +863,38 @@ public sealed class MediaArtworkAndStreamService
             psi.ArgumentList.Add(a);
         }
 
-        response.ContentType = "video/mp4";
-        response.Headers.CacheControl = "no-store";
-
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start ffmpeg for media streaming.");
         var stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
 
+        var firstBuffer = new byte[64 * 1024];
         try
         {
+            var firstRead = await proc.StandardOutput.BaseStream.ReadAsync(firstBuffer.AsMemory(), ct);
+            if (firstRead <= 0)
+            {
+                await proc.WaitForExitAsync(CancellationToken.None);
+                var err = await stderrTask;
+                if (!string.IsNullOrWhiteSpace(err))
+                {
+                    _logger.LogDebug("ffmpeg stream mode {Mode} exited with no output: {Err}", mode, err.Trim());
+                }
+                return false;
+            }
+
+            response.ContentType = "video/mp4";
+            response.Headers.CacheControl = "no-store";
+            await response.Body.WriteAsync(firstBuffer.AsMemory(0, firstRead), ct);
             await proc.StandardOutput.BaseStream.CopyToAsync(response.Body, 64 * 1024, ct);
             await response.Body.FlushAsync(ct);
+            return true;
         }
         catch (OperationCanceledException)
         {
-            // Expected when browser seeks or closes video element
+            return true;
         }
         catch (IOException)
         {
-            // Client closed connection mid-stream
+            return true;
         }
         finally
         {

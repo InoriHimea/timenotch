@@ -177,13 +177,49 @@ public sealed record EdlImportOptions
     public double TailRestoreToleranceSeconds { get; init; } = 0.6;
 }
 
+public enum HardwareTranscodeMode
+{
+    Auto,
+    Software,
+    Vaapi,
+    Qsv,
+    Nvenc
+}
+
+public sealed record GlobalAnalyzerSettings
+{
+    public const string SettingsKey = "analyzer.global_config";
+
+    public bool EnableChapterAnalyzer { get; init; } = true;
+    public bool EnableChromaprintAnalyzer { get; init; } = true;
+    public bool EnableKeyframeCreditsAnalyzer { get; init; } = true;
+    public bool EnableSubtitleCueAnalyzer { get; init; } = true;
+    public bool EnableDerivedPreview { get; init; } = false;
+    public bool EnableCommunitySources { get; init; } = true;
+    public bool EnableEdlSeedImport { get; init; } = true;
+
+    public double ChromaprintConsensusClusterToleranceSeconds { get; init; } = 15.0;
+    public double ChromaprintEofSnapWindowSeconds { get; init; } = 4.0;
+    public bool EnableBoundarySnapToCut { get; init; } = true;
+    public double BoundarySnapSearchRadiusSeconds { get; init; } = 3.5;
+    public double SilenceNoiseThresholdDb { get; init; } = -40.0;
+    public double SilenceMinDurationSeconds { get; init; } = 0.25;
+    public double BlackDetectMinDurationSeconds { get; init; } = 0.15;
+
+    public HardwareTranscodeMode PlaybackTranscodeMode { get; init; } = HardwareTranscodeMode.Auto;
+    public string VaapiDevicePath { get; init; } = "/dev/dri/renderD128";
+
+    public EdlImportOptions DefaultEdlImport { get; init; } = new();
+}
+
 public enum BackgroundJobKind
 {
     ScanAndAnalyze,
     RealtimeIngest,
     PullConnectorSeeds,
     ProjectAll,
-    RegistryPush
+    RegistryPush,
+    ReconcileConnector
 }
 
 public enum BackgroundJobStatus
@@ -234,3 +270,50 @@ public sealed record NotificationChannelConfig
     public bool NotifyOnProjectionError { get; init; } = true;
     public bool NotifyOnRegistryPush { get; init; } = true;
 }
+
+public enum ReconcileItemStatus
+{
+    Synced,
+    Drifted,
+    Missing,
+    ExtraOnTarget,
+    UnresolvedTarget,
+    Failed
+}
+
+public sealed record ReconcileSegmentDiff(
+    string TargetKind,
+    double? ExpectedStartSeconds,
+    double? ExpectedEndSeconds,
+    double? ActualStartSeconds,
+    double? ActualEndSeconds,
+    double? MaxDeltaSeconds,
+    ReconcileItemStatus Status);
+
+public sealed record ReconcileFileItem(
+    Guid MediaFileId,
+    string Title,
+    string? SeriesTitle,
+    int? SeasonNumber,
+    int? EpisodeNumber,
+    ReconcileItemStatus Status,
+    bool Repaired,
+    string? Message,
+    IReadOnlyList<ReconcileSegmentDiff> Diffs);
+
+public sealed record ConnectorReconcileReport(
+    string ConnectorId,
+    string ConnectorName,
+    string PluginId,
+    DateTimeOffset CheckedAtUtc,
+    double ToleranceSeconds,
+    bool AutoRepair,
+    int TotalChecked,
+    int SyncedCount,
+    int DriftedCount,
+    int MissingCount,
+    int ExtraOnTargetCount,
+    int UnresolvedCount,
+    int FailedCount,
+    int RepairedCount,
+    IReadOnlyList<ReconcileFileItem> Items);

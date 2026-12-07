@@ -27,6 +27,11 @@ public sealed record BlackIntervalInfo(
     double EndSeconds,
     double DurationSeconds);
 
+public sealed record SilenceIntervalInfo(
+    double StartSeconds,
+    double EndSeconds,
+    double DurationSeconds);
+
 public sealed record SubtitleCueInfo(
     double StartSeconds,
     double EndSeconds,
@@ -195,6 +200,7 @@ public sealed partial class FFmpegMediaProbeService
         int blackThreshold = 28,
         int minBlackPercent = 90,
         double minDurationSeconds = 0.4,
+        bool accurateFrames = false,
         CancellationToken ct = default)
     {
         if (!File.Exists(filePath) || durationSeconds <= 0.5)
@@ -204,25 +210,41 @@ public sealed partial class FFmpegMediaProbeService
 
         var pixTh = Math.Clamp((blackThreshold - 16.0) / 219.0, 0.0, 1.0).ToString("0.####", CultureInfo.InvariantCulture);
         var picTh = Math.Clamp(minBlackPercent / 100.0, 0.0, 1.0).ToString("0.####", CultureInfo.InvariantCulture);
-        var minDur = Math.Clamp(minDurationSeconds, 0.1, 5.0).ToString("0.###", CultureInfo.InvariantCulture);
+        var minDur = Math.Clamp(minDurationSeconds, 0.04, 5.0).ToString("0.###", CultureInfo.InvariantCulture);
 
         var hwArgs = await GetBestHwAccelArgsAsync(ct);
         var (_, _, stderr) = await RunWithHwFallbackAsync(
             hwArgs,
             extraHw =>
-            [
-                "-hide_banner",
-                "-loglevel", "info",
-                ..extraHw,
-                "-ss", startSeconds.ToString("0.###", CultureInfo.InvariantCulture),
-                "-skip_frame", "noref",
-                "-i", filePath,
-                "-t", durationSeconds.ToString("0.###", CultureInfo.InvariantCulture),
-                "-an", "-dn", "-sn",
-                "-vf", $"blackdetect=d={minDur}:pix_th={pixTh}:pic_th={picTh}",
-                "-f", "null", "-"
-            ],
-            TimeSpan.FromSeconds(180),
+            {
+                var args = new List<string>
+                {
+                    "-hide_banner",
+                    "-loglevel", "info"
+                };
+                args.AddRange(extraHw);
+                args.Add("-ss");
+                args.Add(startSeconds.ToString("0.###", CultureInfo.InvariantCulture));
+                if (!accurateFrames)
+                {
+                    args.Add("-skip_frame");
+                    args.Add("noref");
+                }
+                args.Add("-i");
+                args.Add(filePath);
+                args.Add("-t");
+                args.Add(durationSeconds.ToString("0.###", CultureInfo.InvariantCulture));
+                args.Add("-an");
+                args.Add("-dn");
+                args.Add("-sn");
+                args.Add("-vf");
+                args.Add($"blackdetect=d={minDur}:pix_th={pixTh}:pic_th={picTh}");
+                args.Add("-f");
+                args.Add("null");
+                args.Add("-");
+                return args;
+            },
+            TimeSpan.FromSeconds(accurateFrames ? 30 : 180),
             ct);
 
         var list = new List<BlackIntervalInfo>();
@@ -234,6 +256,89 @@ public sealed partial class FFmpegMediaProbeService
             {
                 list.Add(new BlackIntervalInfo(startSeconds + s, startSeconds + e, d));
             }
+        }
+
+        return list;
+    }
+
+    public async Task<IReadOnlyList<SilenceIntervalInfo>> DetectSilenceIntervalsAsync(
+        string filePath,
+        double startSeconds,
+        double durationSeconds,
+        double noiseDb = -40.0,
+        double minDurationSeconds = 0.25,
+        CancellationToken ct = default)
+    {
+        if (!File.Exists(filePath) || durationSeconds <= 0.5)
+        {
+            return [];
+        }
+
+        var clampedNoise = Math.Clamp(noiseDb, -70.0, -15.0).ToString("0.#", CultureInfo.InvariantCulture);
+        var clampedDur = Math.Clamp(minDurationSeconds, 0.05, 5.0).ToString("0.###", CultureInfo.InvariantCulture);
+
+        var (_, _, stderr) = await RunTextProcessAsync(
+            FFmpegExecutable,
+            [
+                "-hide_banner",
+                "-loglevel", "info",
+                "-ss", Math.Max(0, startSeconds).ToString("0.###", CultureInfo.InvariantCulture),
+                "-i", filePath,
+                "-t", durationSeconds.ToString("0.###", CultureInfo.InvariantCulture),
+                "-vn", "-dn", "-sn",
+                "-af", $"silencedetect=n={clampedNoise}dB:d={clampedDur}",
+                "-f", "null", "-"
+            ],
+            TimeSpan.FromSeconds(30),
+            ct);
+
+        return ParseSilenceDetectOutput(stderr, Math.Max(0, startSeconds), durationSeconds);
+    }
+
+    public static IReadOnlyList<SilenceIntervalInfo> ParseSilenceDetectOutput(
+        string stderr,
+        double windowOffsetSeconds = 0.0,
+        double? windowDurationSeconds = null)
+    {
+        if (string.IsNullOrWhiteSpace(stderr))
+        {
+            return [];
+        }
+
+        var list = new List<SilenceIntervalInfo>();
+        double? pendingStart = null;
+
+        foreach (var line in stderr.Split('\n'))
+        {
+            var startMatch = SilenceStartRegex().Match(line);
+            if (startMatch.Success &&
+                double.TryParse(startMatch.Groups["start"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var s))
+            {
+                pendingStart = Math.Max(0, s);
+                continue;
+            }
+
+            var endMatch = SilenceEndRegex().Match(line);
+            if (endMatch.Success &&
+                double.TryParse(endMatch.Groups["end"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var e) &&
+                double.TryParse(endMatch.Groups["duration"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+            {
+                var startVal = pendingStart ?? Math.Max(0, e - d);
+                if (e > startVal)
+                {
+                    list.Add(new SilenceIntervalInfo(windowOffsetSeconds + startVal, windowOffsetSeconds + e, d));
+                }
+                pendingStart = null;
+            }
+        }
+
+        if (pendingStart.HasValue && windowDurationSeconds.HasValue && windowDurationSeconds.Value > pendingStart.Value)
+        {
+            var dur = windowDurationSeconds.Value - pendingStart.Value;
+            list.Add(new SilenceIntervalInfo(
+                windowOffsetSeconds + pendingStart.Value,
+                windowOffsetSeconds + windowDurationSeconds.Value,
+                dur));
         }
 
         return list;
@@ -698,6 +803,12 @@ public sealed partial class FFmpegMediaProbeService
 
     [GeneratedRegex(@"black_start:(?<start>[-+]?(?:\d+(?:\.\d*)?|\.\d+))\s+black_end:(?<end>[-+]?(?:\d+(?:\.\d*)?|\.\d+))\s+black_duration:(?<duration>[-+]?(?:\d+(?:\.\d*)?|\.\d+))", RegexOptions.Compiled)]
     private static partial Regex BlackDetectRegex();
+
+    [GeneratedRegex(@"silence_start:\s*(?<start>[-+]?(?:\d+(?:\.\d*)?|\.\d+))", RegexOptions.Compiled)]
+    private static partial Regex SilenceStartRegex();
+
+    [GeneratedRegex(@"silence_end:\s*(?<end>[-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*\|\s*silence_duration:\s*(?<duration>[-+]?(?:\d+(?:\.\d*)?|\.\d+))", RegexOptions.Compiled)]
+    private static partial Regex SilenceEndRegex();
 
     [GeneratedRegex(@"pts_time:(?<time>-?[0-9]+(?:\.[0-9]+)?)", RegexOptions.Compiled)]
     private static partial Regex MetadataPtsRegex();

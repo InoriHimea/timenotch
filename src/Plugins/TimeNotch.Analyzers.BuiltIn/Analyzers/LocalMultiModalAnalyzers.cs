@@ -207,7 +207,7 @@ public sealed partial class EmbeddedChapterAnalyzer(
 
 public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : ISegmentAnalyzer
 {
-    public const string Version = "1.1.0";
+    public const string Version = "1.2.0";
     public const int MaxPointBitDifferences = 6;
     public const int InvertedIndexShift = 2;
     public const double MaximumTimeSkipSeconds = 3.5;
@@ -219,10 +219,19 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
     public const double MaximumCreditsWindowSeconds = 450.0;
     public const double CreditsEofSnapToleranceSeconds = 4.0;
     public const double IntroStartSnapToleranceSeconds = 3.5;
+    public const double DefaultSnapSearchRadiusSeconds = 3.5;
+    public const double DefaultSilenceNoiseDb = -40.0;
+    public const double DefaultSilenceMinDurationSeconds = 0.25;
+    public const double DefaultBlackMinDurationSeconds = 0.15;
 
     public string PluginId => "analyzer.chromaprint";
     public int ExecutionOrder => 20;
     public IReadOnlyList<SegmentKind> SupportedKinds { get; } = [SegmentKind.Intro, SegmentKind.Credits];
+
+    public readonly record struct BoundarySnapResult(
+        double SnappedSeconds,
+        double DeltaSeconds,
+        string Evidence);
 
     public async Task<IReadOnlyList<SegmentCandidate>> AnalyzeBatchAsync(
         AnalysisBatchContext context,
@@ -232,6 +241,14 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
         {
             return [];
         }
+
+        var clusterToleranceSec = ReadDoubleOption(context.Options, "chromaprint.clusterToleranceSec", 15.0, 2.0, 60.0);
+        var eofSnapWindowSec = ReadDoubleOption(context.Options, "chromaprint.eofSnapWindowSec", CreditsEofSnapToleranceSeconds, 0.0, 15.0);
+        var enableSnapToCut = ReadBoolOption(context.Options, "chromaprint.snapToCut", true);
+        var snapRadiusSec = ReadDoubleOption(context.Options, "chromaprint.snapRadiusSec", DefaultSnapSearchRadiusSeconds, 0.5, 10.0);
+        var silenceNoiseDb = ReadDoubleOption(context.Options, "chromaprint.silenceNoiseDb", DefaultSilenceNoiseDb, -70.0, -15.0);
+        var silenceMinDurSec = ReadDoubleOption(context.Options, "chromaprint.silenceMinDurSec", DefaultSilenceMinDurationSeconds, 0.05, 3.0);
+        var blackMinDurSec = ReadDoubleOption(context.Options, "chromaprint.blackMinDurSec", DefaultBlackMinDurationSeconds, 0.04, 2.0);
 
         var introFingerprints = new Dictionary<Guid, uint[]>();
         var creditsFingerprints = new Dictionary<Guid, (double WindowStart, uint[] Points)>();
@@ -290,26 +307,44 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
                 }
             }
 
-            var consensus = SelectConsensusMatch(pairMatches);
+            var consensus = SelectConsensusMatch(pairMatches, clusterToleranceSec);
             if (consensus is not null)
             {
-                var start = consensus.Value.LhsStartSeconds <= IntroStartSnapToleranceSeconds ? 0.0 : consensus.Value.LhsStartSeconds;
+                var durSec = lhsFile.DurationMs / 1000.0;
+                var rawStart = consensus.Value.LhsStartSeconds <= IntroStartSnapToleranceSeconds ? 0.0 : consensus.Value.LhsStartSeconds;
+                var rawEnd = consensus.Value.LhsEndSeconds;
+
+                var (finalStart, finalEnd, snapNote) = enableSnapToCut
+                    ? await RefineSegmentBoundariesAsync(
+                        lhsFile.CanonicalPath,
+                        durSec,
+                        SegmentKind.Intro,
+                        rawStart,
+                        rawEnd,
+                        snapRadiusSec,
+                        silenceNoiseDb,
+                        silenceMinDurSec,
+                        blackMinDurSec,
+                        ct)
+                    : (rawStart, rawEnd, null);
+
                 candidates.Add(new SegmentCandidate
                 {
                     MediaFileId = lhsFile.MediaFileId,
                     Kind = SegmentKind.Intro,
-                    StartSeconds = Math.Round(start, 3),
-                    EndSeconds = Math.Round(consensus.Value.LhsEndSeconds, 3),
+                    StartSeconds = Math.Round(finalStart, 3),
+                    EndSeconds = Math.Round(finalEnd, 3),
                     DurationMs = lhsFile.DurationMs,
                     Provenance = new SegmentProvenance
                     {
                         OriginKind = SegmentOriginKind.LocalAnalysis,
                         ProviderId = "analyzer.chromaprint",
                         Confidence = consensus.Value.Confidence,
-                        AnalyzerVersion = Version
+                        AnalyzerVersion = Version,
+                        UpstreamReference = snapNote
                     }
                 });
-                detectedIntroEnds[lhsFile.MediaFileId] = consensus.Value.LhsEndSeconds;
+                detectedIntroEnds[lhsFile.MediaFileId] = finalEnd;
             }
         }
 
@@ -345,32 +380,47 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
                 }
             }
 
-            var consensus = SelectConsensusMatch(pairMatches);
+            var consensus = SelectConsensusMatch(pairMatches, clusterToleranceSec);
             if (consensus is not null)
             {
                 var credStart = lhsCred.WindowStart + consensus.Value.LhsStartSeconds;
                 var credEnd = lhsCred.WindowStart + consensus.Value.LhsEndSeconds;
 
                 // Chromaprint's FFT window stops emitting fingerprints ~2.7s before stream EOF.
-                // Snap Credits ending within 4s of EOF to the exact file duration.
-                if (durSec - credEnd <= CreditsEofSnapToleranceSeconds)
+                // Snap Credits ending within eofSnapWindowSec of EOF to the exact file duration.
+                if (durSec - credEnd <= eofSnapWindowSec)
                 {
                     credEnd = durSec;
                 }
+
+                var (finalStart, finalEnd, snapNote) = enableSnapToCut
+                    ? await RefineSegmentBoundariesAsync(
+                        lhsFile.CanonicalPath,
+                        durSec,
+                        SegmentKind.Credits,
+                        credStart,
+                        credEnd,
+                        snapRadiusSec,
+                        silenceNoiseDb,
+                        silenceMinDurSec,
+                        blackMinDurSec,
+                        ct)
+                    : (credStart, credEnd, null);
 
                 candidates.Add(new SegmentCandidate
                 {
                     MediaFileId = lhsFile.MediaFileId,
                     Kind = SegmentKind.Credits,
-                    StartSeconds = Math.Round(credStart, 3),
-                    EndSeconds = Math.Round(credEnd, 3),
+                    StartSeconds = Math.Round(finalStart, 3),
+                    EndSeconds = Math.Round(finalEnd, 3),
                     DurationMs = lhsFile.DurationMs,
                     Provenance = new SegmentProvenance
                     {
                         OriginKind = SegmentOriginKind.LocalAnalysis,
                         ProviderId = "analyzer.chromaprint",
                         Confidence = consensus.Value.Confidence,
-                        AnalyzerVersion = Version
+                        AnalyzerVersion = Version,
+                        UpstreamReference = snapNote
                     }
                 });
             }
@@ -403,7 +453,9 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
     /// Aggregates matches across multiple sibling episodes into a single consensus region
     /// using cluster voting + median boundaries to trim incidental single-pair silence/drift.
     /// </summary>
-    public static SharedRegionMatch? SelectConsensusMatch(IReadOnlyList<SharedRegionMatch> matches)
+    public static SharedRegionMatch? SelectConsensusMatch(
+        IReadOnlyList<SharedRegionMatch> matches,
+        double clusterToleranceSeconds = 15.0)
     {
         if (matches.Count == 0)
         {
@@ -424,7 +476,7 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
             {
                 var rep = cluster[0];
                 var repCenter = (rep.LhsStartSeconds + rep.LhsEndSeconds) * 0.5;
-                if (Math.Abs(center - repCenter) <= 15.0)
+                if (Math.Abs(center - repCenter) <= clusterToleranceSeconds)
                 {
                     cluster.Add(match);
                     placed = true;
@@ -473,6 +525,239 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
         return sorted.Length % 2 == 1
             ? sorted[mid]
             : (sorted[mid - 1] + sorted[mid]) * 0.5;
+    }
+
+    private async Task<(double StartSeconds, double EndSeconds, string? SnapNote)> RefineSegmentBoundariesAsync(
+        string filePath,
+        double durationSeconds,
+        SegmentKind kind,
+        double rawStart,
+        double rawEnd,
+        double searchRadiusSec,
+        double silenceNoiseDb,
+        double silenceMinDurSec,
+        double blackMinDurSec,
+        CancellationToken ct)
+    {
+        if (!File.Exists(filePath) || durationSeconds <= 0 || rawEnd <= rawStart)
+        {
+            return (rawStart, rawEnd, null);
+        }
+
+        var startSnap = new BoundarySnapResult(rawStart, 0, "none");
+        var endSnap = new BoundarySnapResult(rawEnd, 0, "none");
+
+        // Skip start snap if already pinned to 0.0s
+        if (rawStart > 0.5)
+        {
+            var winStart = Math.Max(0, rawStart - searchRadiusSec);
+            var winDur = Math.Min(durationSeconds, rawStart + searchRadiusSec) - winStart;
+            if (winDur >= 1.0)
+            {
+                try
+                {
+                    var blacks = await ffmpeg.DetectBlackIntervalsAsync(
+                        filePath, winStart, winDur,
+                        minDurationSeconds: blackMinDurSec,
+                        accurateFrames: true,
+                        ct: ct);
+                    var silences = await ffmpeg.DetectSilenceIntervalsAsync(
+                        filePath, winStart, winDur,
+                        noiseDb: silenceNoiseDb,
+                        minDurationSeconds: silenceMinDurSec,
+                        ct: ct);
+                    startSnap = SnapBoundaryToCut(rawStart, isStartBoundary: true, searchRadiusSec, blacks, silences);
+                }
+                catch
+                {
+                    // Non-fatal: keep raw Chromaprint boundary
+                }
+            }
+        }
+
+        // Skip end snap if already pinned to exact EOF
+        if (durationSeconds - rawEnd > 0.5)
+        {
+            var winStart = Math.Max(0, rawEnd - searchRadiusSec);
+            var winDur = Math.Min(durationSeconds, rawEnd + searchRadiusSec) - winStart;
+            if (winDur >= 1.0)
+            {
+                try
+                {
+                    var blacks = await ffmpeg.DetectBlackIntervalsAsync(
+                        filePath, winStart, winDur,
+                        minDurationSeconds: blackMinDurSec,
+                        accurateFrames: true,
+                        ct: ct);
+                    var silences = await ffmpeg.DetectSilenceIntervalsAsync(
+                        filePath, winStart, winDur,
+                        noiseDb: silenceNoiseDb,
+                        minDurationSeconds: silenceMinDurSec,
+                        ct: ct);
+                    endSnap = SnapBoundaryToCut(rawEnd, isStartBoundary: false, searchRadiusSec, blacks, silences);
+                }
+                catch
+                {
+                    // Non-fatal: keep raw Chromaprint boundary
+                }
+            }
+        }
+
+        var snappedStart = Math.Clamp(startSnap.SnappedSeconds, 0, durationSeconds);
+        var snappedEnd = Math.Clamp(endSnap.SnappedSeconds, 0, durationSeconds);
+
+        // Safety guardrail: ensure snapped span stays physically plausible
+        var minSpan = kind == SegmentKind.Intro ? MinimumIntroSeconds : MinimumCreditsSeconds;
+        var maxSpan = kind == SegmentKind.Intro ? 180.0 : 240.0;
+        var newSpan = snappedEnd - snappedStart;
+        if (snappedEnd <= snappedStart || newSpan < minSpan || newSpan > maxSpan)
+        {
+            return (rawStart, rawEnd, null);
+        }
+
+        var parts = new List<string>(2);
+        if (startSnap.Evidence != "none")
+        {
+            parts.Add($"start={startSnap.Evidence}({startSnap.DeltaSeconds:+0.00;-0.00;0.00}s)");
+        }
+        if (endSnap.Evidence != "none")
+        {
+            parts.Add($"end={endSnap.Evidence}({endSnap.DeltaSeconds:+0.00;-0.00;0.00}s)");
+        }
+
+        if (parts.Count == 0)
+        {
+            return (rawStart, rawEnd, null);
+        }
+
+        var note = string.Create(
+            System.Globalization.CultureInfo.InvariantCulture,
+            $"snap:{string.Join(',', parts)}|raw={rawStart:0.00}-{rawEnd:0.00}");
+        return (snappedStart, snappedEnd, note);
+    }
+
+    /// <summary>
+    /// Pure algorithmic boundary snapper (unit-testable without FFmpeg).
+    /// Prefers short scene-cut black transitions over audio silence valleys; returns rawSeconds untouched when
+    /// no reliable cut exists within searchRadiusSeconds.
+    /// </summary>
+    public static BoundarySnapResult SnapBoundaryToCut(
+        double rawSeconds,
+        bool isStartBoundary,
+        double searchRadiusSeconds,
+        IReadOnlyList<BlackIntervalInfo> blackIntervals,
+        IReadOnlyList<SilenceIntervalInfo> silenceIntervals)
+    {
+        var radius = Math.Clamp(searchRadiusSeconds, 0.5, 10.0);
+
+        // 1. Evaluate scene-cut black intervals (ignore long > 4s dark scenes that are not transition cuts)
+        double? bestBlackCut = null;
+        var bestBlackDist = double.MaxValue;
+        foreach (var b in blackIntervals)
+        {
+            if (b.DurationSeconds <= 0 || b.DurationSeconds > 4.0)
+            {
+                continue;
+            }
+
+            // For Start boundary, snapping to black Start catches the transition cleanly;
+            // for End boundary, snapping to black End lands directly on the first frame of resumed content.
+            var preferredEdge = isStartBoundary ? b.StartSeconds : b.EndSeconds;
+            var alternateEdge = isStartBoundary ? b.EndSeconds : b.StartSeconds;
+
+            var cut = Math.Abs(preferredEdge - rawSeconds) <= radius
+                ? preferredEdge
+                : Math.Abs(alternateEdge - rawSeconds) <= radius
+                    ? alternateEdge
+                    : (double?)null;
+
+            if (cut.HasValue)
+            {
+                var dist = Math.Abs(cut.Value - rawSeconds);
+                if (dist < bestBlackDist)
+                {
+                    bestBlackDist = dist;
+                    bestBlackCut = cut.Value;
+                }
+            }
+        }
+
+        // 2. Evaluate audio silence valleys
+        double? bestSilenceCut = null;
+        var bestSilenceDist = double.MaxValue;
+        foreach (var s in silenceIntervals)
+        {
+            if (s.DurationSeconds <= 0 || s.DurationSeconds > 6.0)
+            {
+                continue;
+            }
+
+            // Start boundary: align just before music starts (end of silence valley, preserving prior dialogue tail).
+            // End boundary: align just before resumed dialogue (end of silence valley minus tiny 0.1s safety margin).
+            var cut = isStartBoundary
+                ? Math.Max(s.StartSeconds, s.EndSeconds - Math.Min(0.15, s.DurationSeconds * 0.25))
+                : Math.Max(s.StartSeconds, s.EndSeconds - Math.Min(0.10, s.DurationSeconds * 0.25));
+
+            var dist = Math.Abs(cut - rawSeconds);
+            if (dist <= radius && dist < bestSilenceDist)
+            {
+                bestSilenceDist = dist;
+                bestSilenceCut = cut;
+            }
+        }
+
+        if (bestBlackCut.HasValue)
+        {
+            var corroboratedBySilence = bestSilenceCut.HasValue && Math.Abs(bestSilenceCut.Value - bestBlackCut.Value) <= 0.75;
+            var delta = bestBlackCut.Value - rawSeconds;
+            return new BoundarySnapResult(
+                Math.Round(bestBlackCut.Value, 3),
+                Math.Round(delta, 3),
+                corroboratedBySilence ? "black+silence" : "black");
+        }
+
+        if (bestSilenceCut.HasValue)
+        {
+            var delta = bestSilenceCut.Value - rawSeconds;
+            return new BoundarySnapResult(
+                Math.Round(bestSilenceCut.Value, 3),
+                Math.Round(delta, 3),
+                "silence");
+        }
+
+        return new BoundarySnapResult(rawSeconds, 0, "none");
+    }
+
+    private static double ReadDoubleOption(
+        IReadOnlyDictionary<string, string>? options,
+        string key,
+        double fallback,
+        double min,
+        double max)
+    {
+        if (options is not null &&
+            options.TryGetValue(key, out var raw) &&
+            double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+        {
+            return Math.Clamp(parsed, min, max);
+        }
+
+        return fallback;
+    }
+
+    private static bool ReadBoolOption(
+        IReadOnlyDictionary<string, string>? options,
+        string key,
+        bool fallback)
+    {
+        if (options is not null &&
+            options.TryGetValue(key, out var raw) &&
+            bool.TryParse(raw, out var parsed))
+        {
+            return parsed;
+        }
+
+        return fallback;
     }
 
     /// <summary>

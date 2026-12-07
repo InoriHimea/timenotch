@@ -50,6 +50,7 @@ import {
 import { useToast } from "@/components/ToastProvider";
 import { ProjectionJournalDrawer } from "@/components/ProjectionJournalDrawer";
 import { PullSeedsConnectorTarget, PullSeedsModal } from "@/components/PullSeedsModal";
+import { ReconcileConnectorTarget, ReconcileModal } from "@/components/ReconcileModal";
 import { NotificationsAndWebhooksSection } from "@/components/NotificationsAndWebhooksSection";
 
 type StorageKind = "Local" | "Nfs" | "Smb" | "ExternalPlugin";
@@ -199,6 +200,7 @@ export default function ConnectionsPage() {
   const [connDraft, setConnDraft] = useState<Connector | null>(null);
   const [notifDraftOpen, setNotifDraftOpen] = useState(false);
   const [pullTarget, setPullTarget] = useState<PullSeedsConnectorTarget | null>(null);
+  const [reconcileTarget, setReconcileTarget] = useState<ReconcileConnectorTarget | null>(null);
   const [journalOpen, setJournalOpen] = useState(false);
   const [journalConnectorId, setJournalConnectorId] = useState("");
   const [addConnMenuOpen, setAddConnMenuOpen] = useState(false);
@@ -1445,6 +1447,23 @@ export default function ConnectionsPage() {
                       </ActionButton>
 
                       <div className="flex items-center gap-1.5">
+                        <Tooltip content="回读对账与漂移修复">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            aria-label={`对账 ${c.name}`}
+                            className="btn btn--secondary btn-ghost text-xs py-1.5 px-2.5"
+                            onClick={() =>
+                              setReconcileTarget({
+                                connectorId: c.connectorId!,
+                                name: c.name,
+                                pluginId: c.pluginId
+                              })
+                            }
+                          >
+                            对账
+                          </button>
+                        </Tooltip>
                         <Tooltip content="拉取种子（存量片段逆向导入）">
                           <button
                             type="button"
@@ -1902,6 +1921,11 @@ export default function ConnectionsPage() {
           });
           pushToast(`已提交「${job.label}」(#${job.jobId})`, "ok");
         }}
+      />
+
+      <ReconcileModal
+        connector={reconcileTarget}
+        onClose={() => setReconcileTarget(null)}
       />
 
       <ProjectionJournalDrawer

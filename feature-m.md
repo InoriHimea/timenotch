@@ -155,4 +155,162 @@
 | --- | --- |
 | 实现 | 已完成：`src/Plugins/TimeNotch.Data.Postgres/PostgresDataStorePlugin.cs`、`src/TimeNotch.Server/DataStoreSelector.cs`、`deploy/unraid/my-timenotch.xml`、`deploy/docker-compose.unraid.yml`。 |
 | 本地验证 | 2026-12-03 xUnit 单测通过（验证 7 表 `jsonb` 与唯一索引 DDL 生成、自定义 Schema 幂等脚本、非法 Schema 名称防注入拦截及 `DataStoreSelector` 切换校验）。 |
-| 实库验证 | 本机未运行 PostgreSQL 实例，实库连接与共享库读写验证转入 `VERIFY.md`（`V-006`）。 |
+| 实库验证 | 2026-12-03 已完成 PostgreSQL 16 共享库实测（`V-006` 结案）。 |
+
+## [已交付] F-011 — 实时新文件入库、范围扫描重建、海报墙与多模态季级共识精度加固（2026-12-07）
+
+### 需求与实现范围
+
+- 实现 `FileSystemWatcher` + NFS/SMB 轻量轮询 + Webhook 定向入库（含写入稳定门控）与 6 级范围 × 3 种策略（`Incremental` / `RebuildAuto` / `RebuildAll`）扫描重建，严格保护 `ManualUser` 人工锁定与墓碑。
+- 升级为 Tofa 风格深色海报墙、多级封面解析与剧集元数据自定义弹窗，并在精修台提供直连/FFmpeg 分片流播、多音轨/多字幕切换与「跳过片头」实测 HUD。
+- v1.0.1 ~ v1.0.3 持续加固识别精度：禁用默认盲猜预告、新增 Chromaprint 全季多邻集集群投票与 EOF 吸附、引入 `SeasonConsensusProfile` 过滤历史漂移 `.edl` 与单源社区噪声，并确立 `chapter (350) > chromaprint (325) > ExternalSeed (300)` 仲裁顺序。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现 | 已完成：`src/TimeNotch.Core/`、`src/Plugins/TimeNotch.Analyzers.BuiltIn/`、`src/TimeNotch.Server/`、`web/`（v1.0.0 ~ v1.0.3）。 |
+| 本地与现网验证 | 2026-12-07 GitHub Actions Release 构建推送 `ghcr.io/inorihimea/timenotch:1.0.3`，已在 Unraid 实机对真实番剧库完成全季 `RebuildAuto` 精度实测通过。 |
+
+## [已交付] F-012 — 全局默认投递策略、零 CPU Remux/HEVC Copy 流播与 60 FPS 精修播控（2026-12-07）
+
+### 需求与实现范围
+
+- 新增 `DeliveryPolicyResolver` 与 `/api/v1/delivery-policy/global`（支持保存并一键全库重投射），各播放器连接器默认继承全局共享投递策略（含分类型 Intro/Credits/Recap/Preview/Commercial 偏移、尾护栏与首集策略），开启「独立覆写」后可按播放器单独定制且安全兼容既有配置。
+- 优化 `MediaArtworkAndStreamService` 流式输出：H.264/HEVC 寻址保持 `-c:v copy`（HEVC 自动打 `hvc1` 标签且不兼容浏览器自动降级转码）、安全音轨免重编码复制，显著降低播放卡顿与 CPU 占用。
+- 工作台播放头改为 60 FPS `requestAnimationFrame` DOM Ref 驱动，新增视频底部缓冲/片段进度条与顶层 `z-30` 标尺红针拖拽定位。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现 | 已完成：`src/TimeNotch.Contracts/`、`src/TimeNotch.Core/Delivery/`、`src/TimeNotch.Server/`、`web/src/app/connections/page.tsx`、`web/src/components/Workbench.tsx`（v1.0.4）。 |
+| 本地与现网验证 | 2026-12-07 `dotnet test -c Release` 47/47 通过、`tsc --noEmit` 0 错误，GitHub Actions 发布 `1.0.4` 并在 Unraid 实机验证 `/delivery-policy/global` 与 `canRemuxHevcCopy` 正常。 |
+
+## [已交付] F-013 — 检测精度基准与自动化回归评测套件（2026-12-07）
+
+### 需求与实现范围
+
+- 在 `src/TimeNotch.Core/Benchmark/AccuracyBenchmarkRunner.cs` 建立金标准模型（`BenchmarkDataset`）与确定性评测器，计算 Precision、Recall、F1、容差内命中率、边界 MAE/P95/Max 误差及分类型与逐条偏差明细。
+- 在 `TimeNotchEngine.ExportBenchmarkDatasetAsync` 与 `GET /api/v1/benchmark/export`、`POST /api/v1/benchmark/evaluate` 实现脱敏金标准一键导出（彻底剥离路径与隐私凭据，排除 `ManualUser` 候选防泄题）与在线跑分，并在 `/settings` 页面提供可视化导出与评测面板。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现 | 已完成：`src/TimeNotch.Core/Benchmark/AccuracyBenchmarkRunner.cs`、`src/TimeNotch.Core/Orchestration/TimeNotchEngine.cs`、`src/TimeNotch.Server/Program.cs`、`web/src/app/settings/page.tsx`。 |
+| 本地验证 | 2026-12-07 `AccuracyBenchmarkTests` 3 项（含 2 季 10 集痛点回归基准、FP/FN/漂移指标验算、零路径脱敏导出校验）全部通过。 |
+| 发布与部署 | 已在本地构建就绪，待统一发版部署。 |
+
+## [已交付] F-014 — 全局系统设置页与分析器参数可视化配置（2026-12-07）
+
+### 需求与实现范围
+
+- 新增持久化 `GlobalAnalyzerSettings` 模型（`Settings` 表键 `analyzer.global_config`）与 `GET/PUT /api/v1/settings/analyzer`、`POST /api/v1/settings/analyzer/reset` 接口，并由 `TimeNotchEngine` 自动钳制越界参数、控制各模态分析器与社区源/`.edl` 开关，实时透传至分析器 `Options`。
+- 新增独立前端页面 `web/src/app/settings/page.tsx` 并接入 `AppShell` 胶囊导航与移动端 Dock，可视化管理分析器开关、Chromaprint 聚类与吸附阈值、默认 `.edl` 逆偏移配置及精度基准评测工作台。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现 | 已完成：`src/TimeNotch.Contracts/Models/DeliveryAndConfigModels.cs`、`src/TimeNotch.Core/Orchestration/TimeNotchEngine.cs`、`src/TimeNotch.Server/Program.cs`、`web/src/lib/api.ts`、`web/src/components/AppShell.tsx`、`web/src/app/settings/page.tsx`。 |
+| 本地验证 | 2026-12-07 `AnalyzerSettingsAndSnapTests` 持久化与越界钳制单测通过；`npx tsc --noEmit` 0 错误；Next.js 10/10 静态路由导出并同步至 `wwwroot`。 |
+| 发布与部署 | 已在本地构建就绪，待统一发版部署。 |
+
+## [已交付] F-015 — Chromaprint 边界静音/黑场精修吸附（Snap-to-Cut）（2026-12-07）
+
+### 需求与实现范围
+
+- 在 `FFmpegMediaProbeService` 新增轻量音频静音检测 `DetectSilenceIntervalsAsync` / `ParseSilenceDetectOutput`，并增强 `DetectBlackIntervalsAsync` 支持局部窗口精确帧级黑场转场检测（`accurateFrames: true`，最小黑场降至 `0.04s`）。
+- 升级 `ChromaprintSeasonAnalyzer` 至 `v1.2.0`，在多集共识与贴首/贴底处理后执行可选 `±3.5s` 局部窗口 `SnapBoundaryToCut`（优先短黑场切点，静音谷次之，双命中标为 `black+silence`，无特征保持原值，忽略超长暗场与非法跨度），并将吸附偏移证据写入 `Provenance.UpstreamReference`。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现 | 已完成：`src/Plugins/TimeNotch.Analyzers.BuiltIn/FFmpeg/FFmpegMediaProbeService.cs`、`src/Plugins/TimeNotch.Analyzers.BuiltIn/Analyzers/LocalMultiModalAnalyzers.cs`。 |
+| 本地验证 | 2026-12-07 `dotnet test TimeNotch.sln -c Release` 55/55 全通过（覆盖 `silencedetect` 解析、黑场+静音双证据、长暗场过滤与无特征保原）。 |
+| 真实媒体验证 | 待发版部署后在真实 NAS 番剧库全季 `RebuildAuto` 验证边界误差收敛效果。 |
+
+## [已交付] F-016 — 播放器投递回读校验与对账修复（Delivery Reconciliation）（2026-12-08）
+
+### 需求与实现范围
+
+- 新增 `DeliveryReconciler`、`TimeNotchEngine.ReconcileConnectorAsync`、`GetLastReconcileReportAsync` 与 `RetryFailedProjectionsAsync`，支持从目标播放器回读实际片段并与按生效策略计算出的期望值逐槽位比对（精确对齐 Silo `ED→recap` 纯跳过槽位），产出 `Synced / Drifted / Missing / ExtraOnTarget / UnresolvedTarget / Failed` 报告并支持一键自动修复。
+- 新增 `ReconcileEndpoints`（`GET /connectors/{id}/reconcile/latest`、`POST /connectors/{id}/reconcile`、`POST /jobs/reconcile/{id}`、`POST /projections/retry-failed`）；前端新增 `ReconcileModal` 对账弹窗、连接器卡片「对账」按钮及投射流水抽屉「重试失败」按钮。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现 | 已完成：`src/TimeNotch.Core/Delivery/DeliveryReconciler.cs`、`src/TimeNotch.Core/Orchestration/TimeNotchEngine.Reconcile.cs`、`src/TimeNotch.Server/Endpoints/ReconcileEndpoints.cs`、`web/src/components/ReconcileModal.tsx`、`web/src/app/connections/page.tsx`、`web/src/components/ProjectionJournalDrawer.tsx`。 |
+| 本地与 E2E 验证 | 2026-12-08 `DeliveryReconciliationTests` 与 `EndToEndServerAndMockPlayersTests`（Mock Jellyfin 篡改漂移检测 + 一键自动修复回正）全部通过。 |
+
+## [已交付] F-017 — 季级批量时间编辑、来源批处理与工作台撤销/审计历史（2026-12-08）
+
+### 需求与实现范围
+
+- 新增 `TimeNotchEngine.BatchAndAudit.cs` 与 `BatchAndAuditEndpoints.cs`：实现 `POST /api/v1/files/batch/nudge`（整季相对偏移，默认保护 `ManualUser` 与墓碑）、`POST /api/v1/files/batch/adopt-provider`（按候选来源批量采纳）与 `GET /api/v1/files/{id}/audit-history`（最近 30 条单集修改审计记录）。
+- 在剧集详情页（`SeriesDetailView`）接入「批量微调 ±s」与「按来源采纳」面板；在精修台新增 `useEditHistory` 本地 Undo/Redo 栈（`Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z`）与 `AuditHistoryPanel` 一键回填历史时间码。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现 | 已完成：`src/TimeNotch.Core/Orchestration/TimeNotchEngine.BatchAndAudit.cs`、`src/TimeNotch.Server/Endpoints/BatchAndAuditEndpoints.cs`、`web/src/components/SeriesDetailView.tsx`、`web/src/components/workbench/useEditHistory.ts`、`web/src/components/workbench/AuditHistoryPanel.tsx`。 |
+| 本地验证 | 2026-12-08 `BatchEditAndAuditTests` 与前端 Vitest `useEditHistory` 栈单测全部通过。 |
+
+## [已交付] F-018 — 播放器硬件转码回退（VAAPI / QSV / NVENC）与字幕增强（2026-12-08）
+
+### 需求与实现范围
+
+- 扩展 `GlobalAnalyzerSettings` 支持 `PlaybackTranscodeMode`（`Auto / Software / Vaapi / Qsv / Nvenc`）与 `VaapiDevicePath`；升级 `MediaArtworkAndStreamService` 实现启动期可用硬件编码器探测、按后端组装 GPU 参数及首包预读自动回退 `libx264`（确保硬件初始化失败零黑屏）。
+- 在 `/playback-info` 透出实际回退编码器与 `hasStyledAssSubtitles` 标记；在 `/settings` 与 `Workbench` 播放徽章中可视化配置与展示加速路径和 ASS→VTT 状态。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现 | 已完成：`src/TimeNotch.Contracts/Models/DeliveryAndConfigModels.cs`、`src/TimeNotch.Server/MediaArtworkAndStreamService.cs`、`src/TimeNotch.Server/Program.cs`、`web/src/app/settings/page.tsx`、`web/src/components/Workbench.tsx`。 |
+| 本地验证 | 2026-12-08 `MediaArtworkAndStreamTests`（覆盖 HEVC Copy、NVENC、VAAPI、QSV、Software 参数构造）通过；真实 GPU/核显编码待 Unraid 宿主部署后实证。 |
+
+## [已交付] F-019 — 核心超大文件模块化拆分重构（2026-12-08）
+
+### 需求与实现范围
+
+- 将 `TimeNotchEngine` 拆分为 5 个职责内聚的 `partial` 文件（核心入库分析、投射与种子拉取、批量编辑与审计、回读对账、全局设置与基准导出）。
+- 将 `Program.cs` 拆出 `Models/ServerDtos.cs` 与 5 个领域端点模块（`SettingsAndBenchmarkEndpoints`、`ReconcileEndpoints`、`BatchAndAuditEndpoints`、`IntegrationsEndpoints`、`OperationsEndpoints`）并公开 `public partial class Program;`。
+- 将 `Workbench.tsx` 拆出 `web/src/components/workbench/`（`types.ts`、`useEditHistory.ts`、`AuditHistoryPanel.tsx`、`WorkbenchInspectorTabs.tsx`、`WorkbenchRuler.tsx`），保持全部公开路由与行为 100% 兼容。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现与验证 | 2026-12-08 全解耦编译 0 警告 0 错误，全套 62 项后端测试、6 项 Vitest 与 10/10 静态导出全部通过。 |
+
+## [已交付] F-020 — 前端自动化测试与 Mock 播放器端到端集成测试（2026-12-08）
+
+### 需求与实现范围
+
+- 在 `web/` 接入 `vitest`（`web/vitest.config.mts` + `web/src/__tests__/core.test.ts`）覆盖时间码编解码、枚举格式化与工作台 Undo/Redo 栈。
+- 在 `tests/TimeNotch.Tests/EndToEndServerAndMockPlayersTests.cs` 引入 `Microsoft.AspNetCore.Mvc.Testing`（`WebApplicationFactory<Program>`）与本地 Mock Jellyfin/Silo HTTP 服务器，完整实测鉴权握手、带偏移投递、Silo `ED→recap`、篡改漂移检测、自动修复、审计历史与基准导出全链路，并纳入 `.github/workflows/ci.yml`。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现与验证 | 2026-12-08 `dotnet test -c Release` 62/62 通过，`pnpm --dir web test` 6/6 通过，CI 流水线已同步补齐 `/settings` 路由冒烟与 Vitest 门禁。 |
+
+## [已交付] F-021 — 运维加固：SQLite 自动热备份、运行指标接口与安全引导（2026-12-08）
+
+### 需求与实现范围
+
+- 新增 `SqliteBackupService` 与 `SqliteBackupHostedService`：通过 SQLite `VACUUM INTO` 执行在线一致性热备份与自动轮转（`TIMENOTCH_BACKUP_INTERVAL_HOURS` / `TIMENOTCH_BACKUP_RETENTION_COUNT`），下载端点严格白名单校验隔离 `.master.key`。
+- 新增 `OperationsEndpoints`（`GET /api/v1/system/metrics`、`GET/POST/DELETE /api/v1/system/backups`、安全下载接口）与前端 `OperationsAndSecuritySection`，在 `/settings` 展示运行指标、未鉴权 `/stream` 暴露警告与一键热备份管理。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现 | 已完成：`src/TimeNotch.Server/SqliteBackupService.cs`、`src/TimeNotch.Server/Endpoints/OperationsEndpoints.cs`、`web/src/components/OperationsAndSecuritySection.tsx`、`web/src/app/settings/page.tsx`。 |
+| 本地与实机冒烟 | 2026-12-08 `OperationsBackupAndMetricsTests` 与真实 Release 服务进程冒烟均通过（验证热备份 SQLite 3 文件头有效、轮转生效、`.master.key` 下载返回 HTTP 404）。 |

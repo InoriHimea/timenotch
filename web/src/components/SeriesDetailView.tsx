@@ -26,6 +26,7 @@ import {
   FileWithSegmentsRow,
   formatTimecode,
   getApiBase,
+  KIND_LABELS,
   notifyJobStarted,
   openScopedScanModal,
   SegmentKind,
@@ -159,6 +160,18 @@ export function SeriesDetailView({
   const [templateKinds, setTemplateKinds] = useState<SegmentKind[]>(["Intro", "Credits"]);
   const [relativeTail, setRelativeTail] = useState(true);
   const [overwriteManual, setOverwriteManual] = useState(false);
+
+  // Batch relative nudge & provider adoption (F-017)
+  const [nudgeOpen, setNudgeOpen] = useState(false);
+  const [nudgeKind, setNudgeKind] = useState<SegmentKind>("Intro");
+  const [nudgeStartDelta, setNudgeStartDelta] = useState(0);
+  const [nudgeEndDelta, setNudgeEndDelta] = useState(0);
+  const [nudgeLockVerified, setNudgeLockVerified] = useState(false);
+
+  const [adoptOpen, setAdoptOpen] = useState(false);
+  const [adoptKind, setAdoptKind] = useState<SegmentKind>("Intro");
+  const [adoptProviderId, setAdoptProviderId] = useState("analyzer.chromaprint");
+  const [adoptLockVerified, setAdoptLockVerified] = useState(false);
 
   const series = catalogItem.series;
   const apiBase = getApiBase();
@@ -370,6 +383,71 @@ export function SeriesDetailView({
       onDataChanged?.();
     } catch (e) {
       pushToast(e instanceof Error ? e.message : "模板套用失败", "error");
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
+  async function handleBatchNudge() {
+    if (selectedIds.size === 0 || (nudgeStartDelta === 0 && nudgeEndDelta === 0)) {
+      pushToast("请选择目标集并输入非零偏移秒数", "warn");
+      return;
+    }
+    setBatchBusy(true);
+    try {
+      const res = await apiFetch<BatchOperationSummaryDto>("/files/batch/nudge", {
+        method: "POST",
+        body: JSON.stringify({
+          mediaFileIds: Array.from(selectedIds),
+          kind: nudgeKind,
+          startDeltaSeconds: nudgeStartDelta,
+          endDeltaSeconds: nudgeEndDelta,
+          overwriteManual,
+          lockAsVerified: nudgeLockVerified,
+          projectAfter: true
+        })
+      });
+      pushToast(
+        `批量偏移完成：更新 ${res.segmentsUpdated} 集` +
+          (res.skippedProtected > 0 ? `，跳过 ${res.skippedProtected} 集（受保护或缺失）` : ""),
+        "ok"
+      );
+      setNudgeOpen(false);
+      onDataChanged?.();
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : "批量偏移失败", "error");
+    } finally {
+      setBatchBusy(false);
+    }
+  }
+
+  async function handleBatchAdoptProvider() {
+    if (selectedIds.size === 0 || !adoptProviderId.trim()) {
+      pushToast("请选择目标集与来源标识", "warn");
+      return;
+    }
+    setBatchBusy(true);
+    try {
+      const res = await apiFetch<BatchOperationSummaryDto>("/files/batch/adopt-provider", {
+        method: "POST",
+        body: JSON.stringify({
+          mediaFileIds: Array.from(selectedIds),
+          kind: adoptKind,
+          providerId: adoptProviderId.trim(),
+          overwriteManual,
+          lockAsVerified: adoptLockVerified,
+          projectAfter: true
+        })
+      });
+      pushToast(
+        `来源批处理完成：采纳 ${res.segmentsUpdated} 集` +
+          (res.skippedProtected > 0 ? `，跳过 ${res.skippedProtected} 集` : ""),
+        "ok"
+      );
+      setAdoptOpen(false);
+      onDataChanged?.();
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : "按来源采纳失败", "error");
     } finally {
       setBatchBusy(false);
     }
@@ -763,14 +841,143 @@ export function SeriesDetailView({
                     if (firstWithSegs) setTemplateSourceId(firstWithSegs.file.mediaFileId);
                   }
                   setTemplateOpen((v) => !v);
+                  setNudgeOpen(false);
+                  setAdoptOpen(false);
                 }}
                 disabled={selectedIds.size === 0}
                 className={`btn py-1 px-3 text-[12px] min-h-[32px] ${templateOpen ? "btn--accent" : "btn--secondary"}`}
               >
                 <Copy className="w-3.5 h-3.5" /> 同季模板套用
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNudgeOpen((v) => !v);
+                  setTemplateOpen(false);
+                  setAdoptOpen(false);
+                }}
+                disabled={selectedIds.size === 0}
+                className={`btn py-1 px-3 text-[12px] min-h-[32px] ${nudgeOpen ? "btn--accent" : "btn--secondary"}`}
+              >
+                批量微调 ±s
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdoptOpen((v) => !v);
+                  setTemplateOpen(false);
+                  setNudgeOpen(false);
+                }}
+                disabled={selectedIds.size === 0}
+                className={`btn py-1 px-3 text-[12px] min-h-[32px] ${adoptOpen ? "btn--accent" : "btn--secondary"}`}
+              >
+                按来源采纳
+              </button>
             </div>
           </div>
+
+          {nudgeOpen && (
+            <div className="pt-3 flex flex-col gap-3" style={{ borderTop: "1px solid var(--line)" }}>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11.5px] font-medium" style={{ color: "var(--ink-2)" }}>片段类型</span>
+                  <select
+                    value={nudgeKind}
+                    onChange={(e) => setNudgeKind(e.target.value as SegmentKind)}
+                    className="input-cw text-[12.5px] py-1.5"
+                  >
+                    {(["Intro", "Credits", "Recap", "Preview", "Commercial"] as SegmentKind[]).map((k) => (
+                      <option key={k} value={k}>{KIND_LABELS[k]}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11.5px] font-medium" style={{ color: "var(--ink-2)" }}>起点相对偏移（秒，支持负值）</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={nudgeStartDelta}
+                    onChange={(e) => setNudgeStartDelta(Number(e.target.value) || 0)}
+                    className="input-cw text-[12.5px] py-1.5"
+                  />
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11.5px] font-medium" style={{ color: "var(--ink-2)" }}>终点相对偏移（秒，支持负值）</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={nudgeEndDelta}
+                    onChange={(e) => setNudgeEndDelta(Number(e.target.value) || 0)}
+                    className="input-cw text-[12.5px] py-1.5"
+                  />
+                </label>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-4 text-[12px]" style={{ color: "var(--ink-2)" }}>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" checked={overwriteManual} onChange={(e) => setOverwriteManual(e.target.checked)} />
+                    覆写已人工锁定（ManualUser）集
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" checked={nudgeLockVerified} onChange={(e) => setNudgeLockVerified(e.target.checked)} />
+                    微调后锁定为人工确认
+                  </label>
+                </div>
+                <button type="button" disabled={batchBusy} onClick={handleBatchNudge} className="btn btn--primary text-[12px] py-1.5 px-3.5">
+                  应用偏移到已选 {selectedIds.size} 集
+                </button>
+              </div>
+            </div>
+          )}
+
+          {adoptOpen && (
+            <div className="pt-3 flex flex-col gap-3" style={{ borderTop: "1px solid var(--line)" }}>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11.5px] font-medium" style={{ color: "var(--ink-2)" }}>片段类型</span>
+                  <select
+                    value={adoptKind}
+                    onChange={(e) => setAdoptKind(e.target.value as SegmentKind)}
+                    className="input-cw text-[12.5px] py-1.5"
+                  >
+                    {(["Intro", "Credits", "Recap", "Preview", "Commercial"] as SegmentKind[]).map((k) => (
+                      <option key={k} value={k}>{KIND_LABELS[k]}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11.5px] font-medium" style={{ color: "var(--ink-2)" }}>采纳的候选来源（ProviderId）</span>
+                  <select
+                    value={adoptProviderId}
+                    onChange={(e) => setAdoptProviderId(e.target.value)}
+                    className="input-cw text-[12.5px] py-1.5"
+                  >
+                    <option value="analyzer.chapter">analyzer.chapter（内嵌章节）</option>
+                    <option value="analyzer.chromaprint">analyzer.chromaprint（音频指纹）</option>
+                    <option value="analyzer.keyframe">analyzer.keyframe（黑场/关键帧）</option>
+                    <option value="analyzer.subtitle_cjk">analyzer.subtitle_cjk（字幕预告）</option>
+                    <option value="seed.edl">seed.edl（历史 .edl）</option>
+                    <option value="community.">community.*（社区源）</option>
+                  </select>
+                </label>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-4 text-[12px]" style={{ color: "var(--ink-2)" }}>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" checked={overwriteManual} onChange={(e) => setOverwriteManual(e.target.checked)} />
+                    覆写已人工锁定集
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" checked={adoptLockVerified} onChange={(e) => setAdoptLockVerified(e.target.checked)} />
+                    采纳后锁定为 UserVerified
+                  </label>
+                </div>
+                <button type="button" disabled={batchBusy} onClick={handleBatchAdoptProvider} className="btn btn--primary text-[12px] py-1.5 px-3.5">
+                  从候选池批量采纳到 {selectedIds.size} 集
+                </button>
+              </div>
+            </div>
+          )}
 
           {templateOpen && (
             <div

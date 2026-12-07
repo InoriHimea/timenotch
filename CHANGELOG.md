@@ -2,6 +2,40 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.1.0] - 2026-12-08
+
+Full-lifecycle trust, configurability, hardware transcoding, modular architecture, automated testing, and operational resilience release (`F-013` ~ `F-021`).
+
+### Added
+
+- **Accuracy Benchmark & Golden Dataset Regression Suite (`F-013`)**:
+  - Added `AccuracyBenchmarkRunner` (`TimeNotch.Core.Benchmark`) to replay season consensus profiling and `ProvenanceArbiter` against sanitized golden datasets, computing Precision, Recall, F1, within-tolerance rate, Boundary MAE/P95/Max error, per-kind metrics, and mismatch diagnostics.
+  - Added `GET /api/v1/benchmark/export` (strictly strips local paths/secrets and excludes manual candidates from replay) and `POST /api/v1/benchmark/evaluate`, plus a built-in golden regression test suite and `/settings` benchmark runner UI.
+- **Global System Settings Page & Analyzer Configuration (`F-014`)**:
+  - Added persisted `GlobalAnalyzerSettings` (`analyzer.global_config`), `GET/PUT /api/v1/settings/analyzer`, `POST /api/v1/settings/analyzer/reset`, and dynamic engine option injection for all built-in analyzers, community sources, and default `.edl` inverse-offset normalization.
+  - Added dedicated `/settings` Web Console route integrated into top navigation and mobile Dock.
+- **Chromaprint Silence & Black-Frame Boundary Snap-to-Cut (`F-015`)**:
+  - Added lightweight local-window `FFmpegMediaProbeService.DetectSilenceIntervalsAsync` and accurate-frame `blackdetect` support.
+  - Upgraded `ChromaprintSeasonAnalyzer` to `v1.2.0` with `SnapBoundaryToCut` (`±3.5s` default radius, prefers short scene-cut black transitions corroborated by silence valleys, ignores long dark scenes, keeps raw boundary untouched when no clean cut exists, and logs snap provenance in `UpstreamReference`).
+- **Delivery Reconciliation & Failed Projection Retry (`F-016`)**:
+  - Added `DeliveryReconciler` and `TimeNotchEngine.ReconcileConnectorAsync` to read back actual segments from Jellyfin, Silo (including `ED → recap` pure-skip slot alignment), Tofa, and `.edl` sidecars and detect `Synced / Drifted / Missing / ExtraOnTarget / Failed` items with one-click auto-repair.
+  - Added `GET /api/v1/connectors/{id}/reconcile/latest`, `POST /api/v1/connectors/{id}/reconcile`, `POST /api/v1/jobs/reconcile/{id}`, `POST /api/v1/projections/retry-failed`, `ReconcileModal` on `/connections`, and a Retry Failed button in `ProjectionJournalDrawer`.
+- **Season Batch Nudge, Provider Batch Adoption & Workbench Undo / Audit History (`F-017`)**:
+  - Added `POST /api/v1/files/batch/nudge`, `POST /api/v1/files/batch/adopt-provider`, and `GET /api/v1/files/{id}/audit-history` (last 30 edits per file, preserving `ManualUser` locks and tombstones by default).
+  - Added batch relative nudge & provider adoption controls in `SeriesDetailView`, plus local Undo/Redo stack (`Cmd/Ctrl+Z`, `Cmd/Ctrl+Shift+Z`) and clickable `AuditHistoryPanel` restore in `Workbench`.
+- **Hardware Transcode Fallback (`VAAPI / QSV / NVENC`) & ASS Subtitle Indicator (`F-018`)**:
+  - Upgraded `MediaArtworkAndStreamService` with hardware encoder probing, configurable `Auto / Software / Vaapi / Qsv / Nvenc` fallback transcoding, transparent first-chunk fallback to `libx264` on hardware init error, and `transcodeEncoder` / `hasStyledAssSubtitles` telemetry in `/playback-info`.
+- **Frontend Vitest Suite & Mock-Player HTTP E2E Integration Tests (`F-020`)**:
+  - Added Vitest (`web/vitest.config.mts`, `web/src/__tests__/core.test.ts`) and `WebApplicationFactory<Program>` + local Mock Jellyfin/Silo HTTP Server end-to-end tests (`EndToEndServerAndMockPlayersTests`), integrated into `.github/workflows/ci.yml` alongside `/settings` container route smoke checks.
+- **SQLite Online Hot Backup, Runtime Metrics & Security Guide (`F-021`)**:
+  - Added `SqliteBackupService` & `SqliteBackupHostedService` using SQLite `VACUUM INTO` with automatic retention rotation (`TIMENOTCH_BACKUP_INTERVAL_HOURS`, `TIMENOTCH_BACKUP_RETENTION_COUNT`) and strict traversal/filename whitelisting isolating `.master.key`.
+  - Added `GET /api/v1/system/metrics`, `GET/POST/DELETE /api/v1/system/backups`, safe download endpoint, and `OperationsAndSecuritySection` on `/settings` (including unauthenticated `/stream` exposure alert).
+
+### Changed
+
+- **Modular Refactoring of Monolithic Core Files (`F-019`)**:
+  - Split `TimeNotchEngine` into 5 focused partial files, extracted `Models/ServerDtos.cs` and 5 domain `Endpoints/*.cs` modules from `Program.cs` (with `public partial class Program;`), and extracted `web/src/components/workbench/` (`types.ts`, `useEditHistory.ts`, `AuditHistoryPanel.tsx`, `WorkbenchInspectorTabs.tsx`, `WorkbenchRuler.tsx`) from `Workbench.tsx`.
+
 ## [1.0.4] - 2026-12-07
 
 Global Default Delivery Policy (with per-connector override), instant 0-CPU video remux/HEVC copy streaming, 60 FPS playhead, drag-to-scrubbing, and high-visibility current-position markers.

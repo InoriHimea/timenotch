@@ -39,39 +39,15 @@ import {
   SegmentKind,
   SegmentProvenance
 } from "@/lib/api";
-import { Eyebrow, KindChip, Notice, ProvenanceBadge, ProviderBadge } from "@/components/ui";
+import { Eyebrow, Notice } from "@/components/ui";
 import { SEGMENT_KIND_TOKENS } from "@/components/SegmentRibbon";
 import { useToast } from "@/components/ToastProvider";
-
-interface CandidateDto {
-  candidateId: string;
-  kind: SegmentKind;
-  startSeconds: number;
-  endSeconds: number;
-  durationMs: number;
-  provenance: SegmentProvenance;
-  badge: string;
-}
-
-interface PolicyPreview {
-  connectorId: string;
-  name: string;
-  pluginId: string;
-  overrideGlobalPolicy?: boolean;
-  projected: Array<{ sourceKind: SegmentKind; targetKindName: string; startSeconds: number; endSeconds: number }>;
-}
-
-interface FileDetail {
-  file: MediaFileDto;
-  series?: { seriesId: string; title: string };
-  segments: SegmentDto[];
-  candidates: CandidateDto[];
-  tombstones: Array<{ kind: SegmentKind; reason: string; createdAtUtc: string }>;
-  policyPreviews: PolicyPreview[];
-}
+import { useEditHistory } from "@/components/workbench/useEditHistory";
+import { WorkbenchInspectorTabs } from "@/components/workbench/WorkbenchInspectorTabs";
+import { WorkbenchRuler } from "@/components/workbench/WorkbenchRuler";
+import type { CandidateDto, FileDetail } from "@/components/workbench/types";
 
 const ALL_KINDS: SegmentKind[] = ["Recap", "Intro", "Credits", "Preview", "Commercial"];
-const RULER_TICKS = Array.from({ length: 21 }, (_, i) => i * 5);
 const PLAYBACK_RATES = [1, 1.25, 1.5, 2, 0.5];
 
 function useDebouncedValue<T>(value: T, delayMs: number): T {
@@ -102,6 +78,8 @@ export function Workbench({
 }) {
   const { pushToast } = useToast();
   const [detail, setDetail] = useState<FileDetail | null>(null);
+  const [auditRefreshTick, setAuditRefreshTick] = useState(0);
+  const editHistory = useEditHistory(50);
   const [playbackInfo, setPlaybackInfo] = useState<PlaybackInfoDto | null>(null);
   const [activeKind, setActiveKind] = useState<SegmentKind>(initialKind ?? "Intro");
   const [startText, setStartText] = useState("");
@@ -210,6 +188,7 @@ export function Workbench({
     setSelectedAudioTrack(0);
     setSelectedSubtitleTrack("auto");
     setStreamKey((k) => k + 1);
+    editHistory.clear();
 
     load()
       .then(({ d, pb }) => {
@@ -384,6 +363,7 @@ export function Workbench({
         }
       );
       await load();
+      setAuditRefreshTick((n) => n + 1);
       onChanged();
       pushToast(`本集重分析完成：落库 ${res.canonicalSegmentsSaved} 条时间轴，投射 ${res.projectedOperations} 次`, "ok");
     } catch (e) {
@@ -525,7 +505,32 @@ export function Workbench({
     return found ? { kind: found.kind, startSeconds: found.startSeconds, endSeconds: found.endSeconds } : null;
   }, [activeKind, currentTimeSec, detail?.segments, previewEnd, previewStart]);
 
+  function recordEditBeforeChange() {
+    editHistory.record({ kind: activeKind, startText, endText });
+  }
+
+  function handleUndo() {
+    const restored = editHistory.undo({ kind: activeKind, startText, endText });
+    if (!restored) return;
+    setActiveKind(restored.kind);
+    setStartText(restored.startText);
+    setEndText(restored.endText);
+    setThumbFailed({ start: false, end: false });
+    pushToast("已撤销上一步时间轴编辑", "info", 1600);
+  }
+
+  function handleRedo() {
+    const restored = editHistory.redo({ kind: activeKind, startText, endText });
+    if (!restored) return;
+    setActiveKind(restored.kind);
+    setStartText(restored.startText);
+    setEndText(restored.endText);
+    setThumbFailed({ start: false, end: false });
+    pushToast("已重做时间轴编辑", "info", 1600);
+  }
+
   function adoptCandidate(c: CandidateDto) {
+    recordEditBeforeChange();
     setActiveKind(c.kind);
     setStartText(formatTimecode(c.startSeconds));
     setEndText(formatTimecode(c.endSeconds));
@@ -534,6 +539,7 @@ export function Workbench({
   }
 
   function nudge(which: "start" | "end", delta: number) {
+    recordEditBeforeChange();
     const current = parseTimecode(which === "start" ? startText : endText) ?? currentTimeSec;
     const next = Math.max(0, Math.min(durationSec || Infinity, current + delta));
     (which === "start" ? setStartText : setEndText)(formatTimecode(next));
@@ -541,6 +547,7 @@ export function Workbench({
   }
 
   function markFromPlayhead(which: "start" | "end") {
+    recordEditBeforeChange();
     const ts = Math.max(0, Math.min(durationSec || Infinity, Math.round(currentTimeRef.current * 1000) / 1000));
     if (which === "start") {
       setStartText(formatTimecode(ts));
@@ -571,6 +578,23 @@ export function Workbench({
       e.preventDefault();
       if (!busy) void save();
       return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+      const tagCheck = (e.target as HTMLElement | null)?.tagName;
+      if (tagCheck !== "INPUT" && tagCheck !== "TEXTAREA") {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "y") {
+      const tagCheck = (e.target as HTMLElement | null)?.tagName;
+      if (tagCheck !== "INPUT" && tagCheck !== "TEXTAREA") {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
     }
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
@@ -775,6 +799,7 @@ export function Workbench({
         body: JSON.stringify({ kind: activeKind, startSeconds: s, endSeconds: e })
       });
       await load();
+      setAuditRefreshTick((n) => n + 1);
       onChanged();
       const okMsg = `${KIND_LABELS[activeKind]} 已锁定为人工确认，并已下发到已启用的连接器。`;
       setMessage({ tone: "ok", text: okMsg });
@@ -794,6 +819,7 @@ export function Workbench({
     try {
       await apiFetch(`/files/${mediaFileId}/segments/${activeKind}`, { method: "DELETE" });
       await load();
+      setAuditRefreshTick((n) => n + 1);
       onChanged();
       setStartText("");
       setEndText("");
@@ -812,6 +838,7 @@ export function Workbench({
     try {
       await apiFetch(`/files/${mediaFileId}/tombstones/${kind}`, { method: "DELETE" });
       await load();
+      setAuditRefreshTick((n) => n + 1);
       onChanged();
       const msg = `已撤销 ${KIND_LABELS[kind]} 墓碑，后续扫描可重新分析。`;
       setMessage({ tone: "ok", text: msg });
@@ -892,12 +919,13 @@ export function Workbench({
                     {effectiveDirectPlay
                       ? "DIRECT PLAY"
                       : forceTranscode
-                        ? "FORCE TRANSCODE"
+                        ? `FORCE TRANSCODE (${(currentPlaybackInfo.transcodeEncoder ?? "libx264").replace("h264_", "").toUpperCase()})`
                         : effectiveHevcCopy
                           ? "HEVC REMUX COPY"
                           : effectiveH264Remux
                             ? "H264 REMUX COPY"
-                            : "MP4 STREAM"}
+                            : `MP4 STREAM (${(currentPlaybackInfo.transcodeEncoder ?? "libx264").replace("h264_", "").toUpperCase()})`}
+                    {currentPlaybackInfo.hasStyledAssSubtitles ? " · ASS→VTT" : ""}
                     {currentPlaybackInfo.width && currentPlaybackInfo.height
                       ? ` · ${currentPlaybackInfo.width}×${currentPlaybackInfo.height}`
                       : ""}
@@ -1461,229 +1489,33 @@ export function Workbench({
                 </div>
               </div>
 
-              {/* Interactive Broadcast Timeline Ruler with Playhead + Segment Blocks + Draggable IN/OUT Handles */}
-              <div className="pt-1">
-                <div className="flex items-center justify-between text-[10.5px] font-mono-tech text-slate-400 mb-5 gap-2 flex-wrap">
-                  <span>TIMELINE NOTCH RULER</span>
-                  <span>点击标尺跳转播放 · 拖拽 IN/OUT 手柄微调 · 快捷键 Space / I / O / [ ] / , . / Cmd+S</span>
-                </div>
-
-                <div
-                  ref={rulerRef}
-                  onPointerDown={(e) => startScrub("ruler", e)}
-                  onPointerMove={(e) => moveScrub("ruler", e)}
-                  onPointerUp={(e) => endScrub("ruler", e)}
-                  onPointerCancel={(e) => endScrub("ruler", e)}
-                  onPointerLeave={() => {
-                    if (scrubbingBar !== "ruler") setHoverTime(null);
-                  }}
-                  className="relative h-[68px] rounded-[11px] border border-white/12 overflow-visible cursor-pointer select-none touch-none"
-                  style={{ backgroundColor: "var(--tn-workbench-track)" }}
-                >
-                  {/* Inner clipped layer */}
-                  <div className="absolute inset-0 rounded-[11px] overflow-hidden">
-                    {/* Played region tint */}
-                    {durationSec > 0 && (
-                      <div
-                        ref={rulerPlayedFillRef}
-                        aria-hidden="true"
-                        className="absolute inset-y-0 left-0 pointer-events-none"
-                        style={{
-                          width: `${Math.max(0, Math.min(100, (currentTimeSec / durationSec) * 100))}%`,
-                          background: "linear-gradient(90deg, rgba(255,77,109,0.06), rgba(255,77,109,0.16))"
-                        }}
-                      />
-                    )}
-                    {RULER_TICKS.map((pct) => (
-                      <div
-                        key={pct}
-                        className="absolute top-0 w-px pointer-events-none"
-                        style={{
-                          left: `${pct}%`,
-                          height: pct % 25 === 0 ? "13px" : "7px",
-                          backgroundColor: pct % 25 === 0 ? "rgba(255,255,255,0.28)" : "rgba(255,255,255,0.12)"
-                        }}
-                      />
-                    ))}
-
-                    {timelineSegments.map((s) => {
-                      if (durationSec <= 0) return null;
-                      const left = (s.startSeconds / durationSec) * 100;
-                      const width = Math.max(0.9, ((s.endSeconds - s.startSeconds) / durationSec) * 100);
-                      const isActive = s.kind === activeKind;
-                      const meta = SEGMENT_KIND_TOKENS[s.kind] ?? SEGMENT_KIND_TOKENS.Intro;
-                      return (
-                        <button
-                          key={s.segmentId}
-                          type="button"
-                          onPointerDown={(ev) => ev.stopPropagation()}
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            selectKind(s.kind);
-                            seekTo(s.startSeconds);
-                          }}
-                          className="absolute top-3.5 bottom-2 rounded-[6px] cursor-pointer flex items-center justify-center overflow-hidden transition-all"
-                          style={{
-                            left: `${left}%`,
-                            width: `${width}%`,
-                            backgroundColor: isActive ? meta.color : `color-mix(in srgb, ${meta.color} 30%, transparent)`,
-                            border: `1px solid ${meta.color}`,
-                            color: "#ffffff"
-                          }}
-                          title={`${meta.zh} ${formatTimecode(s.startSeconds)}–${formatTimecode(s.endSeconds)}（点击定位播放）`}
-                        >
-                          <span className="font-mono-tech text-[10.5px] font-bold uppercase truncate px-1">{meta.short}</span>
-                        </button>
-                      );
-                    })}
-
-                    {/* Editing range highlight */}
-                    {durationSec > 0 && previewStart !== null && previewEnd !== null && previewEnd > previewStart && (
-                      <div
-                        className="absolute top-0 bottom-0 border-x-2 border-dashed border-white/80 pointer-events-none"
-                        style={{
-                          left: `${(previewStart / durationSec) * 100}%`,
-                          width: `${((previewEnd - previewStart) / durationSec) * 100}%`,
-                          backgroundColor: "rgba(255,255,255,0.10)"
-                        }}
-                      />
-                    )}
-                  </div>
-
-                  {/* Hover crosshair + timecode preview */}
-                  {hoverTime?.source === "ruler" && (
-                    <div
-                      aria-hidden="true"
-                      className="absolute top-0 bottom-0 w-px bg-white/40 z-25 pointer-events-none"
-                      style={{ left: `${hoverTime.pct}%` }}
-                    >
-                      <span className="absolute -top-6 -translate-x-1/2 px-1.5 py-0.5 rounded-[4px] bg-black/90 border border-white/20 font-mono-tech text-[10px] text-slate-200 tabular-nums whitespace-nowrap">
-                        {formatTimecode(hoverTime.sec)}
-                      </span>
-                    </div>
-                  )}
-
-                  {/* High-Visibility Live Video Playhead Indicator (z-30, ABOVE IN/OUT handles, 60 FPS ref-driven) */}
-                  {durationSec > 0 && (
-                    <div
-                      ref={rulerPlayheadRef}
-                      aria-hidden="true"
-                      className="absolute -top-2 -bottom-1 w-[2.5px] -ml-[1.25px] z-30 pointer-events-none flex flex-col items-center"
-                      style={{
-                        left: `${Math.max(0, Math.min(100, (currentTimeSec / durationSec) * 100))}%`
-                      }}
-                    >
-                      {/* Inverted triangle needle cap */}
-                      <span
-                        className="w-0 h-0 -mt-0.5 shrink-0"
-                        style={{
-                          borderLeft: "6px solid transparent",
-                          borderRight: "6px solid transparent",
-                          borderTop: "8px solid #ff4d6d",
-                          filter: "drop-shadow(0 0 4px rgba(255,77,109,0.95))"
-                        }}
-                      />
-                      {/* Bright laser playhead line */}
-                      <span
-                        className="w-[2.5px] flex-1 rounded-full"
-                        style={{
-                          backgroundColor: "#ff4d6d",
-                          boxShadow: "0 0 10px rgba(255,77,109,0.95)"
-                        }}
-                      />
-                      {/* Compact bottom playhead time pill */}
-                      <span
-                        ref={rulerPlayheadLabelRef}
-                        className="px-1.5 py-0.5 mt-0.5 rounded-[4px] bg-[#ff4d6d] text-white font-mono-tech text-[9.5px] font-bold tabular-nums whitespace-nowrap shadow-md"
-                      >
-                        {formatTimecode(currentTimeSec)}
-                      </span>
-                    </div>
-                  )}
-
-                  {/* Draggable Cut-In Handle */}
-                  {durationSec > 0 && previewStart !== null && (
-                    <div
-                      role="slider"
-                      aria-label="拖拽调整入点时间"
-                      aria-valuemin={0}
-                      aria-valuemax={durationSec}
-                      aria-valuenow={previewStart}
-                      tabIndex={0}
-                      onClick={(e) => e.stopPropagation()}
-                      onKeyDown={(e) => {
-                        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-                          e.preventDefault();
-                          nudge("start", (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 1 : 0.1));
-                        }
-                      }}
-                      onPointerDown={(e) => startDragHandle("start", e)}
-                      onPointerMove={(e) => moveDragHandle("start", e)}
-                      onPointerUp={endDragHandle}
-                      onPointerCancel={endDragHandle}
-                      className="absolute top-[-4px] bottom-[-4px] w-[14px] -ml-[7px] z-20 cursor-ew-resize group flex flex-col items-center justify-between"
-                      style={{ left: `${Math.max(0, Math.min(100, (previewStart / durationSec) * 100))}%` }}
-                      title={`拖拽调整入点 (${formatTimecode(previewStart)})`}
-                    >
-                      <span
-                        className="px-1.5 py-0.5 -mt-5 rounded-[5px] font-mono-tech text-[10px] font-bold whitespace-nowrap pointer-events-none"
-                        style={{ backgroundColor: "var(--accent)", color: "var(--on-accent)" }}
-                      >
-                        IN
-                      </span>
-                      <span
-                        className="w-[5px] flex-1 rounded-full my-0.5 transition-transform group-hover:scale-x-125"
-                        style={{ backgroundColor: "var(--accent)", border: "1px solid #ffffff" }}
-                      />
-                    </div>
-                  )}
-
-                  {/* Draggable Cut-Out Handle */}
-                  {durationSec > 0 && previewEnd !== null && (
-                    <div
-                      role="slider"
-                      aria-label="拖拽调整出点时间"
-                      aria-valuemin={0}
-                      aria-valuemax={durationSec}
-                      aria-valuenow={previewEnd}
-                      tabIndex={0}
-                      onClick={(e) => e.stopPropagation()}
-                      onKeyDown={(e) => {
-                        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-                          e.preventDefault();
-                          nudge("end", (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 1 : 0.1));
-                        }
-                      }}
-                      onPointerDown={(e) => startDragHandle("end", e)}
-                      onPointerMove={(e) => moveDragHandle("end", e)}
-                      onPointerUp={endDragHandle}
-                      onPointerCancel={endDragHandle}
-                      className="absolute top-[-4px] bottom-[-4px] w-[14px] -ml-[7px] z-20 cursor-ew-resize group flex flex-col items-center justify-between"
-                      style={{ left: `${Math.max(0, Math.min(100, (previewEnd / durationSec) * 100))}%` }}
-                      title={`拖拽调整出点 (${formatTimecode(previewEnd)})`}
-                    >
-                      <span
-                        className="px-1.5 py-0.5 -mt-5 rounded-[5px] font-mono-tech text-[10px] font-bold whitespace-nowrap pointer-events-none"
-                        style={{ backgroundColor: "var(--accent-2)", color: "var(--on-accent)" }}
-                      >
-                        OUT
-                      </span>
-                      <span
-                        className="w-[5px] flex-1 rounded-full my-0.5 transition-transform group-hover:scale-x-125"
-                        style={{ backgroundColor: "var(--accent-2)", border: "1px solid #ffffff" }}
-                      />
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex justify-between font-mono-tech text-[10.5px] text-slate-400 mt-5 tabular-nums">
-                  <span>00:00.000</span>
-                  <span>{formatTimecode(durationSec * 0.25)}</span>
-                  <span>{formatTimecode(durationSec * 0.5)}</span>
-                  <span>{formatTimecode(durationSec * 0.75)}</span>
-                  <span>{formatTimecode(durationSec)}</span>
-                </div>
-              </div>
+              {/* Interactive Broadcast Timeline Ruler (modularized in WorkbenchRuler.tsx) */}
+              <WorkbenchRuler
+                rulerRef={rulerRef}
+                rulerPlayedFillRef={rulerPlayedFillRef}
+                rulerPlayheadRef={rulerPlayheadRef}
+                rulerPlayheadLabelRef={rulerPlayheadLabelRef}
+                durationSec={durationSec}
+                currentTimeSec={currentTimeSec}
+                activeKind={activeKind}
+                timelineSegments={timelineSegments}
+                previewStart={previewStart}
+                previewEnd={previewEnd}
+                hoverTime={hoverTime}
+                scrubbingBar={scrubbingBar}
+                onSetHoverTimeNull={() => setHoverTime(null)}
+                onStartScrub={(e) => startScrub("ruler", e)}
+                onMoveScrub={(e) => moveScrub("ruler", e)}
+                onEndScrub={(e) => endScrub("ruler", e)}
+                onSelectKindAndSeek={(kind, startSeconds) => {
+                  selectKind(kind);
+                  seekTo(startSeconds);
+                }}
+                onNudge={nudge}
+                onStartDragHandle={startDragHandle}
+                onMoveDragHandle={moveDragHandle}
+                onEndDragHandle={endDragHandle}
+              />
             </div>
 
             {/* RIGHT COLUMN: Compact Precision Inspector + Dual Frame Monitors + Tabbed Panels */}
@@ -1827,169 +1659,56 @@ export function Workbench({
                 )}
               </div>
 
-              {message && <Notice tone={message.tone}>{message.text}</Notice>}
-
-              {/* Tabbed Secondary Inspector (Projections / Candidates / All & Tombstones) */}
-              <div className="flex flex-col gap-3 pt-2 border-t border-white/10">
-                <div className="grid grid-cols-3 gap-1 p-1 rounded-[10px] bg-black/35 border border-white/10">
-                  <button
-                    type="button"
-                    onClick={() => setInspectorTab("projections")}
-                    className={`py-1.5 px-2 rounded-[7px] text-[11.5px] font-medium cursor-pointer transition-colors ${
-                      inspectorTab === "projections" ? "bg-white/12 text-white" : "text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    多端投射 ({detail.policyPreviews.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setInspectorTab("candidates")}
-                    className={`py-1.5 px-2 rounded-[7px] text-[11.5px] font-medium cursor-pointer transition-colors ${
-                      inspectorTab === "candidates" ? "bg-white/12 text-white" : "text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    候选源 ({detail.candidates.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setInspectorTab("canonical")}
-                    className={`py-1.5 px-2 rounded-[7px] text-[11.5px] font-medium cursor-pointer transition-colors ${
-                      inspectorTab === "canonical" ? "bg-white/12 text-white" : "text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    已存 ({detail.segments.length})
-                  </button>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!editHistory.canUndo}
+                      onClick={handleUndo}
+                      title="撤销编辑 (Cmd/Ctrl+Z)"
+                      className="btn-nudge font-mono-tech text-[11px] px-2.5 py-1 disabled:opacity-40"
+                    >
+                      撤销 {editHistory.undoCount > 0 ? `(${editHistory.undoCount})` : ""}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!editHistory.canRedo}
+                      onClick={handleRedo}
+                      title="重做编辑 (Cmd/Ctrl+Shift+Z)"
+                      className="btn-nudge font-mono-tech text-[11px] px-2.5 py-1 disabled:opacity-40"
+                    >
+                      重做 {editHistory.redoCount > 0 ? `(${editHistory.redoCount})` : ""}
+                    </button>
+                  </div>
+                  <span className="font-mono-tech text-[10px] text-slate-500">⌘Z / ⌘⇧Z</span>
                 </div>
 
-                {/* Tab 1: Per-connector projection previews */}
-                {inspectorTab === "projections" && (
-                  <div className="flex flex-col gap-2.5">
-                    {detail.policyPreviews.length === 0 && (
-                      <div className="text-[12.5px] text-slate-400 py-2">尚未配置播放器连接器。</div>
-                    )}
-                    {detail.policyPreviews.map((p) => (
-                      <div
-                        key={p.connectorId}
-                        className="rounded-[10px] border border-white/10 p-3"
-                        style={{ backgroundColor: "var(--tn-workbench-track)" }}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="text-[13px] font-medium text-white truncate">{p.name}</span>
-                            <span className="font-mono-tech text-[9.5px] px-1.5 py-0.5 rounded-[4px] bg-white/8 text-slate-300 shrink-0">
-                              {p.overrideGlobalPolicy ? "独立覆写" : "继承全局"}
-                            </span>
-                          </div>
-                          <ProviderBadge pluginId={p.pluginId} />
-                        </div>
-                        <div className="mt-2 space-y-1">
-                          {p.projected.length === 0 && (
-                            <div className="font-mono-tech text-[11px] text-slate-500">按当前策略不下发</div>
-                          )}
-                          {p.projected.map((x, i) => (
-                            <div key={i} className="flex items-center justify-between font-mono-tech text-[11.5px]">
-                              <span className="uppercase" style={{ color: "var(--accent-text)" }}>
-                                {x.sourceKind}
-                                {x.targetKindName.toLowerCase() !== x.sourceKind.toLowerCase() && (
-                                  <span className="text-white"> → {x.targetKindName}</span>
-                                )}
-                              </span>
-                              <span className="text-slate-300 tabular-nums">
-                                {formatTimecode(x.startSeconds)}–{formatTimecode(x.endSeconds)}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                {message && <Notice tone={message.tone}>{message.text}</Notice>}
 
-                {/* Tab 2: Raw Candidates (click to adopt & seek) */}
-                {inspectorTab === "candidates" && (
-                  <div className="flex flex-col divide-y divide-white/10 border-y border-white/10">
-                    {detail.candidates.length === 0 && (
-                      <div className="py-3 text-[12.5px] text-slate-400">本次分析没有保留候选记录。</div>
-                    )}
-                    {detail.candidates.map((c) => (
-                      <button
-                        key={c.candidateId}
-                        type="button"
-                        onClick={() => adoptCandidate(c)}
-                        className="w-full py-2.5 px-2 rounded-[7px] flex items-center justify-between gap-2 text-left hover:bg-white/6 cursor-pointer"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <KindChip kind={c.kind} size="xs" />
-                            <span className="font-mono-tech text-[10.5px] text-slate-300 uppercase truncate">
-                              {c.badge} · {(c.provenance.confidence * 100).toFixed(0)}%
-                            </span>
-                          </div>
-                          {c.provenance.restoredTailCap && (
-                            <div className="font-mono-tech text-[10px] text-emerald-300 mt-0.5">
-                              已还原 -5s 截尾
-                            </div>
-                          )}
-                        </div>
-                        <span className="font-mono-tech text-[11.5px] text-slate-200 shrink-0 tabular-nums">
-                          {formatTimecode(c.startSeconds)}–{formatTimecode(c.endSeconds)}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {/* Tab 3: Canonical Segments & Tombstones */}
-                {inspectorTab === "canonical" && (
-                  <div className="flex flex-col gap-3">
-                    {detail.segments.length === 0 && (
-                      <div className="text-[12.5px] text-slate-400">当前无权威时间轴片段。</div>
-                    )}
-                    {detail.segments.map((s) => (
-                      <button
-                        key={s.segmentId}
-                        type="button"
-                        onClick={() => {
-                          selectKind(s.kind);
-                          seekTo(s.startSeconds);
-                        }}
-                        className="w-full text-left rounded-[9px] p-2.5 bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 flex flex-col gap-1.5 cursor-pointer"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <KindChip kind={s.kind} size="xs" />
-                          <span className="font-mono-tech text-[12px] text-white tabular-nums">
-                            {formatTimecode(s.startSeconds)} – {formatTimecode(s.endSeconds)}
-                          </span>
-                        </div>
-                        <ProvenanceBadge
-                          origin={s.provenance.originKind}
-                          label={s.badge}
-                          verification={s.provenance.verificationState}
-                        />
-                      </button>
-                    ))}
-
-                    {detail.tombstones.length > 0 && (
-                      <div className="pt-2 border-t border-white/10">
-                        <Eyebrow tone="light">TOMBSTONES · 点击撤销墓碑</Eyebrow>
-                        <div className="flex flex-wrap gap-2 mt-2">
-                          {detail.tombstones.map((t) => (
-                            <button
-                              key={t.kind}
-                              type="button"
-                              disabled={busy}
-                              onClick={() => clearTombstone(t.kind)}
-                              className="btn-nudge font-mono-tech uppercase px-2.5 py-1"
-                            >
-                              {t.kind} · 撤销墓碑
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
+              {/* Tabbed Secondary Inspector (modularized in WorkbenchInspectorTabs.tsx) */}
+              <WorkbenchInspectorTabs
+                mediaFileId={mediaFileId}
+                detail={detail}
+                inspectorTab={inspectorTab}
+                setInspectorTab={setInspectorTab}
+                busy={busy}
+                auditRefreshTick={auditRefreshTick}
+                onAdoptCandidate={adoptCandidate}
+                onSelectKindAndSeek={(kind, startSeconds) => {
+                  selectKind(kind);
+                  seekTo(startSeconds);
+                }}
+                onClearTombstone={clearTombstone}
+                onRestoreAudit={(kind, s, e) => {
+                  recordEditBeforeChange();
+                  setActiveKind(kind);
+                  setStartText(formatTimecode(s));
+                  setEndText(formatTimecode(e));
+                  setThumbFailed({ start: false, end: false });
+                  seekTo(s, false);
+                  pushToast(`已从审计历史回填 ${KIND_LABELS[kind]} ${formatTimecode(s)}–${formatTimecode(e)}`, "info");
+                }}
+              />
             </div>
           </div>
         )}

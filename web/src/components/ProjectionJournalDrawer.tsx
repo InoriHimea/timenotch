@@ -35,6 +35,7 @@ export function ProjectionJournalDrawer({
   const [statusFilter, setStatusFilter] = useState("");
   const [keyword, setKeyword] = useState("");
   const [loading, setLoading] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -148,6 +149,25 @@ export function ProjectionJournalDrawer({
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            {stats.failed > 0 && (
+              <button
+                type="button"
+                disabled={retrying || loading}
+                onClick={async () => {
+                  setRetrying(true);
+                  try {
+                    const qs = connectorFilter ? `?connectorId=${encodeURIComponent(connectorFilter)}` : "";
+                    await apiFetch(`/projections/retry-failed${qs}`, { method: "POST" });
+                    await load();
+                  } finally {
+                    setRetrying(false);
+                  }
+                }}
+                className="btn btn--primary text-xs py-2 px-3"
+              >
+                {retrying ? "重试中…" : `重试失败 (${stats.failed})`}
+              </button>
+            )}
             <button type="button" onClick={load} disabled={loading} className="btn btn--secondary btn-ghost py-2 px-3">
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
               刷新

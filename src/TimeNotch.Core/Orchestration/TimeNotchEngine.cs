@@ -773,7 +773,7 @@ public sealed class TimeNotchEngine(
                             }
 
                             var best = candGroup
-                                .OrderByDescending(c => (int)c.Provenance.OriginKind)
+                                .OrderByDescending(ProvenanceArbiter.GetEffectiveTierScore)
                                 .ThenByDescending(c => c.Provenance.Confidence)
                                 .First();
 
@@ -853,7 +853,9 @@ public sealed class TimeNotchEngine(
                 }
             }
 
-            // 5. Provenance Arbitration & Persistence + Connector Projection (target files only!)
+            // 5. Build season-level consensus profile & run Provenance Arbitration + Projection (target files only!)
+            var seasonConsensus = BuildSeasonConsensusProfile(seasonContextFiles, existingByFile, candidatesByFile);
+
             foreach (var f in groupTargets)
             {
                 var latestFile = await dataStore.MediaCatalog.GetMediaFileAsync(f.MediaFileId, ct) ?? f;
@@ -871,7 +873,8 @@ public sealed class TimeNotchEngine(
                     existingByFile[latestFile.MediaFileId],
                     fileCandidates,
                     tombstonedKinds,
-                    registryConfig.DurationToleranceMs);
+                    registryConfig.DurationToleranceMs,
+                    seasonConsensus);
 
                 var winningKinds = outcome.WinningSegments.Select(w => w.Kind).ToHashSet();
                 foreach (var priorSeg in existingByFile[latestFile.MediaFileId])
@@ -947,6 +950,117 @@ public sealed class TimeNotchEngine(
         }
 
         return summary;
+    }
+
+    internal static SeasonConsensusProfile? BuildSeasonConsensusProfile(
+        IReadOnlyList<MediaFileItem> seasonFiles,
+        IReadOnlyDictionary<Guid, IReadOnlyList<CanonicalSegment>> existingByFile,
+        IReadOnlyDictionary<Guid, List<SegmentCandidate>> candidatesByFile)
+    {
+        if (seasonFiles.Count < 3)
+        {
+            return null;
+        }
+
+        var byKind = new Dictionary<SegmentKind, SeasonKindConsensus>();
+        var allSeasonEdlDrifts = new List<double>();
+        var perKindStats = new Dictionary<SegmentKind, (int StrongCount, double MedianSpan, List<double> Drifts)>();
+
+        foreach (var kind in new[] { SegmentKind.Intro, SegmentKind.Credits })
+        {
+            var strongSpans = new List<double>();
+            var edlBoundaryDrifts = new List<double>();
+
+            foreach (var file in seasonFiles)
+            {
+                var fileCands = candidatesByFile.TryGetValue(file.MediaFileId, out var list) ? list : [];
+                var fileExisting = existingByFile.TryGetValue(file.MediaFileId, out var segs) ? segs : [];
+
+                // Strong local evidence: high-confidence embedded chapter (>=0.95) or chromaprint (>=0.85)
+                var strongLocal = fileCands
+                    .Where(c => c.Kind == kind && IsStrongLocalEvidence(c.Provenance))
+                    .OrderByDescending(ProvenanceArbiter.GetEffectiveTierScore)
+                    .ThenByDescending(c => c.Provenance.Confidence)
+                    .Select(c => ((double Start, double End)?)(c.StartSeconds, c.EndSeconds))
+                    .FirstOrDefault();
+
+                if (strongLocal is null)
+                {
+                    strongLocal = fileExisting
+                        .Where(s => s.Kind == kind && IsStrongLocalEvidence(s.Provenance))
+                        .OrderByDescending(s => s.Provenance.Confidence)
+                        .Select(s => ((double Start, double End)?)(s.StartSeconds, s.EndSeconds))
+                        .FirstOrDefault();
+                }
+
+                if (strongLocal is null || strongLocal.Value.End <= strongLocal.Value.Start)
+                {
+                    continue;
+                }
+
+                strongSpans.Add(strongLocal.Value.End - strongLocal.Value.Start);
+
+                var edl = fileCands.FirstOrDefault(c =>
+                    c.Kind == kind &&
+                    c.Provenance.OriginKind == SegmentOriginKind.ExternalSeed);
+                if (edl is not null)
+                {
+                    var drift = Math.Abs(edl.StartSeconds - strongLocal.Value.Start) +
+                                Math.Abs(edl.EndSeconds - strongLocal.Value.End);
+                    edlBoundaryDrifts.Add(drift);
+                    allSeasonEdlDrifts.Add(drift);
+                }
+            }
+
+            if (strongSpans.Count >= 3)
+            {
+                perKindStats[kind] = (strongSpans.Count, ComputeMedian(strongSpans), edlBoundaryDrifts);
+            }
+        }
+
+        var seasonWideMedianDrift = allSeasonEdlDrifts.Count > 0 ? ComputeMedian(allSeasonEdlDrifts) : 0.0;
+        var seasonWideEdlDrifted = allSeasonEdlDrifts.Count >= 3 && seasonWideMedianDrift >= 4.0;
+
+        foreach (var (kind, stats) in perKindStats)
+        {
+            var medianDrift = stats.Drifts.Count > 0 ? ComputeMedian(stats.Drifts) : seasonWideMedianDrift;
+            var edlDrifted = seasonWideEdlDrifted ||
+                             (stats.Drifts.Count >= 3 && medianDrift >= 4.0) ||
+                             (stats.Drifts.Count >= 2 && medianDrift >= 5.0);
+
+            byKind[kind] = new SeasonKindConsensus(
+                StrongLocalEpisodeCount: stats.StrongCount,
+                MedianSpanSeconds: Math.Round(stats.MedianSpan, 2),
+                EdlSystematicallyDrifted: edlDrifted,
+                MedianEdlBoundaryDriftSeconds: Math.Round(medianDrift, 2));
+        }
+
+        return byKind.Count > 0 ? new SeasonConsensusProfile(seasonFiles.Count, byKind) : null;
+    }
+
+    private static bool IsStrongLocalEvidence(SegmentProvenance provenance)
+    {
+        if (provenance.OriginKind != SegmentOriginKind.LocalAnalysis)
+        {
+            return false;
+        }
+
+        return (provenance.ProviderId.Equals("analyzer.chapter", StringComparison.OrdinalIgnoreCase) && provenance.Confidence >= 0.95) ||
+               (provenance.ProviderId.Equals("analyzer.chromaprint", StringComparison.OrdinalIgnoreCase) && provenance.Confidence >= 0.85);
+    }
+
+    private static double ComputeMedian(List<double> values)
+    {
+        if (values.Count == 0)
+        {
+            return 0;
+        }
+
+        values.Sort();
+        var mid = values.Count / 2;
+        return values.Count % 2 == 1
+            ? values[mid]
+            : (values[mid - 1] + values[mid]) * 0.5;
     }
 
     private async Task<(MediaFileItem? File, bool SeriesUpdated, bool ChangedOrNew)> IngestSingleDiskEntryAsync(

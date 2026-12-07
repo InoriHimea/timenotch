@@ -207,7 +207,7 @@ public sealed partial class EmbeddedChapterAnalyzer(
 
 public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : ISegmentAnalyzer
 {
-    public const string Version = "1.0.0";
+    public const string Version = "1.1.0";
     public const int MaxPointBitDifferences = 6;
     public const int InvertedIndexShift = 2;
     public const double MaximumTimeSkipSeconds = 3.5;
@@ -217,6 +217,8 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
     public const double MaximumIntroSeconds = 120.0;
     public const double MinimumCreditsSeconds = 15.0;
     public const double MaximumCreditsWindowSeconds = 450.0;
+    public const double CreditsEofSnapToleranceSeconds = 4.0;
+    public const double IntroStartSnapToleranceSeconds = 3.5;
 
     public string PluginId => "analyzer.chromaprint";
     public int ExecutionOrder => 20;
@@ -264,7 +266,7 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
         var detectedIntroEnds = new Dictionary<Guid, double>();
         var orderedFiles = context.Files.Where(f => f.DurationMs > 0).ToList();
 
-        // Compare neighbor pairs for Intro
+        // Compare across all season neighbors for Intro consensus (avoid stopping on first outlier pair)
         for (var i = 0; i < orderedFiles.Count; i++)
         {
             var lhsFile = orderedFiles[i];
@@ -273,6 +275,7 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
                 continue;
             }
 
+            var pairMatches = new List<SharedRegionMatch>();
             for (var j = 0; j < orderedFiles.Count; j++)
             {
                 if (i == j || !introFingerprints.TryGetValue(orderedFiles[j].MediaFileId, out var rhsFp))
@@ -283,29 +286,34 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
                 var match = FindSharedRegion(lhsFp, rhsFp, MinimumIntroSeconds, MaximumIntroSeconds);
                 if (match is not null)
                 {
-                    var start = match.Value.LhsStartSeconds <= 5.0 ? 0.0 : match.Value.LhsStartSeconds;
-                    candidates.Add(new SegmentCandidate
-                    {
-                        MediaFileId = lhsFile.MediaFileId,
-                        Kind = SegmentKind.Intro,
-                        StartSeconds = start,
-                        EndSeconds = match.Value.LhsEndSeconds,
-                        DurationMs = lhsFile.DurationMs,
-                        Provenance = new SegmentProvenance
-                        {
-                            OriginKind = SegmentOriginKind.LocalAnalysis,
-                            ProviderId = "analyzer.chromaprint",
-                            Confidence = match.Value.Confidence,
-                            AnalyzerVersion = Version
-                        }
-                    });
-                    detectedIntroEnds[lhsFile.MediaFileId] = match.Value.LhsEndSeconds;
-                    break;
+                    pairMatches.Add(match.Value);
                 }
+            }
+
+            var consensus = SelectConsensusMatch(pairMatches);
+            if (consensus is not null)
+            {
+                var start = consensus.Value.LhsStartSeconds <= IntroStartSnapToleranceSeconds ? 0.0 : consensus.Value.LhsStartSeconds;
+                candidates.Add(new SegmentCandidate
+                {
+                    MediaFileId = lhsFile.MediaFileId,
+                    Kind = SegmentKind.Intro,
+                    StartSeconds = Math.Round(start, 3),
+                    EndSeconds = Math.Round(consensus.Value.LhsEndSeconds, 3),
+                    DurationMs = lhsFile.DurationMs,
+                    Provenance = new SegmentProvenance
+                    {
+                        OriginKind = SegmentOriginKind.LocalAnalysis,
+                        ProviderId = "analyzer.chromaprint",
+                        Confidence = consensus.Value.Confidence,
+                        AnalyzerVersion = Version
+                    }
+                });
+                detectedIntroEnds[lhsFile.MediaFileId] = consensus.Value.LhsEndSeconds;
             }
         }
 
-        // Compare neighbor pairs for Credits
+        // Compare across all season neighbors for Credits consensus + EOF FFT-tail snap
         for (var i = 0; i < orderedFiles.Count; i++)
         {
             var lhsFile = orderedFiles[i];
@@ -314,7 +322,9 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
                 continue;
             }
 
-            var maxDur = Math.Max(MinimumCreditsSeconds + 1, (lhsFile.DurationMs / 1000.0) - lhsCred.WindowStart - 1.0);
+            var durSec = lhsFile.DurationMs / 1000.0;
+            var maxDur = Math.Max(MinimumCreditsSeconds + 1, durSec - lhsCred.WindowStart - 1.0);
+            var pairMatches = new List<SharedRegionMatch>();
             for (var j = 0; j < orderedFiles.Count; j++)
             {
                 if (i == j || !creditsFingerprints.TryGetValue(orderedFiles[j].MediaFileId, out var rhsCred))
@@ -326,29 +336,43 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
                 if (match is not null)
                 {
                     var credStart = lhsCred.WindowStart + match.Value.LhsStartSeconds;
-                    var credEnd = lhsCred.WindowStart + match.Value.LhsEndSeconds;
                     if (detectedIntroEnds.TryGetValue(lhsFile.MediaFileId, out var introEnd) && credStart < introEnd)
                     {
                         continue;
                     }
 
-                    candidates.Add(new SegmentCandidate
-                    {
-                        MediaFileId = lhsFile.MediaFileId,
-                        Kind = SegmentKind.Credits,
-                        StartSeconds = credStart,
-                        EndSeconds = credEnd,
-                        DurationMs = lhsFile.DurationMs,
-                        Provenance = new SegmentProvenance
-                        {
-                            OriginKind = SegmentOriginKind.LocalAnalysis,
-                            ProviderId = "analyzer.chromaprint",
-                            Confidence = match.Value.Confidence,
-                            AnalyzerVersion = Version
-                        }
-                    });
-                    break;
+                    pairMatches.Add(match.Value);
                 }
+            }
+
+            var consensus = SelectConsensusMatch(pairMatches);
+            if (consensus is not null)
+            {
+                var credStart = lhsCred.WindowStart + consensus.Value.LhsStartSeconds;
+                var credEnd = lhsCred.WindowStart + consensus.Value.LhsEndSeconds;
+
+                // Chromaprint's FFT window stops emitting fingerprints ~2.7s before stream EOF.
+                // Snap Credits ending within 4s of EOF to the exact file duration.
+                if (durSec - credEnd <= CreditsEofSnapToleranceSeconds)
+                {
+                    credEnd = durSec;
+                }
+
+                candidates.Add(new SegmentCandidate
+                {
+                    MediaFileId = lhsFile.MediaFileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = Math.Round(credStart, 3),
+                    EndSeconds = Math.Round(credEnd, 3),
+                    DurationMs = lhsFile.DurationMs,
+                    Provenance = new SegmentProvenance
+                    {
+                        OriginKind = SegmentOriginKind.LocalAnalysis,
+                        ProviderId = "analyzer.chromaprint",
+                        Confidence = consensus.Value.Confidence,
+                        AnalyzerVersion = Version
+                    }
+                });
             }
         }
 
@@ -374,6 +398,82 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
         double RhsStartSeconds,
         double RhsEndSeconds,
         double Confidence);
+
+    /// <summary>
+    /// Aggregates matches across multiple sibling episodes into a single consensus region
+    /// using cluster voting + median boundaries to trim incidental single-pair silence/drift.
+    /// </summary>
+    public static SharedRegionMatch? SelectConsensusMatch(IReadOnlyList<SharedRegionMatch> matches)
+    {
+        if (matches.Count == 0)
+        {
+            return null;
+        }
+
+        if (matches.Count == 1)
+        {
+            return matches[0];
+        }
+
+        var clusters = new List<List<SharedRegionMatch>>();
+        foreach (var match in matches)
+        {
+            var center = (match.LhsStartSeconds + match.LhsEndSeconds) * 0.5;
+            var placed = false;
+            foreach (var cluster in clusters)
+            {
+                var rep = cluster[0];
+                var repCenter = (rep.LhsStartSeconds + rep.LhsEndSeconds) * 0.5;
+                if (Math.Abs(center - repCenter) <= 15.0)
+                {
+                    cluster.Add(match);
+                    placed = true;
+                    break;
+                }
+            }
+
+            if (!placed)
+            {
+                clusters.Add([match]);
+            }
+        }
+
+        var bestCluster = clusters
+            .OrderByDescending(c => c.Count)
+            .ThenByDescending(c => c.Average(m => m.Confidence))
+            .ThenByDescending(c => ComputeMedian(c.Select(m => m.LhsEndSeconds - m.LhsStartSeconds)))
+            .First();
+
+        if (bestCluster.Count >= 3)
+        {
+            var medStart = ComputeMedian(bestCluster.Select(m => m.LhsStartSeconds));
+            var medEnd = ComputeMedian(bestCluster.Select(m => m.LhsEndSeconds));
+            if (medEnd > medStart)
+            {
+                var boostedConf = Math.Clamp(Math.Round(bestCluster.Average(m => m.Confidence) + 0.015, 3), 0.75, 0.98);
+                return new SharedRegionMatch(medStart, medEnd, 0, 0, boostedConf);
+            }
+        }
+
+        return bestCluster
+            .OrderByDescending(m => m.Confidence)
+            .ThenByDescending(m => m.LhsEndSeconds - m.LhsStartSeconds)
+            .First();
+    }
+
+    private static double ComputeMedian(IEnumerable<double> values)
+    {
+        var sorted = values.OrderBy(v => v).ToArray();
+        if (sorted.Length == 0)
+        {
+            return 0;
+        }
+
+        var mid = sorted.Length / 2;
+        return sorted.Length % 2 == 1
+            ? sorted[mid]
+            : (sorted[mid - 1] + sorted[mid]) * 0.5;
+    }
 
     /// <summary>
     /// Pure algorithmic entry point (directly unit-testable without FFmpeg).
@@ -941,7 +1041,7 @@ public sealed partial class SubtitleCueAnalyzer(FFmpegMediaProbeService ffmpeg) 
 
 public sealed class AnimePreviewDeriverAnalyzer : ISegmentAnalyzer
 {
-    public const string Version = "1.0.0";
+    public const string Version = "1.1.0";
     public string PluginId => "analyzer.derived_preview";
     public int ExecutionOrder => 50;
     public IReadOnlyList<SegmentKind> SupportedKinds { get; } = [SegmentKind.Preview];
@@ -950,6 +1050,16 @@ public sealed class AnimePreviewDeriverAnalyzer : ISegmentAnalyzer
         AnalysisBatchContext context,
         CancellationToken ct = default)
     {
+        // Disabled by default: blind post-credits tail guessing mislabels C-part story scenes / epilogues
+        // (very common in anime like Re:Zero) as Previews. Preview segments should come from real evidence
+        // (embedded chapters, CJK/multilingual subtitle cues, central registry, or manual verification)
+        // unless explicitly opted in via context.Options["enableDerivedPreview"] = "true".
+        if (!context.Options.TryGetValue("enableDerivedPreview", out var optIn) ||
+            !optIn.Equals("true", StringComparison.OrdinalIgnoreCase))
+        {
+            return Task.FromResult<IReadOnlyList<SegmentCandidate>>([]);
+        }
+
         if (context.Series is { IsAnime: false })
         {
             return Task.FromResult<IReadOnlyList<SegmentCandidate>>([]);

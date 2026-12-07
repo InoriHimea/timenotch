@@ -2,6 +2,26 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.0.3] - 2026-12-07
+
+Precision & season-consensus accuracy upgrade: stops blind Preview guessing, promotes high-confidence Chromaprint above legacy `.edl` seeds, adds multi-neighbor consensus + EOF snap, and filters uncorroborated drifted seeds / single-source community noise.
+
+### Fixed
+
+- **False-positive `Preview` on post-credits plot scenes (`analyzer.derived_preview`)**:
+  - Disabled blind post-credits tail guessing in `AnimePreviewDeriverAnalyzer` by default (opt-in only via `enableDerivedPreview = true`). `Preview` segments now require real evidence (embedded chapters, CJK/multilingual subtitle cues, central registry, or manual verification), eliminating C-part plot mislabeling and chapter/preview overlap.
+- **Legacy drifted `.edl` sidecars and single-source community noise on no-OP/no-ED episodes**:
+  - Added `SeasonConsensusProfile` (`TimeNotchEngine.BuildSeasonConsensusProfile`) and consensus filtering in `ProvenanceArbiter`: when a season has strong local coverage (`>= 3` episodes matched by `analyzer.chapter` or `analyzer.chromaprint`), uncorroborated drifted legacy `.edl` entries (e.g. `±5s` trimmed Intro Skipper seeds), span outliers, and single-source crowdsourced guesses on locally-unmatched episodes (such as overlaid-credits or plot-only episodes) are automatically filtered out.
+  - Added `ExternalSeed` domain sanity bounds (`25s–150s` for Intro; `25s–180s` for episode Credits / `<= 600s` for movies).
+
+### Changed
+
+- **High-confidence `analyzer.chromaprint` (`>= 0.85`) now outranks legacy `ExternalSeed` (`seed.edl`)**:
+  - Arbitration priority order is now `ManualUser (500)` > `CentralRegistry (400)` > `analyzer.chapter (350)` > `analyzer.chromaprint (325)` > `ExternalSeed (300)` > other `LocalAnalysis (200)` > `ThirdPartyPlatform (100)`.
+- **Chromaprint multi-neighbor consensus & EOF snap (`ChromaprintSeasonAnalyzer` v1.1.0)**:
+  - Aggregates matches across all sibling episodes using cluster voting + median boundaries (`SelectConsensusMatch`) instead of stopping on the first neighbor match, trimming incidental single-pair silence/drift.
+  - Snaps Chromaprint `Credits` ending within `4.0s` of file duration to exact EOF to compensate for Chromaprint's ~2.7s trailing FFT window.
+
 ## [1.0.2] - 2026-12-07
 
 Credits visual-detector accuracy patch and embedded chapter priority upgrade.

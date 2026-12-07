@@ -5,6 +5,16 @@ using TimeNotch.Contracts.Models;
 
 namespace TimeNotch.Core.Arbitration;
 
+public sealed record SeasonKindConsensus(
+    int StrongLocalEpisodeCount,
+    double MedianSpanSeconds,
+    bool EdlSystematicallyDrifted,
+    double MedianEdlBoundaryDriftSeconds);
+
+public sealed record SeasonConsensusProfile(
+    int TotalSeasonEpisodes,
+    IReadOnlyDictionary<SegmentKind, SeasonKindConsensus> ByKind);
+
 public sealed record ArbitrationOutcome(
     IReadOnlyList<CanonicalSegment> WinningSegments,
     IReadOnlyList<SegmentKind> BlockedByTombstone,
@@ -14,13 +24,15 @@ public static class ProvenanceArbiter
 {
     private const double AgreementToleranceSec = 1.5;
     private const double ConflictThresholdSec = 4.0;
+    private const double CommunityAgreementToleranceSec = 3.0;
 
     public static ArbitrationOutcome ArbitrateForFile(
         MediaFileItem file,
         IReadOnlyList<CanonicalSegment> existingSegments,
         IReadOnlyList<SegmentCandidate> candidates,
         ISet<SegmentKind> tombstonedKinds,
-        long durationToleranceMs = DurationVariantMatcher.DefaultToleranceMs)
+        long durationToleranceMs = DurationVariantMatcher.DefaultToleranceMs,
+        SeasonConsensusProfile? seasonConsensus = null)
     {
         var existingByKind = existingSegments.ToDictionary(s => s.Kind);
         var winners = new List<CanonicalSegment>();
@@ -28,9 +40,9 @@ public static class ProvenanceArbiter
         var protectedByManual = new List<SegmentKind>();
         var fileDurSec = file.DurationMs / 1000.0;
 
-        // Normalize & filter automated/third-party candidates with domain sanity guardrails
-        // (ManualUser candidates are NEVER filtered or reclassified).
-        var sanitizedCandidates = new List<SegmentCandidate>(candidates.Count);
+        // Track which kinds have authoritative or local analysis corroboration on this exact file
+        // (checked after duration & domain sanity validation).
+        var durationMatched = new List<SegmentCandidate>(candidates.Count);
         foreach (var cand in candidates)
         {
             if (cand.EndSeconds <= cand.StartSeconds || (cand.EndSeconds - cand.StartSeconds) < 1.0)
@@ -39,6 +51,32 @@ public static class ProvenanceArbiter
             }
 
             if (!DurationVariantMatcher.IsMatch(file.DurationMs, cand.DurationMs, durationToleranceMs))
+            {
+                continue;
+            }
+
+            durationMatched.Add(cand);
+        }
+
+        var localCorroboratedKinds = new HashSet<SegmentKind>();
+        foreach (var cand in durationMatched)
+        {
+            if (cand.Provenance.OriginKind is SegmentOriginKind.ManualUser or SegmentOriginKind.CentralRegistry or SegmentOriginKind.LocalAnalysis)
+            {
+                var checkedLocal = ApplyDomainSanityGuardrails(cand, fileDurSec, file.MediaKind);
+                if (checkedLocal is not null)
+                {
+                    localCorroboratedKinds.Add(checkedLocal.Kind);
+                }
+            }
+        }
+
+        // Normalize & filter automated/third-party candidates with season consensus + domain sanity guardrails
+        // (ManualUser candidates are NEVER filtered or reclassified).
+        var sanitizedCandidates = new List<SegmentCandidate>(durationMatched.Count);
+        foreach (var cand in durationMatched)
+        {
+            if (ShouldRejectBySeasonConsensus(cand, durationMatched, localCorroboratedKinds, seasonConsensus))
             {
                 continue;
             }
@@ -130,19 +168,103 @@ public static class ProvenanceArbiter
             protectedByManual);
     }
 
-    private static int GetEffectiveTierScore(SegmentCandidate candidate)
+    public static int GetEffectiveTierScore(SegmentCandidate candidate)
     {
-        // Authoritative container-embedded OP/ED chapters (analyzer.chapter, high confidence) are authored
-        // directly for the exact media file and outrank legacy sidecar/imported seeds (e.g. .edl),
-        // while still deferring to CentralRegistry and ManualUser.
-        if (candidate.Provenance.OriginKind == SegmentOriginKind.LocalAnalysis &&
-            candidate.Provenance.ProviderId.Equals("analyzer.chapter", StringComparison.OrdinalIgnoreCase) &&
-            candidate.Provenance.Confidence >= 0.95)
+        if (candidate.Provenance.OriginKind == SegmentOriginKind.LocalAnalysis)
         {
-            return (int)SegmentOriginKind.ExternalSeed + 50; // 350: between ExternalSeed (300) and CentralRegistry (400)
+            // Authoritative container-embedded OP/ED chapters (analyzer.chapter, high confidence) are authored
+            // directly for the exact media file and outrank legacy sidecar/imported seeds (e.g. .edl),
+            // while still deferring to CentralRegistry and ManualUser.
+            if (candidate.Provenance.ProviderId.Equals("analyzer.chapter", StringComparison.OrdinalIgnoreCase) &&
+                candidate.Provenance.Confidence >= 0.95)
+            {
+                return (int)SegmentOriginKind.ExternalSeed + 50; // 350: between ExternalSeed (300) and CentralRegistry (400)
+            }
+
+            // High-confidence cross-episode Chromaprint audio fingerprints match the exact full-length OP/ED
+            // audio track without legacy ±5s .edl padding/truncation drift, so they outrank ExternalSeed (300)
+            // while deferring to embedded chapters (350), CentralRegistry (400), and ManualUser (500).
+            if (candidate.Provenance.ProviderId.Equals("analyzer.chromaprint", StringComparison.OrdinalIgnoreCase) &&
+                candidate.Provenance.Confidence >= 0.85)
+            {
+                return (int)SegmentOriginKind.ExternalSeed + 25; // 325: between ExternalSeed (300) and analyzer.chapter (350)
+            }
         }
 
         return (int)candidate.Provenance.OriginKind;
+    }
+
+    private static bool ShouldRejectBySeasonConsensus(
+        SegmentCandidate candidate,
+        IReadOnlyList<SegmentCandidate> allFileCandidates,
+        ISet<SegmentKind> localCorroboratedKinds,
+        SeasonConsensusProfile? seasonConsensus)
+    {
+        if (seasonConsensus is null ||
+            candidate.Kind is not (SegmentKind.Intro or SegmentKind.Credits) ||
+            candidate.Provenance.OriginKind is SegmentOriginKind.ManualUser or SegmentOriginKind.CentralRegistry or SegmentOriginKind.LocalAnalysis)
+        {
+            return false;
+        }
+
+        if (!seasonConsensus.ByKind.TryGetValue(candidate.Kind, out var consensus) ||
+            consensus.StrongLocalEpisodeCount < 3)
+        {
+            return false;
+        }
+
+        // If this episode already has local/authoritative evidence for this kind, keep all candidates
+        // so tier ranking & agreement/conflict verification can operate normally.
+        if (localCorroboratedKinds.Contains(candidate.Kind))
+        {
+            return false;
+        }
+
+        var span = candidate.EndSeconds - candidate.StartSeconds;
+
+        if (candidate.Provenance.OriginKind == SegmentOriginKind.ExternalSeed)
+        {
+            // When sibling episodes prove this season's sidecar .edl files are systematically drifted
+            // (e.g. legacy Intro Skipper ±5s trimmed/noisy seeds), never trust uncorroborated .edl guesses
+            // on episodes where local chapters/chromaprint/keyframe found no OP/ED.
+            if (consensus.EdlSystematicallyDrifted)
+            {
+                return true;
+            }
+
+            if (consensus.MedianSpanSeconds > 0 &&
+                (span < Math.Max(30.0, consensus.MedianSpanSeconds * 0.55) ||
+                 span > consensus.MedianSpanSeconds * 1.45))
+            {
+                return true;
+            }
+        }
+        else if (candidate.Provenance.OriginKind == SegmentOriginKind.ThirdPartyPlatform)
+        {
+            if (consensus.MedianSpanSeconds > 0 &&
+                (span < Math.Max(30.0, consensus.MedianSpanSeconds * 0.55) ||
+                 span > consensus.MedianSpanSeconds * 1.45))
+            {
+                return true;
+            }
+
+            // On a season where local analyzers reliably find OP/ED (>= 3 episodes), an episode with
+            // zero local detection is overwhelmingly a no-OP/no-ED or overlaid-credits episode.
+            // Reject single-source crowdsourced guesses unless >= 2 independent community providers agree.
+            var hasIndependentCommunityAgreement = allFileCandidates.Any(other =>
+                other.Kind == candidate.Kind &&
+                other.Provenance.OriginKind == SegmentOriginKind.ThirdPartyPlatform &&
+                !string.Equals(other.Provenance.ProviderId, candidate.Provenance.ProviderId, StringComparison.OrdinalIgnoreCase) &&
+                Math.Abs(other.StartSeconds - candidate.StartSeconds) <= CommunityAgreementToleranceSec &&
+                Math.Abs(other.EndSeconds - candidate.EndSeconds) <= CommunityAgreementToleranceSec);
+
+            if (!hasIndependentCommunityAgreement)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static SegmentCandidate? ApplyDomainSanityGuardrails(
@@ -157,6 +279,7 @@ public static class ProvenanceArbiter
 
         var span = candidate.EndSeconds - candidate.StartSeconds;
         var isThirdParty = candidate.Provenance.OriginKind == SegmentOriginKind.ThirdPartyPlatform;
+        var isExternalSeed = candidate.Provenance.OriginKind == SegmentOriginKind.ExternalSeed;
         var isHeuristicVisual = candidate.Provenance.OriginKind == SegmentOriginKind.LocalAnalysis &&
             candidate.Provenance.ProviderId.StartsWith("analyzer.keyframe", StringComparison.OrdinalIgnoreCase);
 
@@ -166,6 +289,11 @@ public static class ProvenanceArbiter
             {
                 // Intro cannot sit in the second half of an episode
                 if (candidate.StartSeconds > fileDurSec * 0.50 || candidate.EndSeconds > fileDurSec * 0.58)
+                {
+                    return null;
+                }
+
+                if (isExternalSeed && (span < 25.0 || span > 150.0))
                 {
                     return null;
                 }
@@ -200,6 +328,15 @@ public static class ProvenanceArbiter
                 if (candidate.StartSeconds < fileDurSec * 0.55)
                 {
                     return null;
+                }
+
+                if (isExternalSeed)
+                {
+                    var maxSeedCreditsSpan = mediaKind == MediaKind.Movie ? 600.0 : 180.0;
+                    if (span < 25.0 || span > maxSeedCreditsSpan)
+                    {
+                        return null;
+                    }
                 }
 
                 if (isThirdParty && (span < 15.0 || span > 240.0))

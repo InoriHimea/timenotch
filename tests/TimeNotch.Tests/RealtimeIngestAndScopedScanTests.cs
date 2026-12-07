@@ -808,4 +808,215 @@ public sealed class RealtimeIngestAndScopedScanTests : IDisposable
 
         Assert.Equal("registry.github", Assert.Single(registryVsChapter.WinningSegments).Provenance.ProviderId);
     }
+
+    [Fact]
+    public void ChromaprintBeatsLegacyEdlAndSeasonConsensusRejectsUncorroboratedDriftedOrSingleSourceNoise()
+    {
+        var fileId = Guid.NewGuid();
+        var file = new MediaFileItem
+        {
+            MediaFileId = fileId,
+            SeriesId = Guid.NewGuid(),
+            SeriesTitle = "Re:Zero",
+            MediaKind = MediaKind.Episode,
+            SeasonNumber = 1,
+            EpisodeNumber = 68,
+            Title = "Episode 68",
+            StorageMountId = "mnt-1",
+            RelativePath = "rezero/S01E68.mkv",
+            CanonicalPath = "/media/rezero/S01E68.mkv",
+            DurationMs = 1_420_106
+        };
+
+        var driftedConsensus = new TimeNotch.Core.Arbitration.SeasonConsensusProfile(
+            TotalSeasonEpisodes: 19,
+            ByKind: new Dictionary<SegmentKind, TimeNotch.Core.Arbitration.SeasonKindConsensus>
+            {
+                [SegmentKind.Intro] = new(StrongLocalEpisodeCount: 10, MedianSpanSeconds: 89.3, EdlSystematicallyDrifted: true, MedianEdlBoundaryDriftSeconds: 10.0),
+                [SegmentKind.Credits] = new(StrongLocalEpisodeCount: 10, MedianSpanSeconds: 88.4, EdlSystematicallyDrifted: true, MedianEdlBoundaryDriftSeconds: 4.9)
+            });
+
+        // 1. S01E68 scenario: full 89s Chromaprint Intro beats 79s trimmed .edl;
+        //    uncorroborated drifted 31s .edl Credits is rejected;
+        //    uncorroborated single-source TheIntroDB 103s Credits (S01E77) is rejected.
+        var s68 = TimeNotch.Core.Arbitration.ProvenanceArbiter.ArbitrateForFile(
+            file,
+            existingSegments: [],
+            candidates:
+            [
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Intro,
+                    StartSeconds = 145.68,
+                    EndSeconds = 224.72,
+                    DurationMs = file.DurationMs,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.ExternalSeed, ProviderId = "seed.edl", Confidence = 0.90 }
+                },
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Intro,
+                    StartSeconds = 140.68,
+                    EndSeconds = 229.72,
+                    DurationMs = file.DurationMs,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.LocalAnalysis, ProviderId = "analyzer.chromaprint", Confidence = 0.955 }
+                },
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1342.0,
+                    EndSeconds = 1373.0,
+                    DurationMs = file.DurationMs,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.ExternalSeed, ProviderId = "seed.edl", Confidence = 0.90 }
+                },
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1330.0,
+                    EndSeconds = 1433.0,
+                    DurationMs = file.DurationMs,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.ThirdPartyPlatform, ProviderId = "community.theintrodb", Confidence = 0.80 }
+                }
+            ],
+            tombstonedKinds: new HashSet<SegmentKind>(),
+            seasonConsensus: driftedConsensus);
+
+        var introWinner = Assert.Single(s68.WinningSegments);
+        Assert.Equal(SegmentKind.Intro, introWinner.Kind);
+        Assert.Equal("analyzer.chromaprint", introWinner.Provenance.ProviderId);
+        Assert.Equal(140.68, introWinner.StartSeconds);
+        Assert.Equal(229.72, introWinner.EndSeconds);
+
+        // 2. S01E76 scenario: uncorroborated 0:00-52s ThirdParty Intro on locally-covered season is dropped
+        //    rather than reclassified to a false Recap.
+        var s76 = TimeNotch.Core.Arbitration.ProvenanceArbiter.ArbitrateForFile(
+            file,
+            existingSegments: [],
+            candidates:
+            [
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Intro,
+                    StartSeconds = 0.0,
+                    EndSeconds = 52.03,
+                    DurationMs = file.DurationMs,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.ThirdPartyPlatform, ProviderId = "community.theintrodb", Confidence = 0.80 }
+                }
+            ],
+            tombstonedKinds: new HashSet<SegmentKind>(),
+            seasonConsensus: driftedConsensus);
+        Assert.Empty(s76.WinningSegments);
+
+        // 3. Clean (non-drifted) .edl matching season span is still accepted when local detection misses a special ED,
+        //    and multi-provider agreeing community sources are also accepted.
+        var cleanConsensus = new TimeNotch.Core.Arbitration.SeasonConsensusProfile(
+            TotalSeasonEpisodes: 12,
+            ByKind: new Dictionary<SegmentKind, TimeNotch.Core.Arbitration.SeasonKindConsensus>
+            {
+                [SegmentKind.Credits] = new(StrongLocalEpisodeCount: 10, MedianSpanSeconds: 90.0, EdlSystematicallyDrifted: false, MedianEdlBoundaryDriftSeconds: 0.8)
+            });
+
+        var cleanEdl = TimeNotch.Core.Arbitration.ProvenanceArbiter.ArbitrateForFile(
+            file,
+            existingSegments: [],
+            candidates:
+            [
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1330.0,
+                    EndSeconds = 1420.0,
+                    DurationMs = file.DurationMs,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.ExternalSeed, ProviderId = "seed.edl", Confidence = 0.90 }
+                }
+            ],
+            tombstonedKinds: new HashSet<SegmentKind>(),
+            seasonConsensus: cleanConsensus);
+        Assert.Equal("seed.edl", Assert.Single(cleanEdl.WinningSegments).Provenance.ProviderId);
+
+        // 4. Tiny 16s ExternalSeed Intro (like S01E82) is rejected even without season consensus.
+        var tinyEdl = TimeNotch.Core.Arbitration.ProvenanceArbiter.ArbitrateForFile(
+            file,
+            existingSegments: [],
+            candidates:
+            [
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Intro,
+                    StartSeconds = 55.0,
+                    EndSeconds = 71.0,
+                    DurationMs = file.DurationMs,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.ExternalSeed, ProviderId = "seed.edl", Confidence = 0.90 }
+                }
+            ],
+            tombstonedKinds: new HashSet<SegmentKind>());
+        Assert.Empty(tinyEdl.WinningSegments);
+    }
+
+    [Fact]
+    public async Task ChromaprintConsensusTrimsSinglePairOutlierAndDerivedPreviewIsDisabledByDefault()
+    {
+        // 1. Multi-neighbor consensus trims a noisy single-pair match that leaked 6s of pre-OP silence
+        var matches = new[]
+        {
+            new TimeNotch.Analyzers.BuiltIn.Analyzers.ChromaprintSeasonAnalyzer.SharedRegionMatch(119.0, 218.0, 0, 0, 0.91), // noisy pair
+            new TimeNotch.Analyzers.BuiltIn.Analyzers.ChromaprintSeasonAnalyzer.SharedRegionMatch(125.0, 215.0, 0, 0, 0.94),
+            new TimeNotch.Analyzers.BuiltIn.Analyzers.ChromaprintSeasonAnalyzer.SharedRegionMatch(124.8, 214.9, 0, 0, 0.95),
+            new TimeNotch.Analyzers.BuiltIn.Analyzers.ChromaprintSeasonAnalyzer.SharedRegionMatch(125.1, 215.1, 0, 0, 0.93)
+        };
+
+        var consensus = TimeNotch.Analyzers.BuiltIn.Analyzers.ChromaprintSeasonAnalyzer.SelectConsensusMatch(matches);
+        Assert.NotNull(consensus);
+        Assert.InRange(consensus!.Value.LhsStartSeconds, 124.7, 125.1);
+        Assert.InRange(consensus.Value.LhsEndSeconds, 214.8, 215.2);
+        Assert.True(consensus.Value.Confidence >= 0.94);
+
+        // 2. AnimePreviewDeriverAnalyzer must NOT blindly fabricate Preview segments by default
+        var fileId = Guid.NewGuid();
+        var series = new MediaSeries { SeriesId = Guid.NewGuid(), Title = "Re:Zero", RootPath = "/media/rezero", IsAnime = true };
+        var file = new MediaFileItem
+        {
+            MediaFileId = fileId,
+            SeriesId = series.SeriesId,
+            Title = "S01E68",
+            StorageMountId = "mnt-1",
+            RelativePath = "rezero/S01E68.mkv",
+            CanonicalPath = "/media/rezero/S01E68.mkv",
+            DurationMs = 1_420_000
+        };
+        var existing = new Dictionary<Guid, IReadOnlyList<CanonicalSegment>>
+        {
+            [fileId] =
+            [
+                new CanonicalSegment
+                {
+                    MediaFileId = fileId,
+                    SeriesId = series.SeriesId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1290.0,
+                    EndSeconds = 1380.0,
+                    DurationMs = file.DurationMs,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.LocalAnalysis, ProviderId = "analyzer.chromaprint", Confidence = 0.95 }
+                }
+            ]
+        };
+
+        var deriver = new TimeNotch.Analyzers.BuiltIn.Analyzers.AnimePreviewDeriverAnalyzer();
+        var defaultResult = await deriver.AnalyzeBatchAsync(
+            new AnalysisBatchContext(series, 1, [file], existing, new Dictionary<string, string>()));
+        Assert.Empty(defaultResult);
+
+        var optInResult = await deriver.AnalyzeBatchAsync(
+            new AnalysisBatchContext(series, 1, [file], existing, new Dictionary<string, string> { ["enableDerivedPreview"] = "true" }));
+        var preview = Assert.Single(optInResult);
+        Assert.Equal(SegmentKind.Preview, preview.Kind);
+        Assert.Equal(1380.0, preview.StartSeconds);
+        Assert.Equal(1420.0, preview.EndSeconds);
+    }
 }

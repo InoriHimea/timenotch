@@ -1,9 +1,9 @@
 <?xml version="1.0"?>
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
-<!-- TimeNotch v1.0.2 — Unraid Docker Manager Template (/boot/config/plugins/dockerMan/templates-user/my-timenotch.xml) -->
+<!-- TimeNotch v1.0.3 — Unraid Docker Manager Template (/boot/config/plugins/dockerMan/templates-user/my-timenotch.xml) -->
 <Container version="2">
   <Name>timenotch</Name>
-  <Repository>ghcr.io/inorihimea/timenotch:1.0.2</Repository>
+  <Repository>ghcr.io/inorihimea/timenotch:1.0.3</Repository>
   <Registry>https://ghcr.io</Registry>
   <Network>bridge</Network>
   <MyIP/>

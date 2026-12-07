@@ -236,6 +236,56 @@ public sealed class DeliveryPolicyAndConnectorsTests
         }
     }
 
+    [Fact]
+    public void GlobalDeliveryPolicy_InheritsByDefaultPreservesPluginFieldsAndHonorsConnectorOverride()
+    {
+        var globalPolicy = new ConnectorDeliveryPolicy
+        {
+            StartOffsetSeconds = 1.0,
+            EndOffsetSeconds = -1.5,
+            PerKindStartOffset = new Dictionary<SegmentKind, double> { [SegmentKind.Intro] = 0.5 },
+            OutroTailBufferSeconds = 6.0,
+            FirstEpisodeIntroMode = FirstEpisodeIntroMode.SuppressSkip
+        };
+
+        // 1. Connector without override inherits global offsets/tail while preserving SiloCreditsMode
+        var siloInheriting = new ConnectorDeliveryPolicy
+        {
+            OverrideGlobalPolicy = false,
+            SiloCreditsMode = SiloCreditsDeliveryMode.RemapToRecapPureSkip
+        };
+        var effSilo = DeliveryPolicyResolver.ResolveEffectivePolicy(siloInheriting, globalPolicy);
+        Assert.False(DeliveryPolicyResolver.IsOverridingGlobal(siloInheriting));
+        Assert.Equal(1.0, effSilo.StartOffsetSeconds);
+        Assert.Equal(-1.5, effSilo.EndOffsetSeconds);
+        Assert.Equal(6.0, effSilo.OutroTailBufferSeconds);
+        Assert.Equal(FirstEpisodeIntroMode.SuppressSkip, effSilo.FirstEpisodeIntroMode);
+        Assert.Equal(SiloCreditsDeliveryMode.RemapToRecapPureSkip, effSilo.SiloCreditsMode);
+
+        // 2. Connector with explicit override ignores global offsets and uses its own
+        var jellyfinOverride = new ConnectorDeliveryPolicy
+        {
+            OverrideGlobalPolicy = true,
+            StartOffsetSeconds = 2.0,
+            EndOffsetSeconds = 3.0,
+            OutroTailBufferSeconds = 5.0
+        };
+        var effJf = DeliveryPolicyResolver.ResolveEffectivePolicy(jellyfinOverride, globalPolicy);
+        Assert.True(DeliveryPolicyResolver.IsOverridingGlobal(jellyfinOverride));
+        Assert.Equal(2.0, effJf.StartOffsetSeconds);
+        Assert.Equal(3.0, effJf.EndOffsetSeconds);
+        Assert.Equal(5.0, effJf.OutroTailBufferSeconds);
+
+        // 3. Legacy connector (OverrideGlobalPolicy == null) with non-default offsets auto-detects as override;
+        //    legacy connector with default shared fields auto-inherits global policy.
+        var legacyCustom = new ConnectorDeliveryPolicy { StartOffsetSeconds = 2.0, EndOffsetSeconds = 3.0 };
+        var legacyDefault = new ConnectorDeliveryPolicy { SiloCreditsMode = SiloCreditsDeliveryMode.RemapToRecapPureSkip };
+        Assert.True(DeliveryPolicyResolver.IsOverridingGlobal(legacyCustom));
+        Assert.False(DeliveryPolicyResolver.IsOverridingGlobal(legacyDefault));
+        Assert.Equal(2.0, DeliveryPolicyResolver.ResolveEffectivePolicy(legacyCustom, globalPolicy).StartOffsetSeconds);
+        Assert.Equal(1.0, DeliveryPolicyResolver.ResolveEffectivePolicy(legacyDefault, globalPolicy).StartOffsetSeconds);
+    }
+
     private sealed class StubRemapper : Contracts.Spi.IPathRemapper
     {
         public string MapHubToTarget(string hubPath, StorageMountConfig mount, string targetConnectorId) => hubPath;

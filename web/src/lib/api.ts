@@ -135,6 +135,8 @@ export interface PlaybackInfoDto {
   fileExists: boolean;
   directPlay: boolean;
   canRemuxVideoCopy: boolean;
+  canRemuxHevcCopy?: boolean;
+  canCopyAudio?: boolean;
   durationSeconds: number;
   width?: number;
   height?: number;

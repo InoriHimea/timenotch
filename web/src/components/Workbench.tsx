@@ -57,6 +57,7 @@ interface PolicyPreview {
   connectorId: string;
   name: string;
   pluginId: string;
+  overrideGlobalPolicy?: boolean;
   projected: Array<{ sourceKind: SegmentKind; targetKindName: string; startSeconds: number; endSeconds: number }>;
 }
 
@@ -113,6 +114,18 @@ export function Workbench({
   // Video player state
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const rulerRef = useRef<HTMLDivElement | null>(null);
+  const scrubberRef = useRef<HTMLDivElement | null>(null);
+  const currentTimeRef = useRef(0);
+  const hudTimeRef = useRef<HTMLSpanElement | null>(null);
+  const videoProgressFillRef = useRef<HTMLDivElement | null>(null);
+  const videoProgressKnobRef = useRef<HTMLDivElement | null>(null);
+  const videoBufferedRef = useRef<HTMLDivElement | null>(null);
+  const rulerPlayheadRef = useRef<HTMLDivElement | null>(null);
+  const rulerPlayedFillRef = useRef<HTMLDivElement | null>(null);
+  const rulerPlayheadLabelRef = useRef<HTMLSpanElement | null>(null);
+  const lastReactTimeSyncRef = useRef(0);
+  const hevcFallbackTriedRef = useRef(false);
+
   const [streamOffsetSec, setStreamOffsetSec] = useState(0);
   const [streamKey, setStreamKey] = useState(0);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
@@ -129,9 +142,25 @@ export function Workbench({
   const [videoError, setVideoError] = useState<string | null>(null);
   const [testSkipActive, setTestSkipActive] = useState(false);
   const [draggingHandle, setDraggingHandle] = useState<"start" | "end" | null>(null);
+  const [scrubbingBar, setScrubbingBar] = useState<"video" | "ruler" | null>(null);
+  const [hoverTime, setHoverTime] = useState<{ source: "video" | "ruler"; sec: number; pct: number } | null>(null);
+
+  const supportsHevcMp4 = useMemo(() => {
+    if (typeof document === "undefined") return false;
+    try {
+      const probe = document.createElement("video");
+      return (
+        probe.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"') !== "" ||
+        probe.canPlayType('video/mp4; codecs="hvc1.2.4.L120.90"') !== ""
+      );
+    } catch {
+      return false;
+    }
+  }, []);
 
   const pendingAutoPlayRef = useRef(false);
   const pendingDirectSeekRef = useRef<number | null>(null);
+  const pendingScrubTargetRef = useRef<number | null>(null);
 
   // Lock background page scroll while Cinema Studio modal is open
   useEffect(() => {
@@ -175,6 +204,8 @@ export function Workbench({
     setTestSkipActive(false);
     setStreamOffsetSec(0);
     setCurrentTimeSec(0);
+    currentTimeRef.current = 0;
+    hevcFallbackTriedRef.current = false;
     setForceTranscode(false);
     setSelectedAudioTrack(0);
     setSelectedSubtitleTrack("auto");
@@ -218,11 +249,70 @@ export function Workbench({
   const effectiveDirectPlay = Boolean(
     currentPlaybackInfo?.directPlay && !forceTranscode && selectedAudioTrack === 0
   );
+  const effectiveHevcCopy = Boolean(
+    !effectiveDirectPlay &&
+      !forceTranscode &&
+      currentPlaybackInfo?.canRemuxHevcCopy &&
+      supportsHevcMp4
+  );
+  const effectiveH264Remux = Boolean(
+    !effectiveDirectPlay && !forceTranscode && currentPlaybackInfo?.canRemuxVideoCopy
+  );
 
   const durationSec = Math.max(
     currentPlaybackInfo?.durationSeconds ?? 0,
     (detail?.file.durationMs ?? 0) / 1000
   );
+
+  const syncPlayheadDom = useCallback(
+    (absSec: number) => {
+      const clamped = Math.max(0, Math.min(durationSec || absSec, absSec));
+      currentTimeRef.current = clamped;
+      const pct = durationSec > 0 ? Math.max(0, Math.min(100, (clamped / durationSec) * 100)) : 0;
+      const pctStr = `${pct.toFixed(4)}%`;
+      const tc = formatTimecode(clamped);
+
+      if (hudTimeRef.current) hudTimeRef.current.textContent = tc;
+      if (videoProgressFillRef.current) videoProgressFillRef.current.style.width = pctStr;
+      if (videoProgressKnobRef.current) videoProgressKnobRef.current.style.left = pctStr;
+      if (rulerPlayheadRef.current) rulerPlayheadRef.current.style.left = pctStr;
+      if (rulerPlayedFillRef.current) rulerPlayedFillRef.current.style.width = pctStr;
+      if (rulerPlayheadLabelRef.current) rulerPlayheadLabelRef.current.textContent = tc;
+    },
+    [durationSec]
+  );
+
+  // 60 FPS smooth playhead loop driven directly on DOM refs (zero full-component React re-render spam)
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+
+    const tick = (now: number) => {
+      const v = videoRef.current;
+      if (v && !v.paused && !scrubbingBar) {
+        const raw = v.currentTime;
+        const abs = effectiveDirectPlay ? raw : streamOffsetSec + raw;
+        const clamped = Math.max(0, Math.min(durationSec || abs, abs));
+        syncPlayheadDom(clamped);
+
+        if (videoBufferedRef.current && durationSec > 0 && v.buffered.length > 0) {
+          const bufEnd = v.buffered.end(v.buffered.length - 1);
+          const absBuf = effectiveDirectPlay ? bufEnd : streamOffsetSec + bufEnd;
+          const bufPct = Math.max(0, Math.min(100, (absBuf / durationSec) * 100));
+          videoBufferedRef.current.style.width = `${bufPct.toFixed(3)}%`;
+        }
+
+        if (now - lastReactTimeSyncRef.current >= 220) {
+          lastReactTimeSyncRef.current = now;
+          setCurrentTimeSec(clamped);
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [isPlaying, effectiveDirectPlay, streamOffsetSec, durationSec, scrubbingBar, syncPlayheadDom]);
 
   const apiBase = getApiBase();
 
@@ -237,13 +327,15 @@ export function Workbench({
     }
     if (forceTranscode) {
       qs.set("transcode", "true");
+    } else if (effectiveHevcCopy) {
+      qs.set("hevcCopy", "true");
     }
     if (selectedAudioTrack > 0) {
       qs.set("audioTrack", String(selectedAudioTrack));
     }
     qs.set("t", String(streamKey));
     return `${apiBase}/files/${mediaFileId}/stream?${qs.toString()}`;
-  }, [apiBase, mediaFileId, currentPlaybackInfo, effectiveDirectPlay, forceTranscode, selectedAudioTrack, streamOffsetSec, streamKey]);
+  }, [apiBase, mediaFileId, currentPlaybackInfo, effectiveDirectPlay, effectiveHevcCopy, forceTranscode, selectedAudioTrack, streamOffsetSec, streamKey]);
 
   const subtitleSrc = useMemo(() => {
     if (!currentPlaybackInfo?.hasSubtitles || !subtitlesEnabled || selectedSubtitleTrack === "off") return null;
@@ -328,6 +420,7 @@ export function Workbench({
     (targetSeconds: number, autoPlay?: boolean) => {
       const clamped = Math.max(0, Math.min(durationSec || Infinity, targetSeconds));
       const video = videoRef.current;
+      syncPlayheadDom(clamped);
       setCurrentTimeSec(clamped);
       setVideoError(null);
 
@@ -369,7 +462,7 @@ export function Workbench({
       setStreamOffsetSec(clamped);
       setStreamKey((k) => k + 1);
     },
-    [durationSec, playbackInfo, streamOffsetSec]
+    [durationSec, currentPlaybackInfo, effectiveDirectPlay, streamOffsetSec, syncPlayheadDom]
   );
 
   const togglePlayPause = useCallback(() => {
@@ -448,7 +541,7 @@ export function Workbench({
   }
 
   function markFromPlayhead(which: "start" | "end") {
-    const ts = Math.max(0, Math.min(durationSec || Infinity, Math.round(currentTimeSec * 1000) / 1000));
+    const ts = Math.max(0, Math.min(durationSec || Infinity, Math.round(currentTimeRef.current * 1000) / 1000));
     if (which === "start") {
       setStartText(formatTimecode(ts));
       setThumbFailed((prev) => ({ ...prev, start: false }));
@@ -471,90 +564,147 @@ export function Workbench({
   }
 
   // Keyboard shortcuts: Space play/pause, I/O mark IN/OUT, Q/E jump to IN/OUT, [ ] / , . nudge, Cmd+S save, Esc close
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-        e.preventDefault();
-        if (!busy) void save();
-        return;
-      }
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-        return;
-      }
-      if (e.key === " " || e.code === "Space") {
-        e.preventDefault();
-        togglePlayPause();
-        return;
-      }
-      const lower = e.key.toLowerCase();
-      if (lower === "i") {
-        e.preventDefault();
-        markFromPlayhead("start");
-        return;
-      }
-      if (lower === "o") {
-        e.preventDefault();
-        markFromPlayhead("end");
-        return;
-      }
-      if (lower === "q" && previewStart !== null) {
-        e.preventDefault();
-        seekTo(previewStart);
-        return;
-      }
-      if (lower === "e" && previewEnd !== null) {
-        e.preventDefault();
-        seekTo(previewEnd);
-        return;
-      }
-      if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        seekTo(Math.max(0, currentTimeSec - (e.shiftKey ? 10 : 2)));
-        return;
-      }
-      if (e.key === "ArrowRight") {
-        e.preventDefault();
-        seekTo(Math.min(durationSec || Infinity, currentTimeSec + (e.shiftKey ? 10 : 2)));
-        return;
-      }
-      const step = e.shiftKey ? 1 : 0.1;
-      if (e.key === "[" || e.key === "{") {
-        e.preventDefault();
-        nudge("start", -step);
-      } else if (e.key === "]" || e.key === "}") {
-        e.preventDefault();
-        nudge("start", step);
-      } else if (e.key === "," || e.key === "<") {
-        e.preventDefault();
-        nudge("end", -step);
-      } else if (e.key === "." || e.key === ">") {
-        e.preventDefault();
-        nudge("end", step);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  });
+  // Bound ONCE on mount via ref so 60 FPS playback never re-attaches global listeners!
+  const keyDownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keyDownHandlerRef.current = (e: KeyboardEvent) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (!busy) void save();
+      return;
+    }
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      onClose();
+      return;
+    }
+    if (e.key === " " || e.code === "Space") {
+      e.preventDefault();
+      togglePlayPause();
+      return;
+    }
+    const lower = e.key.toLowerCase();
+    if (lower === "i") {
+      e.preventDefault();
+      markFromPlayhead("start");
+      return;
+    }
+    if (lower === "o") {
+      e.preventDefault();
+      markFromPlayhead("end");
+      return;
+    }
+    if (lower === "q" && previewStart !== null) {
+      e.preventDefault();
+      seekTo(previewStart);
+      return;
+    }
+    if (lower === "e" && previewEnd !== null) {
+      e.preventDefault();
+      seekTo(previewEnd);
+      return;
+    }
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      seekTo(Math.max(0, currentTimeRef.current - (e.shiftKey ? 10 : 2)));
+      return;
+    }
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      seekTo(Math.min(durationSec || Infinity, currentTimeRef.current + (e.shiftKey ? 10 : 2)));
+      return;
+    }
+    const step = e.shiftKey ? 1 : 0.1;
+    if (e.key === "[" || e.key === "{") {
+      e.preventDefault();
+      nudge("start", -step);
+    } else if (e.key === "]" || e.key === "}") {
+      e.preventDefault();
+      nudge("start", step);
+    } else if (e.key === "," || e.key === "<") {
+      e.preventDefault();
+      nudge("end", -step);
+    } else if (e.key === "." || e.key === ">") {
+      e.preventDefault();
+      nudge("end", step);
+    }
+  };
 
-  function handleRulerClick(e: React.MouseEvent<HTMLDivElement>) {
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => keyDownHandlerRef.current(e);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
+
+  function calcTimeFromPointer(el: HTMLDivElement | null, clientX: number): { sec: number; pct: number } | null {
+    if (!el || durationSec <= 0) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return null;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return { sec: Math.round(ratio * durationSec * 1000) / 1000, pct: ratio * 100 };
+  }
+
+  function startScrub(source: "video" | "ruler", e: React.PointerEvent<HTMLDivElement>) {
     if (durationSec <= 0 || draggingHandle) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const ts = Math.round(ratio * durationSec * 1000) / 1000;
-    if (e.shiftKey) {
-      setEndText(formatTimecode(ts));
-      setThumbFailed((prev) => ({ ...prev, end: false }));
-    } else if (e.altKey) {
-      setStartText(formatTimecode(ts));
-      setThumbFailed((prev) => ({ ...prev, start: false }));
-    } else {
-      seekTo(ts);
+    if (source === "ruler" && (e.shiftKey || e.altKey)) {
+      const pos = calcTimeFromPointer(e.currentTarget, e.clientX);
+      if (!pos) return;
+      if (e.shiftKey) {
+        setEndText(formatTimecode(pos.sec));
+        setThumbFailed((prev) => ({ ...prev, end: false }));
+      } else {
+        setStartText(formatTimecode(pos.sec));
+        setThumbFailed((prev) => ({ ...prev, start: false }));
+      }
+      return;
+    }
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setScrubbingBar(source);
+    const pos = calcTimeFromPointer(e.currentTarget, e.clientX);
+    if (!pos) return;
+    pendingScrubTargetRef.current = pos.sec;
+    syncPlayheadDom(pos.sec);
+    setHoverTime({ source, sec: pos.sec, pct: pos.pct });
+    // DirectPlay MP4 can scrub video frames immediately; remux/transcode commits on pointer-up to avoid spawning FFmpeg per pixel
+    if (effectiveDirectPlay && videoRef.current) {
+      try {
+        videoRef.current.currentTime = pos.sec;
+      } catch {
+        // ignore while metadata loading
+      }
+    }
+  }
+
+  function moveScrub(source: "video" | "ruler", e: React.PointerEvent<HTMLDivElement>) {
+    const pos = calcTimeFromPointer(e.currentTarget, e.clientX);
+    if (!pos) return;
+    setHoverTime({ source, sec: pos.sec, pct: pos.pct });
+    if (scrubbingBar !== source) return;
+    pendingScrubTargetRef.current = pos.sec;
+    syncPlayheadDom(pos.sec);
+    if (effectiveDirectPlay && videoRef.current) {
+      try {
+        videoRef.current.currentTime = pos.sec;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function endScrub(source: "video" | "ruler", e: React.PointerEvent<HTMLDivElement>) {
+    if (scrubbingBar !== source) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setScrubbingBar(null);
+    const target = pendingScrubTargetRef.current;
+    pendingScrubTargetRef.current = null;
+    if (target !== null) {
+      seekTo(target);
     }
   }
 
@@ -739,7 +889,15 @@ export function Workbench({
               <div className="font-mono-tech text-[10.5px] text-slate-400 flex flex-wrap items-center gap-2 mt-0.5">
                 {currentPlaybackInfo?.fileExists && (
                   <span className={forceTranscode ? "text-amber-300" : "text-emerald-300"}>
-                    {effectiveDirectPlay ? "DIRECT PLAY" : forceTranscode ? "FORCE TRANSCODE" : "MP4 STREAM"}
+                    {effectiveDirectPlay
+                      ? "DIRECT PLAY"
+                      : forceTranscode
+                        ? "FORCE TRANSCODE"
+                        : effectiveHevcCopy
+                          ? "HEVC REMUX COPY"
+                          : effectiveH264Remux
+                            ? "H264 REMUX COPY"
+                            : "MP4 STREAM"}
                     {currentPlaybackInfo.width && currentPlaybackInfo.height
                       ? ` · ${currentPlaybackInfo.width}×${currentPlaybackInfo.height}`
                       : ""}
@@ -879,11 +1037,22 @@ export function Workbench({
                     }}
                     onPause={() => setIsPlaying(false)}
                     onTimeUpdate={(e) => {
+                      if (scrubbingBar) return;
                       const raw = e.currentTarget.currentTime;
                       const abs = effectiveDirectPlay ? raw : streamOffsetSec + raw;
-                      setCurrentTimeSec(Math.min(durationSec || abs, abs));
+                      const clamped = Math.max(0, Math.min(durationSec || abs, abs));
+                      syncPlayheadDom(clamped);
+                      if (!isPlaying) {
+                        setCurrentTimeSec(clamped);
+                      }
                     }}
                     onError={() => {
+                      if (effectiveHevcCopy && !hevcFallbackTriedRef.current) {
+                        hevcFallbackTriedRef.current = true;
+                        pushToast("当前浏览器不支持 HEVC 10-bit 直封装硬解，已自动切换为 H.264 转码流", "info", 2800);
+                        restartStreamAtCurrentTime(true, selectedAudioTrack);
+                        return;
+                      }
                       setIsBuffering(false);
                       setVideoError("当前媒体流暂不可播（可能编码器不兼容），可点击下方「强制转码」重试，或使用右侧双帧截图精修。");
                     }}
@@ -956,10 +1125,11 @@ export function Workbench({
                   </div>
                 )}
 
-                {/* Top-left Playhead Timecode HUD */}
-                <div className="absolute top-3 left-3 z-10 px-2.5 py-1 rounded-[7px] bg-black/70 border border-white/15 font-mono-tech text-[11.5px] text-white backdrop-blur-sm pointer-events-none tabular-nums">
-                  {formatTimecode(currentTimeSec)}
-                  <span className="text-slate-400"> / {formatTimecode(durationSec)}</span>
+                {/* Top-left Playhead Timecode HUD (60 FPS ref-driven) */}
+                <div className="absolute top-3 left-3 z-10 px-2.5 py-1 rounded-[7px] bg-black/75 border border-white/15 font-mono-tech text-[11.5px] text-white backdrop-blur-sm pointer-events-none tabular-nums flex items-center gap-1.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#ff4d6d] shadow-[0_0_6px_#ff4d6d]" />
+                  <span ref={hudTimeRef}>{formatTimecode(currentTimeSec)}</span>
+                  <span className="text-slate-400">/ {formatTimecode(durationSec)}</span>
                 </div>
 
                 {/* Test-skip armed badge */}
@@ -985,7 +1155,7 @@ export function Workbench({
                         1600
                       );
                     }}
-                    className="tn-skip-pill absolute bottom-4 right-4 z-20 inline-flex items-center gap-2 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold shadow-2xl cursor-pointer transition-transform hover:scale-105"
+                    className="tn-skip-pill absolute bottom-7 right-4 z-20 inline-flex items-center gap-2 px-3.5 py-2 rounded-[10px] text-[12.5px] font-semibold shadow-2xl cursor-pointer transition-transform hover:scale-105"
                     style={{
                       backgroundColor: "rgba(10, 14, 22, 0.88)",
                       border: `1.5px solid ${SEGMENT_KIND_TOKENS[activePlayheadSegment.kind]?.color ?? "var(--accent)"}`,
@@ -1006,6 +1176,73 @@ export function Workbench({
                     <SkipForward className="w-3.5 h-3.5" style={{ color: "var(--accent-text)" }} />
                   </button>
                 )}
+
+                {/* Dedicated Interactive Video Bottom Scrubber Progress Bar (with segment markers + 60 FPS playhead) */}
+                {durationSec > 0 && (
+                  <div
+                    ref={scrubberRef}
+                    onClick={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      startScrub("video", e);
+                    }}
+                    onPointerMove={(e) => moveScrub("video", e)}
+                    onPointerUp={(e) => endScrub("video", e)}
+                    onPointerCancel={(e) => endScrub("video", e)}
+                    onPointerLeave={() => {
+                      if (scrubbingBar !== "video") setHoverTime(null);
+                    }}
+                    className="absolute inset-x-0 bottom-0 z-20 px-3 pt-4 pb-2 bg-gradient-to-t from-black/85 via-black/40 to-transparent cursor-pointer select-none touch-none group/scrub"
+                    title="点击或按住拖动进度条定位播放"
+                  >
+                    {hoverTime?.source === "video" && (
+                      <div
+                        className="absolute bottom-7 -translate-x-1/2 px-2 py-0.5 rounded-[5px] bg-black/90 border border-white/20 font-mono-tech text-[10.5px] text-white pointer-events-none tabular-nums shadow-lg whitespace-nowrap"
+                        style={{ left: `${Math.max(4, Math.min(96, hoverTime.pct))}%` }}
+                      >
+                        {formatTimecode(hoverTime.sec)}
+                      </div>
+                    )}
+                    <div className="relative h-[6px] group-hover/scrub:h-[8px] transition-all rounded-full bg-white/20 overflow-visible">
+                      {/* Buffered bar */}
+                      <div
+                        ref={videoBufferedRef}
+                        className="absolute inset-y-0 left-0 rounded-full bg-white/25 pointer-events-none"
+                        style={{ width: "0%" }}
+                      />
+                      {/* Segment range highlights inside video progress bar */}
+                      {timelineSegments.map((s) => {
+                        const left = (s.startSeconds / durationSec) * 100;
+                        const width = Math.max(0.6, ((s.endSeconds - s.startSeconds) / durationSec) * 100);
+                        const meta = SEGMENT_KIND_TOKENS[s.kind] ?? SEGMENT_KIND_TOKENS.Intro;
+                        return (
+                          <div
+                            key={`vbar-${s.segmentId}`}
+                            className="absolute inset-y-0 rounded-full opacity-75 pointer-events-none"
+                            style={{ left: `${left}%`, width: `${width}%`, backgroundColor: meta.color }}
+                          />
+                        );
+                      })}
+                      {/* Played fill (60 FPS ref-driven) */}
+                      <div
+                        ref={videoProgressFillRef}
+                        className="absolute inset-y-0 left-0 rounded-full pointer-events-none"
+                        style={{
+                          width: `${Math.max(0, Math.min(100, (currentTimeSec / durationSec) * 100))}%`,
+                          backgroundColor: "#ff4d6d"
+                        }}
+                      />
+                      {/* Playhead circular knob (60 FPS ref-driven) */}
+                      <div
+                        ref={videoProgressKnobRef}
+                        className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-[#ff4d6d] border-2 border-white shadow-[0_0_10px_rgba(255,77,109,0.95)] pointer-events-none transition-transform group-hover/scrub:scale-125"
+                        style={{
+                          left: `${Math.max(0, Math.min(100, (currentTimeSec / durationSec) * 100))}%`
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Transport & Live Marking Action Strip */}
@@ -1024,7 +1261,7 @@ export function Workbench({
                   </button>
                   <button
                     type="button"
-                    onClick={() => seekTo(Math.max(0, currentTimeSec - 5))}
+                    onClick={() => seekTo(Math.max(0, currentTimeRef.current - 5))}
                     className="btn-nudge font-mono-tech"
                     title="后退 5 秒"
                   >
@@ -1032,7 +1269,7 @@ export function Workbench({
                   </button>
                   <button
                     type="button"
-                    onClick={() => seekTo(Math.min(durationSec, currentTimeSec + 5))}
+                    onClick={() => seekTo(Math.min(durationSec, currentTimeRef.current + 5))}
                     className="btn-nudge font-mono-tech"
                     title="前进 5 秒"
                   >
@@ -1233,12 +1470,30 @@ export function Workbench({
 
                 <div
                   ref={rulerRef}
-                  onClick={handleRulerClick}
+                  onPointerDown={(e) => startScrub("ruler", e)}
+                  onPointerMove={(e) => moveScrub("ruler", e)}
+                  onPointerUp={(e) => endScrub("ruler", e)}
+                  onPointerCancel={(e) => endScrub("ruler", e)}
+                  onPointerLeave={() => {
+                    if (scrubbingBar !== "ruler") setHoverTime(null);
+                  }}
                   className="relative h-[68px] rounded-[11px] border border-white/12 overflow-visible cursor-pointer select-none touch-none"
                   style={{ backgroundColor: "var(--tn-workbench-track)" }}
                 >
                   {/* Inner clipped layer */}
                   <div className="absolute inset-0 rounded-[11px] overflow-hidden">
+                    {/* Played region tint */}
+                    {durationSec > 0 && (
+                      <div
+                        ref={rulerPlayedFillRef}
+                        aria-hidden="true"
+                        className="absolute inset-y-0 left-0 pointer-events-none"
+                        style={{
+                          width: `${Math.max(0, Math.min(100, (currentTimeSec / durationSec) * 100))}%`,
+                          background: "linear-gradient(90deg, rgba(255,77,109,0.06), rgba(255,77,109,0.16))"
+                        }}
+                      />
+                    )}
                     {RULER_TICKS.map((pct) => (
                       <div
                         key={pct}
@@ -1261,6 +1516,7 @@ export function Workbench({
                         <button
                           key={s.segmentId}
                           type="button"
+                          onPointerDown={(ev) => ev.stopPropagation()}
                           onClick={(ev) => {
                             ev.stopPropagation();
                             selectKind(s.kind);
@@ -1292,20 +1548,58 @@ export function Workbench({
                         }}
                       />
                     )}
+                  </div>
 
-                    {/* Live Video Playhead Indicator */}
-                    {durationSec > 0 && (
-                      <div
-                        aria-hidden="true"
-                        className="absolute top-0 bottom-0 w-[2px] z-10 pointer-events-none"
+                  {/* Hover crosshair + timecode preview */}
+                  {hoverTime?.source === "ruler" && (
+                    <div
+                      aria-hidden="true"
+                      className="absolute top-0 bottom-0 w-px bg-white/40 z-25 pointer-events-none"
+                      style={{ left: `${hoverTime.pct}%` }}
+                    >
+                      <span className="absolute -top-6 -translate-x-1/2 px-1.5 py-0.5 rounded-[4px] bg-black/90 border border-white/20 font-mono-tech text-[10px] text-slate-200 tabular-nums whitespace-nowrap">
+                        {formatTimecode(hoverTime.sec)}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* High-Visibility Live Video Playhead Indicator (z-30, ABOVE IN/OUT handles, 60 FPS ref-driven) */}
+                  {durationSec > 0 && (
+                    <div
+                      ref={rulerPlayheadRef}
+                      aria-hidden="true"
+                      className="absolute -top-2 -bottom-1 w-[2.5px] -ml-[1.25px] z-30 pointer-events-none flex flex-col items-center"
+                      style={{
+                        left: `${Math.max(0, Math.min(100, (currentTimeSec / durationSec) * 100))}%`
+                      }}
+                    >
+                      {/* Inverted triangle needle cap */}
+                      <span
+                        className="w-0 h-0 -mt-0.5 shrink-0"
                         style={{
-                          left: `${Math.max(0, Math.min(100, (currentTimeSec / durationSec) * 100))}%`,
-                          backgroundColor: "#ffffff",
-                          boxShadow: "0 0 8px rgba(255,255,255,0.85)"
+                          borderLeft: "6px solid transparent",
+                          borderRight: "6px solid transparent",
+                          borderTop: "8px solid #ff4d6d",
+                          filter: "drop-shadow(0 0 4px rgba(255,77,109,0.95))"
                         }}
                       />
-                    )}
-                  </div>
+                      {/* Bright laser playhead line */}
+                      <span
+                        className="w-[2.5px] flex-1 rounded-full"
+                        style={{
+                          backgroundColor: "#ff4d6d",
+                          boxShadow: "0 0 10px rgba(255,77,109,0.95)"
+                        }}
+                      />
+                      {/* Compact bottom playhead time pill */}
+                      <span
+                        ref={rulerPlayheadLabelRef}
+                        className="px-1.5 py-0.5 mt-0.5 rounded-[4px] bg-[#ff4d6d] text-white font-mono-tech text-[9.5px] font-bold tabular-nums whitespace-nowrap shadow-md"
+                      >
+                        {formatTimecode(currentTimeSec)}
+                      </span>
+                    </div>
+                  )}
 
                   {/* Draggable Cut-In Handle */}
                   {durationSec > 0 && previewStart !== null && (
@@ -1382,7 +1676,7 @@ export function Workbench({
                   )}
                 </div>
 
-                <div className="flex justify-between font-mono-tech text-[10.5px] text-slate-400 mt-1.5 tabular-nums">
+                <div className="flex justify-between font-mono-tech text-[10.5px] text-slate-400 mt-5 tabular-nums">
                   <span>00:00.000</span>
                   <span>{formatTimecode(durationSec * 0.25)}</span>
                   <span>{formatTimecode(durationSec * 0.5)}</span>
@@ -1580,7 +1874,12 @@ export function Workbench({
                         style={{ backgroundColor: "var(--tn-workbench-track)" }}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[13px] font-medium text-white truncate">{p.name}</span>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-[13px] font-medium text-white truncate">{p.name}</span>
+                            <span className="font-mono-tech text-[9.5px] px-1.5 py-0.5 rounded-[4px] bg-white/8 text-slate-300 shrink-0">
+                              {p.overrideGlobalPolicy ? "独立覆写" : "继承全局"}
+                            </span>
+                          </div>
                           <ProviderBadge pluginId={p.pluginId} />
                         </div>
                         <div className="mt-2 space-y-1">

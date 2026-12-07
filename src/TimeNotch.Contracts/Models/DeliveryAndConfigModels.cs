@@ -69,6 +69,14 @@ public sealed record ScanScopeRequest
 
 public sealed record ConnectorDeliveryPolicy
 {
+    /// <summary>
+    /// When false, shared delivery fields (EnabledKinds, offsets, OutroTailBufferSeconds, MinDurationSeconds,
+    /// FirstEpisodeIntroMode, OverwriteManualTargetEdits) inherit from the global delivery policy while keeping
+    /// connector-specific fields (SiloCreditsMode, EdlActionCode). When true, this connector overrides them.
+    /// Null preserves backward compatibility for legacy persisted configs (auto-detected from non-default values).
+    /// </summary>
+    public bool? OverrideGlobalPolicy { get; init; }
+
     public HashSet<SegmentKind> EnabledKinds { get; init; } =
     [
         SegmentKind.Intro,

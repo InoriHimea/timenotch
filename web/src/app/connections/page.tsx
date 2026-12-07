@@ -82,6 +82,7 @@ interface Mount {
 }
 
 interface Policy {
+  overrideGlobalPolicy?: boolean;
   enabledKinds: SegmentKind[];
   startOffsetSeconds: number;
   endOffsetSeconds: number;
@@ -130,6 +131,7 @@ const FALLBACK_CONNECTOR_TYPES: PluginConnectorOption[] = [
 const ALL_KINDS: SegmentKind[] = ["Intro", "Credits", "Recap", "Preview", "Commercial"];
 
 const defaultPolicy = (pluginId: string): Policy => ({
+  overrideGlobalPolicy: false,
   enabledKinds: ["Intro", "Credits", "Recap", "Preview"],
   startOffsetSeconds: 0,
   endOffsetSeconds: 0,
@@ -141,6 +143,18 @@ const defaultPolicy = (pluginId: string): Policy => ({
   siloCreditsMode: pluginId === "connector.silo" ? "RemapToRecapPureSkip" : "NativeCredits",
   edlActionCode: 2
 });
+
+function resolveEffectivePolicy(connPolicy: Policy, globalPolicy: Policy): Policy {
+  if (connPolicy.overrideGlobalPolicy) {
+    return connPolicy;
+  }
+  return {
+    ...globalPolicy,
+    overrideGlobalPolicy: false,
+    siloCreditsMode: connPolicy.siloCreditsMode,
+    edlActionCode: connPolicy.edlActionCode
+  };
+}
 
 function cleanOffsetMap(map?: Partial<Record<SegmentKind, number>>): Partial<Record<SegmentKind, number>> {
   const out: Partial<Record<SegmentKind, number>> = {};
@@ -172,6 +186,10 @@ export default function ConnectionsPage() {
   const [activeTab, setActiveTab] = useState<ConnectionsTab>("all");
   const [mounts, setMounts] = useState<Mount[]>([]);
   const [connectors, setConnectors] = useState<Connector[]>([]);
+  const [globalPolicy, setGlobalPolicy] = useState<Policy>(defaultPolicy("global"));
+  const [globalPolicyDraft, setGlobalPolicyDraft] = useState<Policy>(defaultPolicy("global"));
+  const [globalPolicyOpen, setGlobalPolicyOpen] = useState(false);
+  const [savingGlobalPolicy, setSavingGlobalPolicy] = useState(false);
   const [notifications, setNotifications] = useState<NotificationChannelDto[]>([]);
   const [webhookQueue, setWebhookQueue] = useState<WebhookQueueResponse | null>(null);
   const [ingestStatus, setIngestStatus] = useState<IngestStatusSnapshotDto | null>(null);
@@ -194,19 +212,30 @@ export default function ConnectionsPage() {
 
   const load = useCallback(async () => {
     try {
-      const [m, c, p, n, wq, ing] = await Promise.all([
+      const [m, c, p, n, wq, ing, gp] = await Promise.all([
         apiFetch<Mount[]>("/mounts"),
         apiFetch<Connector[]>("/connectors"),
         apiFetch<{ connectors?: PluginConnectorOption[] }>("/plugins").catch(() => ({ connectors: undefined })),
         apiFetch<NotificationChannelDto[]>("/notifications").catch(() => []),
         apiFetch<WebhookQueueResponse>("/webhooks/queue").catch(() => null),
-        apiFetch<IngestStatusSnapshotDto>("/ingest/status").catch(() => null)
+        apiFetch<IngestStatusSnapshotDto>("/ingest/status").catch(() => null),
+        apiFetch<Policy>("/delivery-policy/global").catch(() => null)
       ]);
       setMounts(m);
       setConnectors(c);
       setNotifications(n);
       setWebhookQueue(wq);
       setIngestStatus(ing);
+      if (gp) {
+        const normGp: Policy = {
+          ...defaultPolicy("global"),
+          ...gp,
+          perKindStartOffset: gp.perKindStartOffset ?? {},
+          perKindEndOffset: gp.perKindEndOffset ?? {}
+        };
+        setGlobalPolicy(normGp);
+        setGlobalPolicyDraft(normGp);
+      }
       if (p.connectors && p.connectors.length > 0) {
         setConnectorTypes(p.connectors);
       }
@@ -333,6 +362,39 @@ export default function ConnectionsPage() {
       pushToast(errText, "error");
     } finally {
       setTogglingId(null);
+    }
+  }
+
+  async function saveGlobalPolicy(reprojectAll: boolean) {
+    setSavingGlobalPolicy(true);
+    try {
+      const cleaned: Policy = {
+        ...globalPolicyDraft,
+        perKindStartOffset: cleanOffsetMap(globalPolicyDraft.perKindStartOffset),
+        perKindEndOffset: cleanOffsetMap(globalPolicyDraft.perKindEndOffset)
+      };
+      const res = await apiFetch<{ policy: Policy; job?: BackgroundJobSnapshot | null }>("/delivery-policy/global", {
+        method: "PUT",
+        body: JSON.stringify({ policy: cleaned, reprojectAll })
+      });
+      if (res.job) {
+        notifyJobStarted(res.job);
+      }
+      setMsg({
+        tone: "ok",
+        text: reprojectAll
+          ? "全局默认下发策略已保存，并已入队全库重投射任务。"
+          : "全局默认下发策略已保存（未开启独立覆写的连接器将自动继承）。"
+      });
+      pushToast(reprojectAll ? "全局策略已保存，正在全库重投射" : "全局默认下发策略已保存", "ok");
+      setGlobalPolicyOpen(false);
+      await load();
+    } catch (e) {
+      const errText = e instanceof Error ? e.message : "保存全局策略失败";
+      setMsg({ tone: "error", text: errText });
+      pushToast(errText, "error");
+    } finally {
+      setSavingGlobalPolicy(false);
     }
   }
 
@@ -1024,6 +1086,235 @@ export default function ConnectionsPage() {
               </div>
             </div>
 
+            {/* Global Default Delivery Policy Card (Intro/Outro Offsets, Tail Buffer, First Episode Rule) */}
+            <div className="card cw-card flex flex-col gap-3.5" style={{ borderColor: globalPolicyOpen ? "var(--line-strong)" : undefined }}>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <Eyebrow>GLOBAL DELIVERY POLICY · 全局默认下发策略（Intro / Outro Offset）</Eyebrow>
+                  <div className="text-[13px] mt-1" style={{ color: "var(--ink-2)" }}>
+                    所有播放器默认继承此全局偏移与片尾护栏；仅在单个连接器开启「独立覆写」时采用该播放器自己的配置。
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGlobalPolicyOpen((v) => !v)}
+                  className="btn btn--secondary btn-ghost py-1.5 px-3 text-[12.5px] shrink-0"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  {globalPolicyOpen ? "收起全局配置" : "编辑全局偏移与策略"}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 font-mono-tech text-[11px]">
+                {globalPolicy.enabledKinds.map((k) => (
+                  <KindChip key={`gp-${k}`} kind={k} size="xs" active />
+                ))}
+                <Tooltip content={`全局默认偏移：开始 ${globalPolicy.startOffsetSeconds >= 0 ? "+" : ""}${globalPolicy.startOffsetSeconds}s / 结束 ${globalPolicy.endOffsetSeconds >= 0 ? "+" : ""}${globalPolicy.endOffsetSeconds}s`}>
+                  <span className="chip-accent tabular-nums cursor-help">
+                    GLOBAL OFFSET {globalPolicy.startOffsetSeconds >= 0 ? "+" : ""}
+                    {globalPolicy.startOffsetSeconds}s / {globalPolicy.endOffsetSeconds >= 0 ? "+" : ""}
+                    {globalPolicy.endOffsetSeconds}s
+                  </span>
+                </Tooltip>
+                <Tooltip content={`全局片尾护栏：触底时截止于总时长 − ${globalPolicy.outroTailBufferSeconds}s`}>
+                  <span className="chip-accent tabular-nums cursor-help">
+                    TAIL −{globalPolicy.outroTailBufferSeconds}s
+                  </span>
+                </Tooltip>
+                {globalPolicy.firstEpisodeIntroMode !== "Normal" && (
+                  <span className="chip-accent">EP1 {formatEnumLabel(globalPolicy.firstEpisodeIntroMode)}</span>
+                )}
+                {ALL_KINDS.map((k) => {
+                  const ks = globalPolicy.perKindStartOffset?.[k] ?? 0;
+                  const ke = globalPolicy.perKindEndOffset?.[k] ?? 0;
+                  if (Math.abs(ks) < 1e-6 && Math.abs(ke) < 1e-6) return null;
+                  return (
+                    <span key={`gpk-${k}`} className="chip-accent chip-accent-active tabular-nums">
+                      {k} {ks >= 0 ? "+" : ""}
+                      {ks}s/{ke >= 0 ? "+" : ""}
+                      {ke}s
+                    </span>
+                  );
+                })}
+              </div>
+
+              {globalPolicyOpen && (
+                <div className="grid md:grid-cols-2 gap-4 pt-3" style={{ borderTop: "1px solid var(--line)" }}>
+                  <div className="md:col-span-2">
+                    <Eyebrow>默认下发片段类型</Eyebrow>
+                    <div className="flex flex-wrap gap-2 mt-2">
+                      {ALL_KINDS.map((k) => {
+                        const on = globalPolicyDraft.enabledKinds.includes(k);
+                        return (
+                          <button
+                            key={`gp-kind-${k}`}
+                            type="button"
+                            className="cursor-pointer"
+                            onClick={() =>
+                              setGlobalPolicyDraft({
+                                ...globalPolicyDraft,
+                                enabledKinds: on
+                                  ? globalPolicyDraft.enabledKinds.filter((x) => x !== k)
+                                  : [...globalPolicyDraft.enabledKinds, k]
+                              })
+                            }
+                          >
+                            <KindChip kind={k} active={on} showCheck />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <Field label="全局开始偏移（秒）" hint="正数 = 晚一点开始跳过；叠加到全部片段">
+                    <input
+                      type="number"
+                      step="0.1"
+                      className="input-cw font-mono-tech"
+                      value={globalPolicyDraft.startOffsetSeconds}
+                      onChange={(e) =>
+                        setGlobalPolicyDraft({
+                          ...globalPolicyDraft,
+                          startOffsetSeconds: Number(e.target.value) || 0
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field label="全局结束偏移（秒）" hint="负数 = 提前结束跳过，保留衔接画面">
+                    <input
+                      type="number"
+                      step="0.1"
+                      className="input-cw font-mono-tech"
+                      value={globalPolicyDraft.endOffsetSeconds}
+                      onChange={(e) =>
+                        setGlobalPolicyDraft({
+                          ...globalPolicyDraft,
+                          endOffsetSeconds: Number(e.target.value) || 0
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field label="片尾护栏 Outro Tail Buffer（秒）" hint="片尾 / 预告触底时截止于 总时长 − N 秒">
+                    <input
+                      type="number"
+                      step="0.5"
+                      className="input-cw font-mono-tech"
+                      value={globalPolicyDraft.outroTailBufferSeconds}
+                      onChange={(e) =>
+                        setGlobalPolicyDraft({
+                          ...globalPolicyDraft,
+                          outroTailBufferSeconds: Number(e.target.value) || 0
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field label="最短片段（秒）" hint="应用偏移后短于此值的片段不下发">
+                    <input
+                      type="number"
+                      step="0.5"
+                      className="input-cw font-mono-tech"
+                      value={globalPolicyDraft.minDurationSeconds}
+                      onChange={(e) =>
+                        setGlobalPolicyDraft({
+                          ...globalPolicyDraft,
+                          minDurationSeconds: Number(e.target.value) || 0
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field label="第一集片头策略">
+                    <select
+                      className="input-cw"
+                      value={globalPolicyDraft.firstEpisodeIntroMode}
+                      onChange={(e) =>
+                        setGlobalPolicyDraft({
+                          ...globalPolicyDraft,
+                          firstEpisodeIntroMode: e.target.value as FirstEpisodeIntroMode
+                        })
+                      }
+                    >
+                      <option value="Normal">正常跳过</option>
+                      <option value="SuppressSkip">第一集不下发片头</option>
+                      <option value="MarkerOnly">仅标记（EDL 强制动作码 2）</option>
+                    </select>
+                  </Field>
+
+                  <div className="md:col-span-2 pt-2" style={{ borderTop: "1px solid var(--line)" }}>
+                    <Eyebrow>分类型独立偏移（Intro / Outro Start &amp; End Offset，叠加在全局偏移之上）</Eyebrow>
+                    <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2.5 mt-2.5">
+                      {ALL_KINDS.map((k) => (
+                        <div key={`gpk-in-${k}`} className="cw-card-subtle p-2.5 flex flex-col gap-1.5">
+                          <KindChip kind={k} size="xs" active />
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <input
+                              type="number"
+                              step="0.1"
+                              aria-label={`全局 ${k} 开始偏移`}
+                              placeholder="起 0"
+                              className="input-cw font-mono-tech text-[12px] px-2 py-1.5"
+                              value={globalPolicyDraft.perKindStartOffset?.[k] ?? ""}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                const nextMap = { ...(globalPolicyDraft.perKindStartOffset ?? {}) };
+                                if (raw === "") delete nextMap[k];
+                                else nextMap[k] = Number(raw) || 0;
+                                setGlobalPolicyDraft({ ...globalPolicyDraft, perKindStartOffset: nextMap });
+                              }}
+                            />
+                            <input
+                              type="number"
+                              step="0.1"
+                              aria-label={`全局 ${k} 结束偏移`}
+                              placeholder="止 0"
+                              className="input-cw font-mono-tech text-[12px] px-2 py-1.5"
+                              value={globalPolicyDraft.perKindEndOffset?.[k] ?? ""}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                const nextMap = { ...(globalPolicyDraft.perKindEndOffset ?? {}) };
+                                if (raw === "") delete nextMap[k];
+                                else nextMap[k] = Number(raw) || 0;
+                                setGlobalPolicyDraft({ ...globalPolicyDraft, perKindEndOffset: nextMap });
+                              }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="md:col-span-2 flex flex-wrap gap-2.5 pt-2">
+                    <button
+                      type="button"
+                      disabled={savingGlobalPolicy}
+                      onClick={() => void saveGlobalPolicy(false)}
+                      className="btn btn--primary btn-primary"
+                    >
+                      保存全局策略
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingGlobalPolicy}
+                      onClick={() => void saveGlobalPolicy(true)}
+                      className="btn btn--secondary btn-ghost"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      保存并全库重投射
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGlobalPolicyDraft(globalPolicy);
+                        setGlobalPolicyOpen(false);
+                      }}
+                      className="btn btn--secondary btn-ghost"
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
             {connectors.length === 0 && !connDraft && (
               <EmptyState
                 title="还没有播放器连接器"
@@ -1045,6 +1336,8 @@ export default function ConnectionsPage() {
                           : "var(--accent)";
                 const connKey = c.connectorId ?? c.name;
                 const menuOpen = openOverflowId === connKey;
+                const effPolicy = resolveEffectivePolicy(c.policy, globalPolicy);
+                const isOverride = Boolean(c.policy.overrideGlobalPolicy);
                 return (
                   <div
                     key={connKey}
@@ -1063,6 +1356,13 @@ export default function ConnectionsPage() {
                           <StatusBadge tone={c.enabled ? "online" : "muted"}>
                             {c.enabled ? "ONLINE" : "DISABLED"}
                           </StatusBadge>
+                          <span
+                            className={`chip-accent text-[10.5px] font-mono-tech ${
+                              isOverride ? "chip-accent-active" : ""
+                            }`}
+                          >
+                            {isOverride ? "独立覆写" : "继承全局"}
+                          </span>
                         </div>
                         <div className="font-display text-[18px] mt-1.5 truncate" style={{ color: "var(--ink)" }}>
                           {c.name}
@@ -1084,40 +1384,40 @@ export default function ConnectionsPage() {
                       </div>
                     </div>
 
-                    {/* Compact Monospace Policy Chips with Tooltips */}
+                    {/* Compact Monospace Policy Chips with Tooltips (showing effective resolved values) */}
                     <div className="flex flex-wrap items-center gap-1.5 font-mono-tech text-[11px]">
-                      {c.policy.enabledKinds.map((k) => (
+                      {effPolicy.enabledKinds.map((k) => (
                         <KindChip key={k} kind={k} size="xs" active />
                       ))}
-                      <Tooltip content={`全局偏移：开始 ${c.policy.startOffsetSeconds >= 0 ? "+" : ""}${c.policy.startOffsetSeconds}s / 结束 ${c.policy.endOffsetSeconds >= 0 ? "+" : ""}${c.policy.endOffsetSeconds}s`}>
+                      <Tooltip content={`${isOverride ? "播放器独立偏移" : "继承全局偏移"}：开始 ${effPolicy.startOffsetSeconds >= 0 ? "+" : ""}${effPolicy.startOffsetSeconds}s / 结束 ${effPolicy.endOffsetSeconds >= 0 ? "+" : ""}${effPolicy.endOffsetSeconds}s`}>
                         <span className="chip-accent tabular-nums cursor-help">
-                          OFFSET {c.policy.startOffsetSeconds >= 0 ? "+" : ""}
-                          {c.policy.startOffsetSeconds}s / {c.policy.endOffsetSeconds >= 0 ? "+" : ""}
-                          {c.policy.endOffsetSeconds}s
+                          OFFSET {effPolicy.startOffsetSeconds >= 0 ? "+" : ""}
+                          {effPolicy.startOffsetSeconds}s / {effPolicy.endOffsetSeconds >= 0 ? "+" : ""}
+                          {effPolicy.endOffsetSeconds}s
                         </span>
                       </Tooltip>
-                      <Tooltip content={`片尾护栏：片尾/预告触底时截止于总时长 − ${c.policy.outroTailBufferSeconds}s`}>
+                      <Tooltip content={`片尾护栏：片尾/预告触底时截止于总时长 − ${effPolicy.outroTailBufferSeconds}s`}>
                         <span className="chip-accent tabular-nums cursor-help">
-                          TAIL −{c.policy.outroTailBufferSeconds}s
+                          TAIL −{effPolicy.outroTailBufferSeconds}s
                         </span>
                       </Tooltip>
                       {c.pluginId === "connector.silo" && (
                         <Tooltip content="Silo 片尾映射策略（RemapToRecap 避免触发下一集遮罩）">
                           <span className="chip-accent chip-accent-active cursor-help">
-                            {formatEnumLabel(c.policy.siloCreditsMode)}
+                            {formatEnumLabel(effPolicy.siloCreditsMode)}
                           </span>
                         </Tooltip>
                       )}
-                      {c.policy.firstEpisodeIntroMode !== "Normal" && (
+                      {effPolicy.firstEpisodeIntroMode !== "Normal" && (
                         <Tooltip content="第一集片头下发策略">
                           <span className="chip-accent cursor-help">
-                            EP1 {formatEnumLabel(c.policy.firstEpisodeIntroMode)}
+                            EP1 {formatEnumLabel(effPolicy.firstEpisodeIntroMode)}
                           </span>
                         </Tooltip>
                       )}
                       {ALL_KINDS.map((k) => {
-                        const ks = c.policy.perKindStartOffset?.[k] ?? 0;
-                        const ke = c.policy.perKindEndOffset?.[k] ?? 0;
+                        const ks = effPolicy.perKindStartOffset?.[k] ?? 0;
+                        const ke = effPolicy.perKindEndOffset?.[k] ?? 0;
                         if (Math.abs(ks) < 1e-6 && Math.abs(ke) < 1e-6) return null;
                         return (
                           <Tooltip key={`pk-${k}`} content={`${k} 分类型叠加偏移`}>
@@ -1177,16 +1477,17 @@ export default function ConnectionsPage() {
                           </button>
                         </Tooltip>
 
-                        <Tooltip content="编辑连接器与下发策略">
+                        <Tooltip content="编辑连接器与下发偏移策略">
                           <button
                             type="button"
                             aria-label={`编辑 ${c.name} 策略`}
-                            className="btn btn--icon"
+                            className="btn btn--secondary btn-ghost py-1.5 px-2.5 text-[12px] inline-flex items-center gap-1.5"
                             onClick={() =>
                               setConnDraft({
                                 ...c,
                                 policy: {
                                   ...c.policy,
+                                  overrideGlobalPolicy: Boolean(c.policy.overrideGlobalPolicy),
                                   perKindStartOffset: c.policy.perKindStartOffset ?? {},
                                   perKindEndOffset: c.policy.perKindEndOffset ?? {}
                                 },
@@ -1196,6 +1497,7 @@ export default function ConnectionsPage() {
                             }
                           >
                             <SlidersHorizontal className="w-3.5 h-3.5" />
+                            <span>策略</span>
                           </button>
                         </Tooltip>
                       </div>
@@ -1319,155 +1621,195 @@ export default function ConnectionsPage() {
                   </Field>
                 )}
 
-                <div className="md:col-span-2 pt-3" style={{ borderTop: "1px solid var(--line)" }}>
-                  <Eyebrow>DELIVERY POLICY · 下发策略</Eyebrow>
-                  <div className="flex flex-wrap gap-2 mt-2.5">
-                    {ALL_KINDS.map((k) => {
-                      const on = connDraft.policy.enabledKinds.includes(k);
-                      return (
-                        <button
-                          key={k}
-                          type="button"
-                          className="cursor-pointer"
-                          onClick={() =>
-                            setConnDraft({
-                              ...connDraft,
-                              policy: {
-                                ...connDraft.policy,
-                                enabledKinds: on
-                                  ? connDraft.policy.enabledKinds.filter((x) => x !== k)
-                                  : [...connDraft.policy.enabledKinds, k]
-                              }
-                            })
-                          }
-                        >
-                          <KindChip kind={k} active={on} showCheck />
-                        </button>
-                      );
-                    })}
+                <div className="md:col-span-2 pt-3 flex flex-col gap-3" style={{ borderTop: "1px solid var(--line)" }}>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <Eyebrow>DELIVERY POLICY · 下发偏移与护栏策略</Eyebrow>
+                    <Toggle
+                      checked={Boolean(connDraft.policy.overrideGlobalPolicy)}
+                      onChange={(v) => {
+                        if (v && !connDraft.policy.overrideGlobalPolicy) {
+                          setConnDraft({
+                            ...connDraft,
+                            policy: {
+                              ...globalPolicy,
+                              overrideGlobalPolicy: true,
+                              siloCreditsMode: connDraft.policy.siloCreditsMode,
+                              edlActionCode: connDraft.policy.edlActionCode,
+                              perKindStartOffset: { ...(globalPolicy.perKindStartOffset ?? {}) },
+                              perKindEndOffset: { ...(globalPolicy.perKindEndOffset ?? {}) }
+                            }
+                          });
+                        } else {
+                          setConnDraft({
+                            ...connDraft,
+                            policy: { ...connDraft.policy, overrideGlobalPolicy: v }
+                          });
+                        }
+                      }}
+                      label="开启本播放器独立覆写"
+                    />
                   </div>
+
+                  {!connDraft.policy.overrideGlobalPolicy ? (
+                    <Notice tone="info">
+                      当前自动继承<strong>全局默认下发策略</strong>（偏移{" "}
+                      {globalPolicy.startOffsetSeconds >= 0 ? "+" : ""}
+                      {globalPolicy.startOffsetSeconds}s / {globalPolicy.endOffsetSeconds >= 0 ? "+" : ""}
+                      {globalPolicy.endOffsetSeconds}s，片尾护栏 −{globalPolicy.outroTailBufferSeconds}s）。如需为本播放器单独定制偏移或片段类型，请打开上方「开启本播放器独立覆写」。
+                    </Notice>
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      {ALL_KINDS.map((k) => {
+                        const on = connDraft.policy.enabledKinds.includes(k);
+                        return (
+                          <button
+                            key={k}
+                            type="button"
+                            className="cursor-pointer"
+                            onClick={() =>
+                              setConnDraft({
+                                ...connDraft,
+                                policy: {
+                                  ...connDraft.policy,
+                                  enabledKinds: on
+                                    ? connDraft.policy.enabledKinds.filter((x) => x !== k)
+                                    : [...connDraft.policy.enabledKinds, k]
+                                }
+                              })
+                            }
+                          >
+                            <KindChip kind={k} active={on} showCheck />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
-                <Field label="开始偏移（秒）" hint="正数 = 晚一点开始跳过">
-                  <input
-                    type="number"
-                    step="0.1"
-                    className="input-cw font-mono-tech"
-                    value={connDraft.policy.startOffsetSeconds}
-                    onChange={(e) =>
-                      setConnDraft({
-                        ...connDraft,
-                        policy: { ...connDraft.policy, startOffsetSeconds: Number(e.target.value) || 0 }
-                      })
-                    }
-                  />
-                </Field>
-                <Field label="结束偏移（秒）" hint="负数 = 提前结束跳过，保留衔接画面">
-                  <input
-                    type="number"
-                    step="0.1"
-                    className="input-cw font-mono-tech"
-                    value={connDraft.policy.endOffsetSeconds}
-                    onChange={(e) =>
-                      setConnDraft({
-                        ...connDraft,
-                        policy: { ...connDraft.policy, endOffsetSeconds: Number(e.target.value) || 0 }
-                      })
-                    }
-                  />
-                </Field>
-                <Field label="片尾护栏（秒）" hint="片尾 / 预告触底时截止于 总时长 − N 秒">
-                  <input
-                    type="number"
-                    step="0.5"
-                    className="input-cw font-mono-tech"
-                    value={connDraft.policy.outroTailBufferSeconds}
-                    onChange={(e) =>
-                      setConnDraft({
-                        ...connDraft,
-                        policy: { ...connDraft.policy, outroTailBufferSeconds: Number(e.target.value) || 0 }
-                      })
-                    }
-                  />
-                </Field>
-                <Field label="最短片段（秒）">
-                  <input
-                    type="number"
-                    step="0.5"
-                    className="input-cw font-mono-tech"
-                    value={connDraft.policy.minDurationSeconds}
-                    onChange={(e) =>
-                      setConnDraft({
-                        ...connDraft,
-                        policy: { ...connDraft.policy, minDurationSeconds: Number(e.target.value) || 0 }
-                      })
-                    }
-                  />
-                </Field>
-                <Field label="第一集片头">
-                  <select
-                    className="input-cw"
-                    value={connDraft.policy.firstEpisodeIntroMode}
-                    onChange={(e) =>
-                      setConnDraft({
-                        ...connDraft,
-                        policy: { ...connDraft.policy, firstEpisodeIntroMode: e.target.value as FirstEpisodeIntroMode }
-                      })
-                    }
-                  >
-                    <option value="Normal">正常跳过</option>
-                    <option value="SuppressSkip">第一集不下发片头</option>
-                    <option value="MarkerOnly">仅标记（EDL 强制动作码 2）</option>
-                  </select>
-                </Field>
-                <div className="md:col-span-2 pt-3" style={{ borderTop: "1px solid var(--line)" }}>
-                  <Eyebrow>PER-KIND OFFSETS · 分类型独立偏移微调（可选，叠加在全局偏移之上）</Eyebrow>
-                  <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2.5 mt-2.5">
-                    {ALL_KINDS.map((k) => (
-                      <div key={k} className="cw-card-subtle p-2.5 flex flex-col gap-1.5">
-                        <KindChip kind={k} size="xs" active />
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <input
-                            type="number"
-                            step="0.1"
-                            aria-label={`${k} 开始偏移`}
-                            placeholder="起 0"
-                            className="input-cw font-mono-tech text-[12px] px-2 py-1.5"
-                            value={connDraft.policy.perKindStartOffset?.[k] ?? ""}
-                            onChange={(e) => {
-                              const raw = e.target.value;
-                              const nextMap = { ...(connDraft.policy.perKindStartOffset ?? {}) };
-                              if (raw === "") delete nextMap[k];
-                              else nextMap[k] = Number(raw) || 0;
-                              setConnDraft({
-                                ...connDraft,
-                                policy: { ...connDraft.policy, perKindStartOffset: nextMap }
-                              });
-                            }}
-                          />
-                          <input
-                            type="number"
-                            step="0.1"
-                            aria-label={`${k} 结束偏移`}
-                            placeholder="止 0"
-                            className="input-cw font-mono-tech text-[12px] px-2 py-1.5"
-                            value={connDraft.policy.perKindEndOffset?.[k] ?? ""}
-                            onChange={(e) => {
-                              const raw = e.target.value;
-                              const nextMap = { ...(connDraft.policy.perKindEndOffset ?? {}) };
-                              if (raw === "") delete nextMap[k];
-                              else nextMap[k] = Number(raw) || 0;
-                              setConnDraft({
-                                ...connDraft,
-                                policy: { ...connDraft.policy, perKindEndOffset: nextMap }
-                              });
-                            }}
-                          />
-                        </div>
+                {Boolean(connDraft.policy.overrideGlobalPolicy) && (
+                  <>
+                    <Field label="开始偏移（秒）" hint="正数 = 晚一点开始跳过">
+                      <input
+                        type="number"
+                        step="0.1"
+                        className="input-cw font-mono-tech"
+                        value={connDraft.policy.startOffsetSeconds}
+                        onChange={(e) =>
+                          setConnDraft({
+                            ...connDraft,
+                            policy: { ...connDraft.policy, startOffsetSeconds: Number(e.target.value) || 0 }
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field label="结束偏移（秒）" hint="负数 = 提前结束跳过，保留衔接画面">
+                      <input
+                        type="number"
+                        step="0.1"
+                        className="input-cw font-mono-tech"
+                        value={connDraft.policy.endOffsetSeconds}
+                        onChange={(e) =>
+                          setConnDraft({
+                            ...connDraft,
+                            policy: { ...connDraft.policy, endOffsetSeconds: Number(e.target.value) || 0 }
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field label="片尾护栏（秒）" hint="片尾 / 预告触底时截止于 总时长 − N 秒">
+                      <input
+                        type="number"
+                        step="0.5"
+                        className="input-cw font-mono-tech"
+                        value={connDraft.policy.outroTailBufferSeconds}
+                        onChange={(e) =>
+                          setConnDraft({
+                            ...connDraft,
+                            policy: { ...connDraft.policy, outroTailBufferSeconds: Number(e.target.value) || 0 }
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field label="最短片段（秒）">
+                      <input
+                        type="number"
+                        step="0.5"
+                        className="input-cw font-mono-tech"
+                        value={connDraft.policy.minDurationSeconds}
+                        onChange={(e) =>
+                          setConnDraft({
+                            ...connDraft,
+                            policy: { ...connDraft.policy, minDurationSeconds: Number(e.target.value) || 0 }
+                          })
+                        }
+                      />
+                    </Field>
+                    <Field label="第一集片头">
+                      <select
+                        className="input-cw"
+                        value={connDraft.policy.firstEpisodeIntroMode}
+                        onChange={(e) =>
+                          setConnDraft({
+                            ...connDraft,
+                            policy: { ...connDraft.policy, firstEpisodeIntroMode: e.target.value as FirstEpisodeIntroMode }
+                          })
+                        }
+                      >
+                        <option value="Normal">正常跳过</option>
+                        <option value="SuppressSkip">第一集不下发片头</option>
+                        <option value="MarkerOnly">仅标记（EDL 强制动作码 2）</option>
+                      </select>
+                    </Field>
+                    <div className="md:col-span-2 pt-3" style={{ borderTop: "1px solid var(--line)" }}>
+                      <Eyebrow>PER-KIND OFFSETS · 分类型独立偏移微调（可选，叠加在全局偏移之上）</Eyebrow>
+                      <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2.5 mt-2.5">
+                        {ALL_KINDS.map((k) => (
+                          <div key={k} className="cw-card-subtle p-2.5 flex flex-col gap-1.5">
+                            <KindChip kind={k} size="xs" active />
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <input
+                                type="number"
+                                step="0.1"
+                                aria-label={`${k} 开始偏移`}
+                                placeholder="起 0"
+                                className="input-cw font-mono-tech text-[12px] px-2 py-1.5"
+                                value={connDraft.policy.perKindStartOffset?.[k] ?? ""}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  const nextMap = { ...(connDraft.policy.perKindStartOffset ?? {}) };
+                                  if (raw === "") delete nextMap[k];
+                                  else nextMap[k] = Number(raw) || 0;
+                                  setConnDraft({
+                                    ...connDraft,
+                                    policy: { ...connDraft.policy, perKindStartOffset: nextMap }
+                                  });
+                                }}
+                              />
+                              <input
+                                type="number"
+                                step="0.1"
+                                aria-label={`${k} 结束偏移`}
+                                placeholder="止 0"
+                                className="input-cw font-mono-tech text-[12px] px-2 py-1.5"
+                                value={connDraft.policy.perKindEndOffset?.[k] ?? ""}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  const nextMap = { ...(connDraft.policy.perKindEndOffset ?? {}) };
+                                  if (raw === "") delete nextMap[k];
+                                  else nextMap[k] = Number(raw) || 0;
+                                  setConnDraft({
+                                    ...connDraft,
+                                    policy: { ...connDraft.policy, perKindEndOffset: nextMap }
+                                  });
+                                }}
+                              />
+                            </div>
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                  </div>
-                </div>
+                    </div>
+                  </>
+                )}
                 {connDraft.pluginId === "connector.silo" && (
                   <Field label="Silo 片尾处理" hint="映射为 recap：跳过 ED 进入 C 段/预告，不弹下一集遮罩">
                     <select

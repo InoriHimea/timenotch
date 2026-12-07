@@ -56,7 +56,9 @@ public sealed record PlaybackStreamInfo(
     bool HasSubtitles,
     string ContentType,
     IReadOnlyList<PlaybackAudioTrack>? AudioTracks = null,
-    IReadOnlyList<PlaybackSubtitleTrack>? SubtitleTracks = null);
+    IReadOnlyList<PlaybackSubtitleTrack>? SubtitleTracks = null,
+    bool CanRemuxHevcCopy = false,
+    bool CanCopyAudio = false);
 
 public sealed class MediaArtworkAndStreamService
 {
@@ -484,8 +486,11 @@ public sealed class MediaArtworkAndStreamService
         var hasSubtitles = subtitleTracks.Count > 0;
         var videoIsH2648Bit = string.Equals(videoCodec, "h264", StringComparison.OrdinalIgnoreCase) &&
                               (string.IsNullOrWhiteSpace(pixFmt) || pixFmt.Equals("yuv420p", StringComparison.OrdinalIgnoreCase));
+        var videoIsHevc = string.Equals(videoCodec, "hevc", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(videoCodec, "h265", StringComparison.OrdinalIgnoreCase);
 
         var audioBrowserSafe = !hasAudio || audioCodec is "aac" or "mp3" or "opus" or "vorbis" or "flac";
+        var audioMp4CopySafe = !hasAudio || audioCodec is "aac" or "mp3" or "opus";
         var containerBrowserSafe = ext is ".mp4" or ".m4v" or ".webm" or ".mov";
         var videoBrowserSafe = videoIsH2648Bit ||
                                (ext == ".webm" && videoCodec is "vp8" or "vp9" or "av1");
@@ -512,7 +517,9 @@ public sealed class MediaArtworkAndStreamService
             HasSubtitles: hasSubtitles,
             ContentType: contentType,
             AudioTracks: audioTracks,
-            SubtitleTracks: subtitleTracks);
+            SubtitleTracks: subtitleTracks,
+            CanRemuxHevcCopy: videoIsHevc,
+            CanCopyAudio: audioMp4CopySafe);
 
         _probeCache[cacheKey] = info;
         return info;
@@ -525,14 +532,24 @@ public sealed class MediaArtworkAndStreamService
         HttpResponse response,
         CancellationToken ct,
         int? audioOrderIndex = null,
-        bool forceVideoTranscode = false)
+        bool forceVideoTranscode = false,
+        bool allowHevcCopy = false)
     {
         var clampedStart = Math.Max(0, startSeconds);
+        var useH264Copy = !forceVideoTranscode && info.CanRemuxVideoCopy;
+        var useHevcCopy = !forceVideoTranscode && !useH264Copy && allowHevcCopy && info.CanRemuxHevcCopy;
+        var useVideoCopy = useH264Copy || useHevcCopy;
+
         var args = new List<string>
         {
             "-hide_banner",
             "-loglevel", "error"
         };
+
+        if (useVideoCopy)
+        {
+            args.AddRange(["-fflags", "+genpts"]);
+        }
 
         if (clampedStart > 0.05)
         {
@@ -545,26 +562,34 @@ public sealed class MediaArtworkAndStreamService
         args.Add("-map");
         args.Add("0:v:0");
 
+        var selectedAudioIdx = Math.Max(0, audioOrderIndex ?? 0);
         if (info.HasAudio)
         {
-            var audioIdx = Math.Max(0, audioOrderIndex ?? 0);
             args.Add("-map");
-            args.Add($"0:a:{audioIdx}?");
+            args.Add($"0:a:{selectedAudioIdx}?");
         }
 
-        if (!forceVideoTranscode && info.CanRemuxVideoCopy && clampedStart < 0.05)
+        if (useH264Copy)
         {
-            // Zero-CPU lossless video remux from start
+            // Zero-CPU lossless H.264 remux (works on both initial load and fast input-side seek)
             args.AddRange(["-c:v", "copy"]);
+        }
+        else if (useHevcCopy)
+        {
+            // Zero-CPU lossless HEVC 8-bit/10-bit remux with hvc1 tag for native GPU hardware decode in Chrome/Edge/Safari
+            args.AddRange(["-c:v", "copy", "-tag:v", "hvc1"]);
         }
         else
         {
-            // Fast browser-compatible H.264 stream (ensures exact seek accuracy and universal playback)
+            // Fast browser-compatible H.264 fallback transcode with short 1s GOP for rapid first-frame startup
             args.AddRange([
                 "-c:v", "libx264",
                 "-preset", "ultrafast",
                 "-tune", "zerolatency",
-                "-crf", "23",
+                "-crf", "24",
+                "-g", "30",
+                "-keyint_min", "15",
+                "-sc_threshold", "0",
                 "-pix_fmt", "yuv420p",
                 "-vf", "scale='min(1280,iw)':-2"
             ]);
@@ -572,17 +597,35 @@ public sealed class MediaArtworkAndStreamService
 
         if (info.HasAudio)
         {
-            args.AddRange(["-c:a", "aac", "-b:a", "160k", "-ac", "2"]);
+            var selectedTrackCodec = info.AudioTracks?
+                .FirstOrDefault(t => t.AudioIndex == selectedAudioIdx)?.Codec
+                ?? info.AudioCodec;
+            var canCopySelectedAudio = !forceVideoTranscode &&
+                                       selectedTrackCodec is "aac" or "mp3" or "opus";
+            if (canCopySelectedAudio)
+            {
+                args.AddRange(["-c:a", "copy"]);
+            }
+            else
+            {
+                args.AddRange(["-c:a", "aac", "-b:a", "160k", "-ac", "2"]);
+            }
         }
         else
         {
             args.Add("-an");
         }
 
+        if (clampedStart > 0.05)
+        {
+            args.AddRange(["-avoid_negative_ts", "make_zero"]);
+        }
+
         args.AddRange([
             "-sn",
             "-dn",
             "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-frag_duration", "500000",
             "-f", "mp4",
             "pipe:1"
         ]);

@@ -9,6 +9,86 @@ using TimeNotch.Contracts.Spi;
 
 namespace TimeNotch.Core.Delivery;
 
+public static class DeliveryPolicyResolver
+{
+    public const string GlobalPolicySettingKey = "delivery.global_policy";
+
+    private static readonly HashSet<SegmentKind> DefaultEnabledKinds =
+    [
+        SegmentKind.Intro,
+        SegmentKind.Credits,
+        SegmentKind.Recap,
+        SegmentKind.Preview
+    ];
+
+    public static bool IsOverridingGlobal(ConnectorDeliveryPolicy? policy)
+    {
+        if (policy is null)
+        {
+            return false;
+        }
+
+        if (policy.OverrideGlobalPolicy.HasValue)
+        {
+            return policy.OverrideGlobalPolicy.Value;
+        }
+
+        // Legacy persisted connector (before v1.0.4): treat as overriding if the user previously
+        // customized any shared delivery field away from defaults so upgrades never silently change behavior.
+        if (Math.Abs(policy.StartOffsetSeconds) > 1e-6 ||
+            Math.Abs(policy.EndOffsetSeconds) > 1e-6 ||
+            Math.Abs(policy.OutroTailBufferSeconds - 5.0) > 1e-6 ||
+            Math.Abs(policy.MinDurationSeconds - 3.0) > 1e-6 ||
+            policy.FirstEpisodeIntroMode != FirstEpisodeIntroMode.Normal ||
+            policy.OverwriteManualTargetEdits)
+        {
+            return true;
+        }
+
+        if (policy.PerKindStartOffset.Any(kv => Math.Abs(kv.Value) > 1e-6) ||
+            policy.PerKindEndOffset.Any(kv => Math.Abs(kv.Value) > 1e-6))
+        {
+            return true;
+        }
+
+        var kinds = policy.EnabledKinds ?? DefaultEnabledKinds;
+        if (kinds.Count != DefaultEnabledKinds.Count || !kinds.SetEquals(DefaultEnabledKinds))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    public static ConnectorDeliveryPolicy ResolveEffectivePolicy(
+        ConnectorDeliveryPolicy connectorPolicy,
+        ConnectorDeliveryPolicy? globalPolicy)
+    {
+        if (globalPolicy is null || IsOverridingGlobal(connectorPolicy))
+        {
+            return connectorPolicy;
+        }
+
+        // Inherit all shared delivery settings from global policy while preserving connector-specific fields.
+        return globalPolicy with
+        {
+            OverrideGlobalPolicy = false,
+            SiloCreditsMode = connectorPolicy.SiloCreditsMode,
+            EdlActionCode = connectorPolicy.EdlActionCode
+        };
+    }
+
+    public static ConnectorInstanceConfig ApplyEffectivePolicy(
+        ConnectorInstanceConfig connector,
+        ConnectorDeliveryPolicy? globalPolicy)
+    {
+        var effective = ResolveEffectivePolicy(connector.Policy, globalPolicy);
+        return ReferenceEquals(effective, connector.Policy)
+            ? connector
+            : connector with { Policy = effective };
+    }
+}
+
 public sealed class DeliveryPolicyPipeline
 {
     private readonly IReadOnlyList<IDeliveryPolicyRule> _rules;

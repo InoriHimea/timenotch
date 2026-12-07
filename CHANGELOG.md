@@ -2,6 +2,26 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.0.4] - 2026-12-07
+
+Global Default Delivery Policy (with per-connector override), instant 0-CPU video remux/HEVC copy streaming, 60 FPS playhead, drag-to-scrubbing, and high-visibility current-position markers.
+
+### Added
+
+- **Global Default Delivery Policy with Per-Connector Override**:
+  - Added `GET /api/v1/delivery-policy/global` and `PUT /api/v1/delivery-policy/global` (with optional one-click full-library re-projection) and `DeliveryPolicyResolver` (`TimeNotch.Core.Delivery`).
+  - Connectors inherit global shared delivery policy (enabled kinds, global Start/End offsets, per-kind Intro/Credits/Recap/Preview/Commercial offsets, Outro Tail Buffer, MinDuration, First Episode Intro mode) by default while preserving connector-specific fields (`SiloCreditsMode`, `EdlActionCode`). Enabling "开启本播放器独立覆写" overrides them per player; legacy customized connectors auto-migrate safely without silent regression.
+  - Added prominent Global Delivery Policy card + `继承全局` / `独立覆写` badges and labeled `策略` edit button on `/connections`, plus inheritance status in Workbench projection previews.
+- **High-Visibility 60 FPS Playhead & Interactive Video Scrubber**:
+  - Added a dedicated bottom video progress scrubber bar displaying buffered range, colored segment overlays, played fill, glowing playhead knob, and hover timecode tooltip.
+  - Upgraded the `TIMELINE NOTCH RULER` playhead to top-layer `z-30` (above `IN`/`OUT` handles) with a crimson needle cap, vertical laser line, played-region tint, live timecode pill, hover crosshair, and click-and-drag scrubbing.
+
+### Improved
+
+- **Player Fluency & Zero-CPU Remux / HEVC Copy Streaming**:
+  - Upgraded `MediaArtworkAndStreamService.StreamTranscodedMp4Async` to keep `-c:v copy` on seeks for H.264 MKVs (instead of falling back to CPU `libx264` on every seek), support native GPU HEVC 8-bit/10-bit copy (`-c:v copy -tag:v hvc1`) when the browser natively supports `hvc1` fMP4 (with automatic fallback to H.264 transcode on playback error), copy browser-safe audio (`aac`/`mp3`/`opus`) without re-encoding, and add `-avoid_negative_ts make_zero` + short 1s GOP for fast startup.
+  - Replaced 4 FPS `onTimeUpdate` full-tree React re-renders with a 60 FPS `requestAnimationFrame` DOM-ref playhead loop, bound global `keydown` listeners once via ref, and fixed `seekTo` hook dependencies.
+
 ## [1.0.3] - 2026-12-07
 
 Precision & season-consensus accuracy upgrade: stops blind Preview guessing, promotes high-confidence Chromaprint above legacy `.edl` seeds, adds multi-neighbor consensus + EOF snap, and filters uncorroborated drifted seeds / single-source community noise.

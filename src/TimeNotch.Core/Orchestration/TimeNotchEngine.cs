@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 InoriHimea and contributors
 
 using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
 using TimeNotch.Contracts.Models;
 using TimeNotch.Contracts.Spi;
@@ -127,6 +129,41 @@ public sealed class TimeNotchEngine(
     public QuietPeriodDebounceQueue WebhookQueue { get; } = new();
 
     public DeliveryPolicyPipeline PolicyPipeline => new(registry.DeliveryPolicyRules);
+
+    private static readonly JsonSerializerOptions PolicyJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    public async Task<ConnectorDeliveryPolicy> GetGlobalDeliveryPolicyAsync(CancellationToken ct = default)
+    {
+        var raw = await dataStore.Settings.GetKeyValueAsync(DeliveryPolicyResolver.GlobalPolicySettingKey, ct);
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return new ConnectorDeliveryPolicy();
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<ConnectorDeliveryPolicy>(raw, PolicyJsonOptions)
+                   ?? new ConnectorDeliveryPolicy();
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to deserialize global delivery policy; falling back to defaults.");
+            return new ConnectorDeliveryPolicy();
+        }
+    }
+
+    public async Task<ConnectorDeliveryPolicy> SaveGlobalDeliveryPolicyAsync(
+        ConnectorDeliveryPolicy policy,
+        CancellationToken ct = default)
+    {
+        var normalized = policy with { OverrideGlobalPolicy = null };
+        var json = JsonSerializer.Serialize(normalized, PolicyJsonOptions);
+        await dataStore.Settings.SetKeyValueAsync(DeliveryPolicyResolver.GlobalPolicySettingKey, json, ct);
+        return normalized;
+    }
 
     public Task<ScanAndAnalyzeSummary> ScanAndAnalyzeMountAsync(
         string? mountId = null,
@@ -1813,12 +1850,14 @@ public sealed class TimeNotchEngine(
             .Where(c => c.Enabled && (force || c.AutoProjectOnChange))
             .ToList();
 
+        var globalPolicy = await GetGlobalDeliveryPolicyAsync(ct);
         var operations = 0;
         var failed = 0;
         var pipeline = PolicyPipeline;
 
-        foreach (var connConfig in connectors)
+        foreach (var rawConnConfig in connectors)
         {
+            var connConfig = DeliveryPolicyResolver.ApplyEffectivePolicy(rawConnConfig, globalPolicy);
             var connector = registry.SegmentConnectors.FirstOrDefault(
                 c => c.PluginId.Equals(connConfig.PluginId, StringComparison.OrdinalIgnoreCase));
             if (connector is null)

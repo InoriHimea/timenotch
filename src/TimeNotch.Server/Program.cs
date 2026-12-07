@@ -8,6 +8,7 @@ using TimeNotch.Analyzers.BuiltIn.FFmpeg;
 using TimeNotch.Connectors.BuiltIn;
 using TimeNotch.Contracts.Models;
 using TimeNotch.Contracts.Spi;
+using TimeNotch.Core.Delivery;
 using TimeNotch.Core.Orchestration;
 using TimeNotch.Core.PluginHost;
 using TimeNotch.Metadata.Nfo;
@@ -297,7 +298,7 @@ api.MapGet("/system/overview", async (CancellationToken ct) =>
 
     return Results.Ok(new
     {
-        version = "1.0.3",
+        version = "1.0.4",
         license = "GNU AGPL-3.0",
         ffmpegAvailable = ffmpegReady,
         dataStorePlugin = dataStore.DisplayName,
@@ -711,13 +712,19 @@ api.MapGet("/files/{mediaFileId:guid}", async (Guid mediaFileId, CancellationTok
     var candidates = await dataStore.Segments.GetCandidatesForFileAsync(mediaFileId, ct);
     var tombstones = await dataStore.Tombstones.ListTombstonesAsync(mediaFileId, ct);
     var connectors = await dataStore.Settings.ListConnectorsAsync(ct);
+    var globalPolicy = await engine.GetGlobalDeliveryPolicyAsync(ct);
 
-    var policyPreviews = connectors.Select(conn => new
+    var policyPreviews = connectors.Select(conn =>
     {
-        conn.ConnectorId,
-        conn.Name,
-        conn.PluginId,
-        projected = engine.PolicyPipeline.Transform(conn, series, file, segments)
+        var effectiveConn = DeliveryPolicyResolver.ApplyEffectivePolicy(conn, globalPolicy);
+        return new
+        {
+            conn.ConnectorId,
+            conn.Name,
+            conn.PluginId,
+            overrideGlobalPolicy = DeliveryPolicyResolver.IsOverridingGlobal(conn.Policy),
+            projected = engine.PolicyPipeline.Transform(effectiveConn, series, file, segments)
+        };
     });
 
     return Results.Ok(new
@@ -837,6 +844,8 @@ api.MapGet("/files/{mediaFileId:guid}/playback-info", async (Guid mediaFileId, C
         info.FileExists,
         info.DirectPlay,
         info.CanRemuxVideoCopy,
+        info.CanRemuxHevcCopy,
+        info.CanCopyAudio,
         info.DurationSeconds,
         info.Width,
         info.Height,
@@ -856,6 +865,7 @@ api.MapGet("/files/{mediaFileId:guid}/stream", async (
     Guid mediaFileId,
     double? start,
     bool? transcode,
+    bool? hevcCopy,
     int? audioTrack,
     HttpContext httpContext,
     CancellationToken ct) =>
@@ -880,7 +890,8 @@ api.MapGet("/files/{mediaFileId:guid}/stream", async (
         httpContext.Response,
         ct,
         audioOrderIndex: audioTrack,
-        forceVideoTranscode: transcode == true);
+        forceVideoTranscode: transcode == true,
+        allowHevcCopy: hevcCopy == true);
     return Results.Empty;
 });
 
@@ -1040,14 +1051,44 @@ api.MapPost("/mounts/scan", async (ScanTriggerDto? dto, CancellationToken ct) =>
     return Results.Ok(summary);
 });
 
-// --- Target Connectors & Per-Player Policies ---
+// --- Global Delivery Policy & Target Connectors ---
+
+api.MapGet("/delivery-policy/global", async (CancellationToken ct) =>
+{
+    var policy = await engine.GetGlobalDeliveryPolicyAsync(ct);
+    return Results.Ok(policy);
+});
+
+api.MapPut("/delivery-policy/global", async (GlobalDeliveryPolicySaveDto dto, CancellationToken ct) =>
+{
+    var saved = await engine.SaveGlobalDeliveryPolicyAsync(dto.Policy ?? new ConnectorDeliveryPolicy(), ct);
+    BackgroundJobSnapshot? job = null;
+
+    if (dto.ReprojectAll)
+    {
+        job = jobCoordinator.Enqueue(
+            BackgroundJobKind.ProjectAll,
+            "全局下发策略变更 · 全库重投射",
+            async (progress, runCt) =>
+            {
+                var summary = await engine.ProjectScopeAsync(force: true, ct: runCt, onProgress: progress.Report);
+                return new BackgroundJobWorkResult(
+                    $"完成：处理 {summary.FilesProcessed} 集，成功投射 {summary.ProjectedOperations} 次" +
+                    (summary.FailedOperations > 0 ? $"，失败 {summary.FailedOperations} 次。" : "。"),
+                    []);
+            });
+    }
+
+    return Results.Ok(new { policy = saved, job });
+});
 
 api.MapGet("/connectors", async (CancellationToken ct) =>
 {
     var list = await dataStore.Settings.ListConnectorsAsync(ct);
     return Results.Ok(list.Select(c => c with
     {
-        EncryptedAuthSecret = string.IsNullOrWhiteSpace(c.EncryptedAuthSecret) ? null : "***ENCRYPTED***"
+        EncryptedAuthSecret = string.IsNullOrWhiteSpace(c.EncryptedAuthSecret) ? null : "***ENCRYPTED***",
+        Policy = c.Policy with { OverrideGlobalPolicy = DeliveryPolicyResolver.IsOverridingGlobal(c.Policy) }
     }));
 });
 
@@ -1759,6 +1800,10 @@ public sealed record ScanTriggerDto(
     string? PathPrefix = null,
     bool ProjectAfterScan = true,
     bool PreserveManualSegments = true);
+
+public sealed record GlobalDeliveryPolicySaveDto(
+    ConnectorDeliveryPolicy? Policy,
+    bool ReprojectAll = false);
 
 public sealed record ConnectorUpsertDto(
     string? ConnectorId,

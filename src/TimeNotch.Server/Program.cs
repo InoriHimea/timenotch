@@ -297,7 +297,7 @@ api.MapGet("/system/overview", async (CancellationToken ct) =>
 
     return Results.Ok(new
     {
-        version = "1.0.1",
+        version = "1.0.2",
         license = "GNU AGPL-3.0",
         ffmpegAvailable = ffmpegReady,
         dataStorePlugin = dataStore.DisplayName,

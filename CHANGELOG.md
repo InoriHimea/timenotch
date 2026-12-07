@@ -2,6 +2,24 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.0.2] - 2026-12-07
+
+Credits visual-detector accuracy patch and embedded chapter priority upgrade.
+
+### Fixed
+
+- **False-positive multi-minute `Credits` on episodes without standalone EDs (`analyzer.keyframe_roll`)**:
+  - Replaced the sparse black-interval fallback (which blindly bridged `first.StartSeconds` to `last.EndSeconds` across 3–5 minutes of normal episode plot whenever any two 0.1s black transitions appeared) with contiguous high-density clustering (`d >= 0.4s`, gap `<= 8s`, black coverage `>= 60%`, span `25s–180s` for TV episodes).
+  - Fixed `FFmpegMediaProbeService.ParseSignalStatsOutput` to determine frame darkness from `YHIGH` / mean luminance (`YAVG`) instead of 10th-percentile `YLOW`, preventing bright colorful anime scenes with dark shadows/borders from being classified as `60%` black scrolling credits.
+  - Tightened `KeyframeCreditsAnalyzer.DetectCreditsFromKeyframePages` (requires `>= 3` low-saturation dark pages, `>= 25s` span, ending near EOF) and guarded `AnimePreviewDeriverAnalyzer` against deriving fake previews from `< 25s` credits slivers.
+- **Heuristic visual credits sanity guardrails in `ProvenanceArbiter`**:
+  - Rejects `analyzer.keyframe*` candidates outside physically plausible credits lengths (`20s–180s` or `<= 16%` of duration for episodes; `<= 22%` / `600s` for movies).
+
+### Changed
+
+- **Embedded container chapters (`analyzer.chapter`) now outrank legacy `.edl` sidecars**:
+  - High-confidence container-embedded OP/ED chapters (`analyzer.chapter`, `Confidence >= 0.95`, e.g. frame-accurate `90.0s` MKV chapters) now rank above `ExternalSeed` (`seed.edl`) while still deferring to `CentralRegistry` and `ManualUser`.
+
 ## [1.0.1] - 2026-12-07
 
 Real-world production accuracy patch based on first Unraid deployment testing.

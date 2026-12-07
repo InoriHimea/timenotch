@@ -2,7 +2,7 @@
 
 **独立媒体片段时间轴中枢（Standalone Media Timeline Sync Hub）** —— 与 **CrossWatch** 对偶协同，面向多播放器生态（**Jellyfin / Silo / Tofa / Kodi & Infuse `.edl`**）的片头（Intro）、片尾（Credits）、前情提要（Recap）与下集预告（Preview）**统一检测、帧级卡槽精修、来源血缘治理、Git 静态中央库备份与差异化策略投射引擎**。
 
-[![Version](https://img.shields.io/badge/Version-1.0.1-10b981.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-1.0.2-10b981.svg)](./CHANGELOG.md)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-0b0d12.svg)](./LICENSE)
 [![.NET 10](https://img.shields.io/badge/.NET-10.0-06b6d4.svg)](https://dotnet.microsoft.com/)
 [![Next.js Static](https://img.shields.io/badge/Web_UI-CrossWatch_Style_%2B_Themes-151a25.svg)](./web)

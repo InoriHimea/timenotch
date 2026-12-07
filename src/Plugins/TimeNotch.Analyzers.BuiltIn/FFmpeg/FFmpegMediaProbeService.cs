@@ -49,7 +49,7 @@ public sealed record KeyframeVisualPage(
         (LumaHigh - LumaLow) <= 8 &&
         Math.Max(LumaMax - LumaHigh, LumaLow - LumaMin) >= 60 &&
         Saturation < 96.0;
-    public bool IsRollPage => LumaLow <= 18 && Saturation < 0.25 && IsLettered;
+    public bool IsRollPage => BlackPercentage >= 70 && LumaLow <= 18 && Saturation < 0.25 && IsLettered;
 }
 
 public sealed partial class FFmpegMediaProbeService
@@ -193,7 +193,8 @@ public sealed partial class FFmpegMediaProbeService
         double startSeconds,
         double durationSeconds,
         int blackThreshold = 28,
-        int minBlackPercent = 85,
+        int minBlackPercent = 90,
+        double minDurationSeconds = 0.4,
         CancellationToken ct = default)
     {
         if (!File.Exists(filePath) || durationSeconds <= 0.5)
@@ -203,6 +204,7 @@ public sealed partial class FFmpegMediaProbeService
 
         var pixTh = Math.Clamp((blackThreshold - 16.0) / 219.0, 0.0, 1.0).ToString("0.####", CultureInfo.InvariantCulture);
         var picTh = Math.Clamp(minBlackPercent / 100.0, 0.0, 1.0).ToString("0.####", CultureInfo.InvariantCulture);
+        var minDur = Math.Clamp(minDurationSeconds, 0.1, 5.0).ToString("0.###", CultureInfo.InvariantCulture);
 
         var hwArgs = await GetBestHwAccelArgsAsync(ct);
         var (_, _, stderr) = await RunWithHwFallbackAsync(
@@ -217,7 +219,7 @@ public sealed partial class FFmpegMediaProbeService
                 "-i", filePath,
                 "-t", durationSeconds.ToString("0.###", CultureInfo.InvariantCulture),
                 "-an", "-dn", "-sn",
-                "-vf", $"blackdetect=d=0.1:pix_th={pixTh}:pic_th={picTh}",
+                "-vf", $"blackdetect=d={minDur}:pix_th={pixTh}:pic_th={picTh}",
                 "-f", "null", "-"
             ],
             TimeSpan.FromSeconds(180),
@@ -492,11 +494,12 @@ public sealed partial class FFmpegMediaProbeService
         return false;
     }
 
-    private static List<KeyframeVisualPage> ParseSignalStatsOutput(string stderr, double windowStart, int blackThreshold)
+    public static List<KeyframeVisualPage> ParseSignalStatsOutput(string stderr, double windowStart, int blackThreshold)
     {
         var pages = new List<KeyframeVisualPage>();
         double? currentPts = null;
         int yMin = 16, yLow = 16, yHigh = 16, yMax = 16;
+        double? yAvg = null;
         double satAvg = 0, yDif = 0;
 
         void FlushCurrent()
@@ -506,11 +509,15 @@ public sealed partial class FFmpegMediaProbeService
                 return;
             }
 
+            // Use 90th-percentile luminance (YHIGH) or mean luminance (YAVG) rather than 10th-percentile
+            // YLOW alone, so bright anime scenes with dark shadows/borders are never marked as 60% black.
             var blackPct = yHigh <= blackThreshold
                 ? 95
-                : yLow <= blackThreshold
-                    ? 60
-                    : 0;
+                : yAvg.HasValue && yAvg.Value <= blackThreshold + 8 && yLow <= blackThreshold
+                    ? 75
+                    : !yAvg.HasValue && yHigh <= blackThreshold + 16 && yLow <= blackThreshold
+                        ? 70
+                        : 0;
 
             pages.Add(new KeyframeVisualPage(
                 windowStart + currentPts.Value,
@@ -532,6 +539,7 @@ public sealed partial class FFmpegMediaProbeService
                 FlushCurrent();
                 currentPts = t;
                 yMin = yLow = yHigh = yMax = 16;
+                yAvg = null;
                 satAvg = yDif = 0;
                 continue;
             }
@@ -544,6 +552,7 @@ public sealed partial class FFmpegMediaProbeService
                 {
                     case "YMIN": yMin = (int)Math.Round(v); break;
                     case "YLOW": yLow = (int)Math.Round(v); break;
+                    case "YAVG": yAvg = v; break;
                     case "YHIGH": yHigh = (int)Math.Round(v); break;
                     case "YMAX": yMax = (int)Math.Round(v); break;
                     case "SATAVG": satAvg = v; break;

@@ -541,9 +541,12 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
 
 public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : ISegmentAnalyzer
 {
-    public const string Version = "1.0.0";
-    public const double MinimumCreditsSeconds = 15.0;
-    public const double MaximumRunGapSeconds = 20.0;
+    public const string Version = "1.0.2";
+    public const double MinimumCreditsSeconds = 25.0;
+    public const double MaximumRunGapSeconds = 15.0;
+    public const double MaximumBlackGapSeconds = 8.0;
+    public const double MinimumBlackCoverageRatio = 0.60;
+    public const double MaximumTailAfterCreditsSeconds = 45.0;
 
     public string PluginId => "analyzer.keyframe";
     public int ExecutionOrder => 30;
@@ -571,11 +574,11 @@ public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : IS
             }
 
             var durSec = file.DurationMs / 1000.0;
-            var windowDur = file.MediaKind == MediaKind.Movie ? Math.Min(900.0, durSec * 0.25) : Math.Min(360.0, durSec * 0.3);
+            var windowDur = file.MediaKind == MediaKind.Movie ? Math.Min(900.0, durSec * 0.25) : Math.Min(300.0, durSec * 0.25);
             var windowStart = Math.Max(0, durSec - windowDur);
 
             var pages = await ffmpeg.ScanKeyframeVisualStatsAsync(file.CanonicalPath, windowStart, durSec - windowStart, ct: ct);
-            var detected = DetectCreditsFromKeyframePages(pages, durSec);
+            var detected = DetectCreditsFromKeyframePages(pages, durSec, file.MediaKind);
             if (detected is not null)
             {
                 results.Add(new SegmentCandidate
@@ -596,47 +599,129 @@ public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : IS
                 continue;
             }
 
-            // Sparse black-interval fallback
+            // Contiguous high-density black-interval fallback (never bridges isolated fades across plot)
             var blackIntervals = await ffmpeg.DetectBlackIntervalsAsync(file.CanonicalPath, windowStart, durSec - windowStart, ct: ct);
-            if (blackIntervals.Count >= 2)
+            var blackDetected = DetectCreditsFromBlackIntervals(blackIntervals, durSec, file.MediaKind);
+            if (blackDetected is not null)
             {
-                var first = blackIntervals[0];
-                var last = blackIntervals[^1];
-                if (last.EndSeconds - first.StartSeconds >= MinimumCreditsSeconds &&
-                    durSec - last.EndSeconds <= 45.0)
+                results.Add(new SegmentCandidate
                 {
-                    results.Add(new SegmentCandidate
+                    MediaFileId = file.MediaFileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = blackDetected.Value.StartSeconds,
+                    EndSeconds = blackDetected.Value.EndSeconds,
+                    DurationMs = file.DurationMs,
+                    Provenance = new SegmentProvenance
                     {
-                        MediaFileId = file.MediaFileId,
-                        Kind = SegmentKind.Credits,
-                        StartSeconds = first.StartSeconds,
-                        EndSeconds = durSec - last.EndSeconds <= 15.0 ? durSec : last.EndSeconds,
-                        DurationMs = file.DurationMs,
-                        Provenance = new SegmentProvenance
-                        {
-                            OriginKind = SegmentOriginKind.LocalAnalysis,
-                            ProviderId = "analyzer.keyframe_roll",
-                            Confidence = 0.78,
-                            AnalyzerVersion = Version
-                        }
-                    });
-                }
+                        OriginKind = SegmentOriginKind.LocalAnalysis,
+                        ProviderId = blackDetected.Value.ProviderId,
+                        Confidence = blackDetected.Value.Confidence,
+                        AnalyzerVersion = Version
+                    }
+                });
             }
         }
 
         return results;
     }
 
-    public static (double StartSeconds, double EndSeconds, string ProviderId, double Confidence)? DetectCreditsFromKeyframePages(
-        IReadOnlyList<KeyframeVisualPage> pages,
-        double fileDurationSeconds)
+    public static double GetMaxCreditsSpanSeconds(double fileDurationSeconds, MediaKind mediaKind)
     {
-        if (pages.Count < 2)
+        if (mediaKind == MediaKind.Movie)
+        {
+            return Math.Min(600.0, fileDurationSeconds * 0.22);
+        }
+
+        return Math.Min(180.0, fileDurationSeconds * 0.16);
+    }
+
+    public static (double StartSeconds, double EndSeconds, string ProviderId, double Confidence)? DetectCreditsFromBlackIntervals(
+        IReadOnlyList<BlackIntervalInfo> blackIntervals,
+        double fileDurationSeconds,
+        MediaKind mediaKind = MediaKind.Episode)
+    {
+        if (blackIntervals.Count == 0 || fileDurationSeconds < 60.0)
         {
             return null;
         }
 
-        // Pass A: Scrolling / Black-background lettered credits
+        var earliestAllowed = fileDurationSeconds >= 300.0 ? fileDurationSeconds * 0.65 : fileDurationSeconds * 0.50;
+        var valid = blackIntervals
+            .Where(b => b.DurationSeconds >= 0.4 && b.EndSeconds > b.StartSeconds && b.StartSeconds >= earliestAllowed)
+            .OrderBy(b => b.StartSeconds)
+            .ToList();
+
+        if (valid.Count == 0)
+        {
+            return null;
+        }
+
+        // Group adjacent black intervals into dense contiguous clusters instead of blindly bridging first..last
+        var clusters = new List<(double Start, double End, double BlackDuration)>();
+        var curStart = valid[0].StartSeconds;
+        var curEnd = valid[0].EndSeconds;
+        var curBlack = valid[0].DurationSeconds;
+
+        for (var i = 1; i < valid.Count; i++)
+        {
+            var next = valid[i];
+            if (next.StartSeconds - curEnd <= MaximumBlackGapSeconds)
+            {
+                curEnd = Math.Max(curEnd, next.EndSeconds);
+                curBlack += next.DurationSeconds;
+            }
+            else
+            {
+                clusters.Add((curStart, curEnd, curBlack));
+                curStart = next.StartSeconds;
+                curEnd = next.EndSeconds;
+                curBlack = next.DurationSeconds;
+            }
+        }
+        clusters.Add((curStart, curEnd, curBlack));
+
+        var maxCreditsSpan = GetMaxCreditsSpanSeconds(fileDurationSeconds, mediaKind);
+
+        for (var i = clusters.Count - 1; i >= 0; i--)
+        {
+            var cluster = clusters[i];
+            var tailAfter = fileDurationSeconds - cluster.End;
+            if (tailAfter > MaximumTailAfterCreditsSeconds)
+            {
+                continue;
+            }
+
+            var endSec = tailAfter <= 15.0 ? fileDurationSeconds : cluster.End;
+            var span = endSec - cluster.Start;
+            if (span < MinimumCreditsSeconds || span > maxCreditsSpan)
+            {
+                continue;
+            }
+
+            var coverage = cluster.BlackDuration / Math.Max(1.0, span);
+            if (cluster.BlackDuration >= 15.0 && coverage >= MinimumBlackCoverageRatio)
+            {
+                return (cluster.Start, endSec, "analyzer.keyframe_roll", 0.78);
+            }
+        }
+
+        return null;
+    }
+
+    public static (double StartSeconds, double EndSeconds, string ProviderId, double Confidence)? DetectCreditsFromKeyframePages(
+        IReadOnlyList<KeyframeVisualPage> pages,
+        double fileDurationSeconds,
+        MediaKind mediaKind = MediaKind.Episode)
+    {
+        if (pages.Count < 3 || fileDurationSeconds < 60.0)
+        {
+            return null;
+        }
+
+        var maxCreditsSpan = GetMaxCreditsSpanSeconds(fileDurationSeconds, mediaKind);
+        var maxTail = mediaKind == MediaKind.Movie ? 120.0 : 65.0;
+
+        // Pass A: Scrolling / Black-background lettered credits (must be truly dark & low-saturation)
         int? rollStartIdx = null;
         int rollEndIdx = -1;
         var letteredCount = 0;
@@ -644,7 +729,7 @@ public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : IS
         for (var i = 0; i < pages.Count; i++)
         {
             var p = pages[i];
-            var isRollCandidate = (p.BlackPercentage >= 60 && p.IsLettered) || p.IsRollPage;
+            var isRollCandidate = (p.BlackPercentage >= 70 && p.IsLettered && p.Saturation < 25.0) || p.IsRollPage;
             if (isRollCandidate)
             {
                 if (rollStartIdx is null)
@@ -666,17 +751,21 @@ public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : IS
             }
         }
 
-        if (rollStartIdx is not null && rollEndIdx > rollStartIdx.Value)
+        if (rollStartIdx is not null && rollEndIdx > rollStartIdx.Value && letteredCount >= 3)
         {
             var spanPages = rollEndIdx - rollStartIdx.Value + 1;
             var startSec = pages[rollStartIdx.Value].TimeSeconds;
             var endSec = pages[rollEndIdx].TimeSeconds;
-            if (fileDurationSeconds - endSec <= MinimumCreditsSeconds)
+            if (fileDurationSeconds - endSec <= 15.0)
             {
                 endSec = fileDurationSeconds;
             }
 
-            if (endSec - startSec >= MinimumCreditsSeconds && letteredCount * 2 >= spanPages)
+            var span = endSec - startSec;
+            if (span >= MinimumCreditsSeconds &&
+                span <= maxCreditsSpan &&
+                (fileDurationSeconds - endSec) <= maxTail &&
+                letteredCount * 2 >= spanPages)
             {
                 return (startSec, endSec, "analyzer.keyframe_roll", 0.88);
             }
@@ -706,17 +795,21 @@ public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : IS
             }
         }
 
-        if (cardStartIdx is not null && cardEndIdx > cardStartIdx.Value)
+        if (cardStartIdx is not null && cardEndIdx > cardStartIdx.Value && cardPages >= 3)
         {
             var spanCount = cardEndIdx - cardStartIdx.Value + 1;
             var startSec = pages[cardStartIdx.Value].TimeSeconds;
             var endSec = pages[cardEndIdx].TimeSeconds;
-            if (fileDurationSeconds - endSec <= MinimumCreditsSeconds)
+            if (fileDurationSeconds - endSec <= 15.0)
             {
                 endSec = fileDurationSeconds;
             }
 
-            if (endSec - startSec >= MinimumCreditsSeconds && (double)cardPages / spanCount >= 0.5)
+            var span = endSec - startSec;
+            if (span >= MinimumCreditsSeconds &&
+                span <= maxCreditsSpan &&
+                (fileDurationSeconds - endSec) <= maxTail &&
+                (double)cardPages / spanCount >= 0.5)
             {
                 return (startSec, endSec, "analyzer.keyframe_card", 0.84);
             }
@@ -881,7 +974,7 @@ public sealed class AnimePreviewDeriverAnalyzer : ISegmentAnalyzer
                 .OrderByDescending(s => s.EndSeconds)
                 .FirstOrDefault();
 
-            if (credits is null)
+            if (credits is null || (credits.EndSeconds - credits.StartSeconds) < 25.0)
             {
                 continue;
             }

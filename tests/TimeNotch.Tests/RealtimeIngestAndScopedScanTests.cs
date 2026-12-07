@@ -612,4 +612,200 @@ public sealed class RealtimeIngestAndScopedScanTests : IDisposable
         Assert.Contains(outcome.WinningSegments, s => s.Kind == SegmentKind.Credits && s.StartSeconds == 1335);
         Assert.DoesNotContain(outcome.WinningSegments, s => s.Kind == SegmentKind.Intro);
     }
+
+    [Fact]
+    public void BlackIntervalCreditsDetector_RejectsIsolatedFadesAndAcceptsDenseBlackCredits()
+    {
+        // Re:Zero S01E67 failure case: 1s title card at 18:44 + 1s fade at 23:39 across 295s of normal plot
+        var sparseFades = new[]
+        {
+            new TimeNotch.Analyzers.BuiltIn.FFmpeg.BlackIntervalInfo(1124.6, 1125.5, 0.9),
+            new TimeNotch.Analyzers.BuiltIn.FFmpeg.BlackIntervalInfo(1419.0, 1420.0, 1.0)
+        };
+        var rejected = TimeNotch.Analyzers.BuiltIn.Analyzers.KeyframeCreditsAnalyzer.DetectCreditsFromBlackIntervals(
+            sparseFades,
+            fileDurationSeconds: 1420.065,
+            mediaKind: MediaKind.Episode);
+        Assert.Null(rejected);
+
+        // Genuine dense black-screen credits roll (22:10 - 23:38, brief logo break in middle, >=60% black coverage)
+        var denseCredits = new[]
+        {
+            new TimeNotch.Analyzers.BuiltIn.FFmpeg.BlackIntervalInfo(1330.0, 1365.0, 35.0),
+            new TimeNotch.Analyzers.BuiltIn.FFmpeg.BlackIntervalInfo(1370.0, 1418.0, 48.0)
+        };
+        var accepted = TimeNotch.Analyzers.BuiltIn.Analyzers.KeyframeCreditsAnalyzer.DetectCreditsFromBlackIntervals(
+            denseCredits,
+            fileDurationSeconds: 1420.0,
+            mediaKind: MediaKind.Episode);
+        Assert.NotNull(accepted);
+        Assert.Equal(1330.0, accepted.Value.StartSeconds);
+        Assert.Equal(1420.0, accepted.Value.EndSeconds);
+    }
+
+    [Fact]
+    public void SignalStatsAndKeyframeDetector_RejectBrightAnimeFramesWithDarkShadowsAndAcceptTrueDarkCredits()
+    {
+        // Bright colorful anime scene whose 10th-percentile YLOW is <= 28 (e.g. black bar / dark jacket)
+        // must NOT be treated as 60%+ black credits.
+        var brightStderr = """
+            [Parsed_metadata_2 @ 0x1] frame:0    pts:0    pts_time:10.000
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMIN=16
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YLOW=18
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YAVG=138.4
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YHIGH=210
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMAX=235
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.SATAVG=44.2
+            [Parsed_metadata_2 @ 0x1] frame:1    pts:1    pts_time:25.000
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMIN=16
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YLOW=20
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YAVG=125.0
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YHIGH=198
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMAX=235
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.SATAVG=39.8
+            [Parsed_metadata_2 @ 0x1] frame:2    pts:2    pts_time:42.000
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMIN=16
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YLOW=19
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YAVG=142.0
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YHIGH=220
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMAX=235
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.SATAVG=51.0
+            """;
+        var brightPages = TimeNotch.Analyzers.BuiltIn.FFmpeg.FFmpegMediaProbeService.ParseSignalStatsOutput(brightStderr, 1360.0, 28);
+        Assert.All(brightPages, p => Assert.Equal(0, p.BlackPercentage));
+        Assert.Null(TimeNotch.Analyzers.BuiltIn.Analyzers.KeyframeCreditsAnalyzer.DetectCreditsFromKeyframePages(brightPages, 1420.0));
+
+        // True white-text-on-black scrolling credits (low YAVG, low SATAVG, high YMAX text)
+        var creditsStderr = """
+            [Parsed_metadata_2 @ 0x1] frame:0    pts:0    pts_time:10.000
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMIN=16
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YLOW=16
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YAVG=24.5
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YHIGH=36
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMAX=230
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.SATAVG=1.2
+            [Parsed_metadata_2 @ 0x1] frame:1    pts:1    pts_time:22.000
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMIN=16
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YLOW=16
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YAVG=26.0
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YHIGH=40
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMAX=232
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.SATAVG=1.5
+            [Parsed_metadata_2 @ 0x1] frame:2    pts:2    pts_time:35.000
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMIN=16
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YLOW=16
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YAVG=23.0
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YHIGH=32
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMAX=228
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.SATAVG=0.9
+            [Parsed_metadata_2 @ 0x1] frame:3    pts:3    pts_time:48.000
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMIN=16
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YLOW=16
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YAVG=22.0
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YHIGH=30
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.YMAX=225
+            [Parsed_metadata_2 @ 0x1] lavfi.signalstats.SATAVG=0.8
+            """;
+        var creditPages = TimeNotch.Analyzers.BuiltIn.FFmpeg.FFmpegMediaProbeService.ParseSignalStatsOutput(creditsStderr, 1360.0, 28);
+        var found = TimeNotch.Analyzers.BuiltIn.Analyzers.KeyframeCreditsAnalyzer.DetectCreditsFromKeyframePages(creditPages, 1420.0);
+        Assert.NotNull(found);
+        Assert.Equal(1370.0, found.Value.StartSeconds);
+        Assert.Equal(1420.0, found.Value.EndSeconds);
+    }
+
+    [Fact]
+    public void ArbiterRejectsOversizedHeuristicCreditsAndPrioritizesEmbeddedChaptersOverLegacyEdl()
+    {
+        var fileId = Guid.NewGuid();
+        var file = new MediaFileItem
+        {
+            MediaFileId = fileId,
+            Title = "Episode",
+            MediaKind = MediaKind.Episode,
+            StorageMountId = "m1",
+            RelativePath = "ep.mkv",
+            CanonicalPath = "/media/ep.mkv",
+            DurationMs = 1_430_000
+        };
+
+        // 1. Oversized 295s heuristic Credits (analyzer.keyframe_roll) must be rejected
+        var oversized = TimeNotch.Core.Arbitration.ProvenanceArbiter.ArbitrateForFile(
+            file,
+            existingSegments: [],
+            candidates:
+            [
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1124.6,
+                    EndSeconds = 1420.1,
+                    DurationMs = 1_430_000,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.LocalAnalysis, ProviderId = "analyzer.keyframe_roll", Confidence = 0.78 }
+                }
+            ],
+            tombstonedKinds: new HashSet<SegmentKind>());
+        Assert.Empty(oversized.WinningSegments);
+
+        // 2. High-confidence embedded MKV chapter (90.0s, conf=0.98) beats trimmed legacy .edl (80.5s, conf=0.90)
+        var chapterVsEdl = TimeNotch.Core.Arbitration.ProvenanceArbiter.ArbitrateForFile(
+            file,
+            existingSegments: [],
+            candidates:
+            [
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1302.42,
+                    EndSeconds = 1384.01,
+                    DurationMs = 1_430_000,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.ExternalSeed, ProviderId = "seed.edl", Confidence = 0.90 }
+                },
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1298.96,
+                    EndSeconds = 1389.01,
+                    DurationMs = 1_430_000,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.LocalAnalysis, ProviderId = "analyzer.chapter", Confidence = 0.98 }
+                }
+            ],
+            tombstonedKinds: new HashSet<SegmentKind>());
+
+        var winner = Assert.Single(chapterVsEdl.WinningSegments);
+        Assert.Equal("analyzer.chapter", winner.Provenance.ProviderId);
+        Assert.Equal(1298.96, winner.StartSeconds);
+        Assert.Equal(1389.01, winner.EndSeconds);
+
+        // 3. CentralRegistry still outranks analyzer.chapter
+        var registryVsChapter = TimeNotch.Core.Arbitration.ProvenanceArbiter.ArbitrateForFile(
+            file,
+            existingSegments: [],
+            candidates:
+            [
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1298.96,
+                    EndSeconds = 1389.01,
+                    DurationMs = 1_430_000,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.LocalAnalysis, ProviderId = "analyzer.chapter", Confidence = 0.98 }
+                },
+                new SegmentCandidate
+                {
+                    MediaFileId = fileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1299.00,
+                    EndSeconds = 1389.00,
+                    DurationMs = 1_430_000,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.CentralRegistry, ProviderId = "registry.github", Confidence = 0.95 }
+                }
+            ],
+            tombstonedKinds: new HashSet<SegmentKind>());
+
+        Assert.Equal("registry.github", Assert.Single(registryVsChapter.WinningSegments).Provenance.ProviderId);
+    }
 }

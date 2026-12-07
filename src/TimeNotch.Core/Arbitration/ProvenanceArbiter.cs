@@ -43,7 +43,7 @@ public static class ProvenanceArbiter
                 continue;
             }
 
-            var normalized = ApplyDomainSanityGuardrails(cand, fileDurSec);
+            var normalized = ApplyDomainSanityGuardrails(cand, fileDurSec, file.MediaKind);
             if (normalized is not null)
             {
                 sanitizedCandidates.Add(normalized);
@@ -80,9 +80,9 @@ public static class ProvenanceArbiter
                 continue;
             }
 
-            // Rule 3: Rank candidates by OriginKind tier -> internal analyzer sub-priority -> Confidence -> Recency
+            // Rule 3: Rank candidates by effective tier -> internal analyzer sub-priority -> Confidence -> Recency
             var ranked = validCandidates
-                .OrderByDescending(c => (int)c.Provenance.OriginKind)
+                .OrderByDescending(GetEffectiveTierScore)
                 .ThenByDescending(c => GetProviderSubPriority(c.Provenance.ProviderId))
                 .ThenByDescending(c => c.Provenance.Confidence)
                 .ThenByDescending(c => c.Provenance.CreatedAtUtc)
@@ -130,7 +130,25 @@ public static class ProvenanceArbiter
             protectedByManual);
     }
 
-    private static SegmentCandidate? ApplyDomainSanityGuardrails(SegmentCandidate candidate, double fileDurSec)
+    private static int GetEffectiveTierScore(SegmentCandidate candidate)
+    {
+        // Authoritative container-embedded OP/ED chapters (analyzer.chapter, high confidence) are authored
+        // directly for the exact media file and outrank legacy sidecar/imported seeds (e.g. .edl),
+        // while still deferring to CentralRegistry and ManualUser.
+        if (candidate.Provenance.OriginKind == SegmentOriginKind.LocalAnalysis &&
+            candidate.Provenance.ProviderId.Equals("analyzer.chapter", StringComparison.OrdinalIgnoreCase) &&
+            candidate.Provenance.Confidence >= 0.95)
+        {
+            return (int)SegmentOriginKind.ExternalSeed + 50; // 350: between ExternalSeed (300) and CentralRegistry (400)
+        }
+
+        return (int)candidate.Provenance.OriginKind;
+    }
+
+    private static SegmentCandidate? ApplyDomainSanityGuardrails(
+        SegmentCandidate candidate,
+        double fileDurSec,
+        MediaKind mediaKind)
     {
         if (candidate.Provenance.OriginKind == SegmentOriginKind.ManualUser)
         {
@@ -139,6 +157,8 @@ public static class ProvenanceArbiter
 
         var span = candidate.EndSeconds - candidate.StartSeconds;
         var isThirdParty = candidate.Provenance.OriginKind == SegmentOriginKind.ThirdPartyPlatform;
+        var isHeuristicVisual = candidate.Provenance.OriginKind == SegmentOriginKind.LocalAnalysis &&
+            candidate.Provenance.ProviderId.StartsWith("analyzer.keyframe", StringComparison.OrdinalIgnoreCase);
 
         if (fileDurSec >= 300.0)
         {
@@ -185,6 +205,17 @@ public static class ProvenanceArbiter
                 if (isThirdParty && (span < 15.0 || span > 240.0))
                 {
                     return null;
+                }
+
+                if (isHeuristicVisual)
+                {
+                    var maxHeuristicSpan = mediaKind == MediaKind.Movie
+                        ? Math.Min(600.0, fileDurSec * 0.22)
+                        : Math.Min(180.0, fileDurSec * 0.16);
+                    if (span < 20.0 || span > maxHeuristicSpan)
+                    {
+                        return null;
+                    }
                 }
             }
         }

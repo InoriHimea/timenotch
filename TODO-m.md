@@ -90,3 +90,8 @@
   - 后端全量构建与测试：`dotnet test TimeNotch.sln -c Release --nologo -v minimal` → **62/62 通过，0 失败，0 跳过，0 警告**（含 Mock Jellyfin/Silo HTTP E2E 与 SQLite 热备份实测）。
   - 前端类型检查、Vitest 与静态导出：`pnpm --dir web typecheck` 0 错误；`pnpm --dir web test` **6/6 通过**；`pnpm --dir web build` **10/10 静态路由**成功导出并同步至 `wwwroot`。
   - 真实 Release 进程实机冒烟：在独立临时 `TIMENOTCH_DATA_DIR` 启动 Release `TimeNotch.Server` 实测 `/healthz`、`GET /` `/library` `/connections` `/registry` `/plugins` `/settings` 全部 HTTP 200（`/settings` 精确命中独立页面），`/settings/analyzer`、`/delivery-policy/global`、`/system/metrics`、`/benchmark/export` 全 200，在线热备份下载为有效 `SQLite format 3` 快照且 `.master.key` 下载返回 HTTP 404。
+
+## [已完成／现网已部署验证] T-016 — v1.1.0 正式发版、GHCR 多架构镜像构建与 Unraid 现网升级验证（2026-12-08）
+
+- 对应发版与流水线：版本号统一升级至 `1.1.0`（commit `43af032`，tag `v1.1.0`）；GitHub Actions CI（run `47870900071`）与 Release（run `47870900582`）全部绿色通过，成功发布多架构镜像 `ghcr.io/inorihimea/timenotch:1.1.0`（digest `sha256:b479f3fa…`）与 GitHub Release。
+- Unraid 现网升级与只读实证：通过 Docker Manager 用户模板更新至 `1.1.0` 并重建启动，容器 23s 内转 `Up (healthy)`，既有剧集/连接器/策略零丢失；现网实测 `/settings` HTTP 200、`/api/v1/settings/analyzer`（`snapToCut=true`）、`/api/v1/system/metrics`、`/playback-info`（`canRemuxHevcCopy=true`, `hasStyledAssSubtitles=true`）、`/api/v1/benchmark/export` 零路径泄漏以及 `POST /api/v1/system/backups` 生成真实 SQLite 在线热备份快照全部通过。

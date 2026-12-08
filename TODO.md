@@ -4,7 +4,4 @@
 > 读取规则：任务开始先 `grep -n '^## '` 取节清单，只整读目标节，跨节改动才整读；不设手工目录（节标题即目录，`grep '^## '` 是唯一索引）；单条不超过 3 个分句。
 > 维护边界：不向公开仓库提交敏感凭据或内网隐私拓扑；任何 NAS / Unraid 停服、部署或改库须另取当次明确许可。
 
-## [进行中] T-018 — v1.1.1 补丁发版、GHCR 多架构镜像构建与 Unraid 现网升级验证
-
-- 版本号升级至 `1.1.1`（`Directory.Build.props`、`Program.cs`、`AppShell.tsx`、`README.md`、`CHANGELOG.md`、`deploy/unraid/my-timenotch.xml`），全量通过前端/后端测试后推送 `v1.1.1` tag 触发 CI 与 Release 流水线。
-- 等待 `ghcr.io/inorihimea/timenotch:1.1.1` 发布完成，经 Unraid Docker Manager 模板升级现网容器并验证 `/settings`、`/api/v1/system/overview` 等核心接口正常。
+当前无待处理开发任务（`T-001` ~ `T-018` 均已结案并归档至 `TODO-m.md`）。后续新需求或专项优化按「写入 `feature.md` + `TODO.md` → 依次实现验证 → 归档」流程继续推进。

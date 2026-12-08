@@ -101,3 +101,8 @@
 - 根因与修复：补齐 `web/src/app/settings/page.tsx` 的 `max-w-[1440px] mx-auto px-4 sm:px-6` 主容器与卡片 `min-w-0`/`items-stretch` 对齐，消除卡片超出页头宽度并溢出的问题；全量替换误用的 `.cw-input` 与不存在变量（`--fg-*`/`--border-subtle`/`--bg-inset`/`--status-ok`）为 Design System v2 令牌、`.input-cw`、`.tn-divide-y` 与弹簧 `<Switch>`，并增加未保存修改提示徽章。
 - 关联排查修复：同步修正 `OperationsAndSecuritySection.tsx`、`ReconcileModal.tsx`（`.cw-input`→`.input-cw`、`--shadow-lg`→`--shadow-3`）及 `AppShell.tsx` 移动端底部导航栏 `grid-cols-5`→`grid-cols-6` 适配 6 个一级入口。
 - 验证证据（2026-12-08）：全仓库无效 token grep 归零；`pnpm --dir web typecheck` 0 错误、`pnpm --dir web test` 6/6 通过、`pnpm --dir web build` 10/10 静态路由导出并同步至 `wwwroot`；`dotnet test TimeNotch.sln -c Release` 62/62 通过；本地临时 Release 服务 + Headless Chrome 1920px 渲染截屏目视确认对齐与样式正常。
+
+## [已完成／现网已部署验证] T-018 — v1.1.1 补丁发版、GHCR 镜像构建与 Unraid 现网升级验证（2026-12-08）
+
+- 对应发版与流水线：版本号升级至 `1.1.1`（commit `dd77316`，tag `v1.1.1`）；GitHub Actions CI（run `48015402234`）与 Release（run `48015402057`）均绿色通过，发布多架构镜像 `ghcr.io/inorihimea/timenotch:1.1.1`（digest `sha256:f57b5579…`）。
+- Unraid 现网升级与验证：通过 Docker Manager 模板更新至 `1.1.1` 并重建启动，7s 内进入 `Up (healthy)`；现网实测 `/healthz`、`version=1.1.1`、`/settings/` HTTP 200（`max-w-[1440px]` 容器生效且 `cw-input` 为 0）及既有剧集库完整保留。

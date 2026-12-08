@@ -113,3 +113,8 @@
 - 本地验证证据：`pnpm --dir web typecheck` 0 错误、`pnpm --dir web test` 6/6 通过、`pnpm --dir web build` 10/10 静态路由导出并同步至 `wwwroot`、`dotnet test TimeNotch.sln -c Release` 62/62 通过，并经无头 Chrome 亮/暗双主题截图目检确认无对比度或对齐缺陷。
 - 实机新番目录补齐（不含 `冷藏`）：针对媒体库 `mount-nas-anime` 下 7 个新番子目录（`2026年04月`、`2025年04月`、`2025年10月`、`2026年01月`、`剧场`、`其他`、`剧集`）顺序完成增量补齐（7/7 任务全部 `Succeeded`，0 失败），库内总计达 **46 剧集 / 653 文件 / 1,200 条时间轴**（有效覆盖率 **93.6%**，含 Intro 572 / Credits 585 / Preview 36 / Commercial 6 / Recap 1）。
 
+## [已完成／现网已部署验证] T-020 — v1.1.2 补丁发版、GHCR 镜像构建与 Unraid 现网升级验证（2026-12-08）
+
+- 对应发版与流水线：版本号升级至 `1.1.2`（commit `ab51553`，tag `v1.1.2`）；GitHub Actions CI（run `48100257159`）与 Release（run `48100257061`）均绿色通过，发布多架构镜像 `ghcr.io/inorihimea/timenotch:1.1.2`（digest `sha256:4f79324d…`）。
+- Unraid 现网升级与验证：通过 Docker Manager 模板更新至 `1.1.2` 并重建启动，7s 内进入 `Up (healthy)`；现网实测 `/healthz`、`version=1.1.2`、`/settings/` HTTP 200（6 组语义按钮类在 CSS/JS bundle 均生效）及 46 剧集 / 653 文件 / 1,200 条时间轴完整保留。
+

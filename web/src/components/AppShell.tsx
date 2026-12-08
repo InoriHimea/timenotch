@@ -359,7 +359,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     className="w-1.5 h-1.5 rounded-full"
                     style={{ backgroundColor: overview?.ffmpegAvailable ? "var(--ok)" : "var(--warn)" }}
                   />
-                  v{overview?.version ?? "1.1.2"}
+                  v{overview?.version ?? "1.1.3"}
                 </span>
               </div>
             </Link>

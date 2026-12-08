@@ -170,4 +170,32 @@ public sealed class ProvenanceArbiterTests
         var conflictOutcome = ProvenanceArbiter.ArbitrateForFile(file, [], conflicting, new HashSet<SegmentKind>());
         Assert.Equal(SegmentVerificationState.Conflicted, Assert.Single(conflictOutcome.WinningSegments).Provenance.VerificationState);
     }
+
+    [Fact]
+    public void Arbitrate_RejectsOversizedCommercialAndMisplacedRecapOrPreview_WhilePreservingValidAndManual()
+    {
+        var file = MakeFile(durationMs: 1_440_000);
+
+        var bogusAd = MakeCandidate(file.MediaFileId, SegmentKind.Commercial, 600, 1200, SegmentOriginKind.ExternalSeed, "seed.edl", 0.90);
+        var validAd = MakeCandidate(file.MediaFileId, SegmentKind.Commercial, 664, 714, SegmentOriginKind.ExternalSeed, "seed.edl", 0.90);
+        var lateRecap = MakeCandidate(file.MediaFileId, SegmentKind.Recap, 900, 960, SegmentOriginKind.ExternalSeed, "seed.edl", 0.90);
+        var earlyPreview = MakeCandidate(file.MediaFileId, SegmentKind.Preview, 100, 140, SegmentOriginKind.LocalAnalysis, "analyzer.subtitle_cjk", 0.85);
+
+        var outcome = ProvenanceArbiter.ArbitrateForFile(
+            file,
+            [],
+            [bogusAd, lateRecap, earlyPreview],
+            new HashSet<SegmentKind>());
+        Assert.Empty(outcome.WinningSegments);
+
+        var validOutcome = ProvenanceArbiter.ArbitrateForFile(file, [], [validAd], new HashSet<SegmentKind>());
+        var adWinner = Assert.Single(validOutcome.WinningSegments);
+        Assert.Equal(SegmentKind.Commercial, adWinner.Kind);
+        Assert.Equal(664, adWinner.StartSeconds);
+
+        // Manual user segments are always preserved unconditionally
+        var manualLongAd = MakeCandidate(file.MediaFileId, SegmentKind.Commercial, 600, 1200, SegmentOriginKind.ManualUser, "user.workbench", 1.0);
+        var manualOutcome = ProvenanceArbiter.ArbitrateForFile(file, [], [manualLongAd], new HashSet<SegmentKind>());
+        Assert.Single(manualOutcome.WinningSegments);
+    }
 }

@@ -118,3 +118,9 @@
 - 对应发版与流水线：版本号升级至 `1.1.2`（commit `ab51553`，tag `v1.1.2`）；GitHub Actions CI（run `48100257159`）与 Release（run `48100257061`）均绿色通过，发布多架构镜像 `ghcr.io/inorihimea/timenotch:1.1.2`（digest `sha256:4f79324d…`）。
 - Unraid 现网升级与验证：通过 Docker Manager 模板更新至 `1.1.2` 并重建启动，7s 内进入 `Up (healthy)`；现网实测 `/healthz`、`version=1.1.2`、`/settings/` HTTP 200（6 组语义按钮类在 CSS/JS bundle 均生效）及 46 剧集 / 653 文件 / 1,200 条时间轴完整保留。
 
+## [已完成／本地已验证] T-021 — 修复损坏 MKV 虚高时长探测、超长 AD 仲裁漏洞与精修台标尺手柄叠字（2026-12-09）
+
+- 探测与章节护栏：在 `FFmpegMediaProbeService.ResolveEffectiveDurationSeconds` 与 `MediaArtworkAndStreamService` 联合读取主视频/音频流 `tags.DURATION` 与帧数推导时长，当 `format.duration` 异常虚高（超过主流时长 1.25× + 60s）时自动回退至真实主流时长，并将越界章节 `end_time` 截齐至真实片尾。
+- 仲裁与 `.edl` 护栏：在 `EdlSeedImporter` 解析前按已知片长截齐并拒收异常超长 `Commercial`（>300s 或超片长 25%）；在 `ProvenanceArbiter.ApplyDomainSanityGuardrails` 补齐 `Commercial` / `Recap` / `Preview` 时长与位置护栏（`ManualUser` 仍无条件保留）。
+- 精修台 UI 与验证：在 `WorkbenchRuler.tsx` 当 `IN`/`OUT` 手柄横向距离 <7.5% 时自动错位避让；新增 3 条回归单测，`dotnet test TimeNotch.sln -c Release` **65/65 通过**，`pnpm --dir web typecheck / test (6/6) / build (10/10)` 全通过。
+

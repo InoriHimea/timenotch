@@ -51,6 +51,30 @@ export function WorkbenchRuler({
   onMoveDragHandle: (which: "start" | "end", e: React.PointerEvent<HTMLDivElement>) => void;
   onEndDragHandle: (e: React.PointerEvent<HTMLDivElement>) => void;
 }) {
+  const inPct =
+    durationSec > 0 && previewStart !== null
+      ? Math.max(0, Math.min(100, (previewStart / durationSec) * 100))
+      : null;
+  const outPct =
+    durationSec > 0 && previewEnd !== null
+      ? Math.max(0, Math.min(100, (previewEnd / durationSec) * 100))
+      : null;
+  const handlesCrowded = inPct !== null && outPct !== null && Math.abs(outPct - inPct) < 7.5;
+  const inLabelShiftClass = !handlesCrowded
+    ? ""
+    : inPct! < 4
+      ? "translate-x-1"
+      : outPct! > 96
+        ? "-translate-x-5"
+        : "-translate-x-2.5";
+  const outLabelShiftClass = !handlesCrowded
+    ? ""
+    : inPct! < 4
+      ? "translate-x-5"
+      : outPct! > 96
+        ? "-translate-x-1"
+        : "translate-x-2.5";
+
   return (
     <div className="pt-1">
       <div className="flex items-center justify-between text-[10.5px] font-mono-tech text-slate-400 mb-5 gap-2 flex-wrap">
@@ -210,7 +234,7 @@ export function WorkbenchRuler({
             title={`拖拽调整入点 (${formatTimecode(previewStart)})`}
           >
             <span
-              className="px-1.5 py-0.5 -mt-5 rounded-[5px] font-mono-tech text-[10px] font-bold whitespace-nowrap pointer-events-none"
+              className={`px-1.5 py-0.5 -mt-5 rounded-[5px] font-mono-tech text-[10px] font-bold whitespace-nowrap pointer-events-none transition-transform ${inLabelShiftClass}`}
               style={{ backgroundColor: "var(--accent)", color: "var(--on-accent)" }}
             >
               IN
@@ -247,7 +271,7 @@ export function WorkbenchRuler({
             title={`拖拽调整出点 (${formatTimecode(previewEnd)})`}
           >
             <span
-              className="px-1.5 py-0.5 -mt-5 rounded-[5px] font-mono-tech text-[10px] font-bold whitespace-nowrap pointer-events-none"
+              className={`px-1.5 py-0.5 -mt-5 rounded-[5px] font-mono-tech text-[10px] font-bold whitespace-nowrap pointer-events-none transition-transform ${outLabelShiftClass}`}
               style={{ backgroundColor: "var(--accent-2)", color: "var(--on-accent)" }}
             >
               OUT

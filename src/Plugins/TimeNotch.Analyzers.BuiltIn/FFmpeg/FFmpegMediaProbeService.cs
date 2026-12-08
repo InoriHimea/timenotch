@@ -89,7 +89,7 @@ public sealed partial class FFmpegMediaProbeService
         {
             var (code, stdout, _) = await RunTextProcessAsync(
                 FFprobeExecutable,
-                ["-v", "error", "-show_format", "-show_chapters", "-of", "json", filePath],
+                ["-v", "error", "-show_format", "-show_streams", "-show_chapters", "-of", "json", filePath],
                 TimeSpan.FromSeconds(15),
                 ct);
 
@@ -99,14 +99,8 @@ public sealed partial class FFmpegMediaProbeService
             }
 
             using var doc = JsonDocument.Parse(stdout);
-            long durationMs = 0;
-            if (doc.RootElement.TryGetProperty("format", out var fmt) &&
-                fmt.TryGetProperty("duration", out var durProp) &&
-                double.TryParse(durProp.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var durSec) &&
-                durSec > 0)
-            {
-                durationMs = (long)Math.Round(durSec * 1000.0);
-            }
+            var effectiveDurSec = ResolveEffectiveDurationSeconds(doc.RootElement);
+            var durationMs = effectiveDurSec > 0 ? (long)Math.Round(effectiveDurSec * 1000.0) : 0L;
 
             var chapters = new List<EmbeddedChapterInfo>();
             if (doc.RootElement.TryGetProperty("chapters", out var chArr) && chArr.ValueKind == JsonValueKind.Array)
@@ -121,7 +115,20 @@ public sealed partial class FFmpegMediaProbeService
                     var end = ch.TryGetProperty("end_time", out var et) &&
                               double.TryParse(et.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var eVal)
                         ? eVal
-                        : durationMs / 1000.0;
+                        : effectiveDurSec;
+
+                    if (effectiveDurSec > 0)
+                    {
+                        if (start >= effectiveDurSec - 0.5)
+                        {
+                            continue;
+                        }
+
+                        if (end > effectiveDurSec)
+                        {
+                            end = effectiveDurSec;
+                        }
+                    }
 
                     if (start < 0 || end <= start)
                     {
@@ -146,6 +153,207 @@ public sealed partial class FFmpegMediaProbeService
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// Resolves the true playable duration from ffprobe JSON. Guards against malformed MKV/Matroska muxes
+    /// where a corrupt subtitle timestamp or duplicate track inflates container <c>format.duration</c> far beyond
+    /// the primary video/audio stream's actual duration (e.g. 83m container header on a 23m40s anime episode).
+    /// </summary>
+    public static double ResolveEffectiveDurationSeconds(JsonElement root)
+    {
+        double formatDurSec = 0;
+        if (root.TryGetProperty("format", out var fmt) &&
+            fmt.TryGetProperty("duration", out var durProp) &&
+            double.TryParse(durProp.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedFmt) &&
+            parsedFmt > 0)
+        {
+            formatDurSec = parsedFmt;
+        }
+
+        double primaryVideoSec = 0;
+        bool primaryVideoIsDefault = false;
+        double primaryAudioSec = 0;
+        bool primaryAudioIsDefault = false;
+
+        if (root.TryGetProperty("streams", out var streams) && streams.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var st in streams.EnumerateArray())
+            {
+                var codecType = st.TryGetProperty("codec_type", out var ctEl) ? ctEl.GetString() : null;
+                if (codecType is not ("video" or "audio"))
+                {
+                    continue;
+                }
+
+                var isAttachedPic = false;
+                var isDefault = false;
+                if (st.TryGetProperty("disposition", out var disp) && disp.ValueKind == JsonValueKind.Object)
+                {
+                    isAttachedPic = disp.TryGetProperty("attached_pic", out var apEl) &&
+                                    apEl.TryGetInt32(out var apVal) && apVal == 1;
+                    isDefault = disp.TryGetProperty("default", out var defEl) &&
+                                defEl.TryGetInt32(out var defVal) && defVal == 1;
+                }
+
+                if (codecType == "video" && isAttachedPic)
+                {
+                    continue;
+                }
+
+                var streamSec = TryExtractIntrinsicStreamDurationSeconds(st, formatDurSec);
+                if (streamSec <= 0)
+                {
+                    continue;
+                }
+
+                if (codecType == "video")
+                {
+                    if (primaryVideoSec <= 0 || (isDefault && !primaryVideoIsDefault))
+                    {
+                        primaryVideoSec = streamSec;
+                        primaryVideoIsDefault = isDefault;
+                    }
+                }
+                else if (codecType == "audio")
+                {
+                    if (primaryAudioSec <= 0 || (isDefault && !primaryAudioIsDefault))
+                    {
+                        primaryAudioSec = streamSec;
+                        primaryAudioIsDefault = isDefault;
+                    }
+                }
+            }
+        }
+
+        double streamRefSec = 0;
+        if (primaryVideoSec > 30 && primaryAudioSec > 30)
+        {
+            var maxStream = Math.Max(primaryVideoSec, primaryAudioSec);
+            if (Math.Abs(primaryVideoSec - primaryAudioSec) <= Math.Max(15.0, maxStream * 0.10))
+            {
+                streamRefSec = maxStream;
+            }
+            else
+            {
+                streamRefSec = primaryVideoSec;
+            }
+        }
+        else if (primaryVideoSec > 30)
+        {
+            streamRefSec = primaryVideoSec;
+        }
+        else if (primaryAudioSec > 30)
+        {
+            streamRefSec = primaryAudioSec;
+        }
+
+        if (streamRefSec > 30 && (formatDurSec <= 0 || formatDurSec > streamRefSec * 1.25 + 60.0))
+        {
+            return streamRefSec;
+        }
+
+        return formatDurSec;
+    }
+
+    private static double TryExtractIntrinsicStreamDurationSeconds(JsonElement stream, double formatDurSec)
+    {
+        // 1. Prefer explicit Matroska/mkvmerge per-stream DURATION tag (immune to broken subtitle EOF skew)
+        if (stream.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in tags.EnumerateObject())
+            {
+                if (prop.Name.Equals("DURATION", StringComparison.OrdinalIgnoreCase) ||
+                    prop.Name.StartsWith("DURATION-", StringComparison.OrdinalIgnoreCase))
+                {
+                    var tagSec = TryParseFfprobeDurationTag(prop.Value.GetString());
+                    if (tagSec > 0)
+                    {
+                        return tagSec;
+                    }
+                }
+            }
+
+            // 2. Fallback: exact video duration derived from NUMBER_OF_FRAMES / frame rate
+            if (tags.TryGetProperty("NUMBER_OF_FRAMES", out var framesEl) &&
+                long.TryParse(framesEl.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var frames) &&
+                frames > 0)
+            {
+                var fps = TryParseRationalFps(stream, "avg_frame_rate") ?? TryParseRationalFps(stream, "r_frame_rate");
+                if (fps is > 1.0 and < 240.0)
+                {
+                    return frames / fps.Value;
+                }
+            }
+        }
+
+        // 3. Fallback: stream.duration (e.g. MP4/MOV tkhd/mdhd track duration) when meaningfully distinct from inflated format duration
+        if (stream.TryGetProperty("duration", out var durEl) &&
+            double.TryParse(durEl.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var stDur) &&
+            stDur > 0 &&
+            (formatDurSec <= 0 || Math.Abs(stDur - formatDurSec) > 1.0))
+        {
+            return stDur;
+        }
+
+        return 0;
+    }
+
+    private static double TryParseFfprobeDurationTag(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return 0;
+        }
+
+        var trimmed = raw.Trim();
+        if (double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out var plainSec) && plainSec > 0)
+        {
+            return plainSec;
+        }
+
+        // Format: HH:MM:SS.fffffffff (mkvmerge writes 9 fractional digits; TimeSpan supports up to 7)
+        var parts = trimmed.Split(':');
+        if (parts.Length == 3 &&
+            int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var hh) &&
+            int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var mm) &&
+            double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var ss) &&
+            hh >= 0 && mm >= 0 && ss >= 0)
+        {
+            return hh * 3600.0 + mm * 60.0 + ss;
+        }
+
+        return 0;
+    }
+
+    private static double? TryParseRationalFps(JsonElement stream, string propertyName)
+    {
+        if (!stream.TryGetProperty(propertyName, out var prop))
+        {
+            return null;
+        }
+
+        var raw = prop.GetString();
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        var slash = raw.IndexOf('/');
+        if (slash > 0 &&
+            double.TryParse(raw[..slash], NumberStyles.Float, CultureInfo.InvariantCulture, out var num) &&
+            double.TryParse(raw[(slash + 1)..], NumberStyles.Float, CultureInfo.InvariantCulture, out var den) &&
+            num > 0 && den > 0)
+        {
+            return num / den;
+        }
+
+        if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var direct) && direct > 0)
+        {
+            return direct;
+        }
+
+        return null;
     }
 
     public async Task<uint[]> ExtractChromaprintAsync(

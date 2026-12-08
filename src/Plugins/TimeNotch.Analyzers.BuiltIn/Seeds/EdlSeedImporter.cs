@@ -113,10 +113,21 @@ public sealed class EdlSeedImporter(
         for (var idx = 0; idx < rawEntries.Count; idx++)
         {
             var (rawStart, rawEnd, _) = rawEntries[idx];
-            var kind = ClassifyEdlRange(rawStart, rawEnd, idx, rawEntries, fileDurationSec, hasKnownDuration);
+            if (hasKnownDuration && rawStart >= fileDurationSec - 1.0)
+            {
+                continue;
+            }
+
+            var clampedEnd = hasKnownDuration ? Math.Min(rawEnd, fileDurationSec) : rawEnd;
+            if (clampedEnd <= rawStart)
+            {
+                continue;
+            }
+
+            var kind = ClassifyEdlRange(rawStart, clampedEnd, idx, rawEntries, fileDurationSec, hasKnownDuration);
 
             var normStart = rawStart;
-            var normEnd = rawEnd;
+            var normEnd = clampedEnd;
             double? appliedStartInv = null;
             double? appliedEndInv = null;
             var restoredTail = false;
@@ -150,9 +161,22 @@ public sealed class EdlSeedImporter(
                 }
             }
 
-            if (normEnd <= normStart)
+            var normSpan = normEnd - normStart;
+            if (normSpan <= 0)
             {
                 continue;
+            }
+
+            // Reject absurdly long fallback Commercial ranges (e.g. corrupt container EOF exported into legacy .edl)
+            if (kind == SegmentKind.Commercial)
+            {
+                var maxCommercialSpan = hasKnownDuration
+                    ? Math.Min(300.0, fileDurationSec * 0.25)
+                    : 300.0;
+                if (normSpan < 3.0 || normSpan > maxCommercialSpan)
+                {
+                    continue;
+                }
             }
 
             results.Add(new SegmentCandidate

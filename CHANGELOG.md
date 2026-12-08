@@ -2,6 +2,20 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.1.3] - 2026-12-09
+
+Malformed MKV duration immunity, Commercial/Recap/Preview arbitration guardrails, and Workbench ruler polish.
+
+### Fixed
+
+- **Inflated MKV Container Duration Immunity**:
+  - Added `FFmpegMediaProbeService.ResolveEffectiveDurationSeconds` (shared with `MediaArtworkAndStreamService`) to cross-check primary video/audio stream `tags.DURATION` and frame-count duration against `format.duration`, falling back to true stream duration when malformed muxes inflate container EOF (e.g. broken subtitle timestamps) and clamping out-of-bounds chapter `end_time` to real EOF.
+- **EDL & Arbiter Sanity Guardrails (`Commercial` / `Recap` / `Preview`)**:
+  - Updated `EdlSeedImporter` to clamp overlong `.edl` tail boundaries against true file duration before classification and reject oversized fallback `Commercial` ranges (`> 300s` or `> 25%` of duration).
+  - Added duration and position sanity guardrails for `Commercial`, `Recap`, and `Preview` in `ProvenanceArbiter.ApplyDomainSanityGuardrails` (while continuing to preserve `ManualUser` edits unconditionally).
+- **Workbench Timeline Ruler**:
+  - Prevented `IN` and `OUT` handle badge text overlap in `WorkbenchRuler.tsx` when editing narrow segments relative to total video duration.
+
 ## [1.1.2] - 2026-12-08
 
 Semantic button color enrichment patch for Design System v2 and `/settings`.

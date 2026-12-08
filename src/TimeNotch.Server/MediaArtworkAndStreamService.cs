@@ -399,7 +399,7 @@ public sealed class MediaArtworkAndStreamService
             foreach (var arg in new[]
                      {
                          "-v", "error",
-                         "-show_entries", "stream=index,codec_type,codec_name,pix_fmt,width,height,channels:stream_tags=language,title:stream_disposition=default:format=duration",
+                         "-show_entries", "stream=index,codec_type,codec_name,pix_fmt,width,height,channels,duration,r_frame_rate,avg_frame_rate:stream_tags=language,title,DURATION,NUMBER_OF_FRAMES:stream_disposition=default,attached_pic:format=duration",
                          "-of", "json",
                          file.CanonicalPath
                      })
@@ -418,12 +418,10 @@ public sealed class MediaArtworkAndStreamService
                 if (proc.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
                 {
                     using var doc = JsonDocument.Parse(stdout);
-                    if (doc.RootElement.TryGetProperty("format", out var fmt) &&
-                        fmt.TryGetProperty("duration", out var durEl) &&
-                        double.TryParse(durEl.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d) &&
-                        d > 0)
+                    var resolvedDur = FFmpegMediaProbeService.ResolveEffectiveDurationSeconds(doc.RootElement);
+                    if (resolvedDur > 0)
                     {
-                        durationSec = d;
+                        durationSec = resolvedDur;
                     }
 
                     if (doc.RootElement.TryGetProperty("streams", out var streams) && streams.ValueKind == JsonValueKind.Array)

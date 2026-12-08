@@ -355,6 +355,30 @@ public static class ProvenanceArbiter
                     }
                 }
             }
+            else if (candidate.Kind == SegmentKind.Commercial)
+            {
+                var maxCommercialSpan = Math.Min(300.0, fileDurSec * 0.25);
+                if (span < 3.0 || span > maxCommercialSpan)
+                {
+                    return null;
+                }
+            }
+            else if (candidate.Kind == SegmentKind.Recap)
+            {
+                var maxRecapSpan = Math.Min(300.0, fileDurSec * 0.35);
+                if (span < 5.0 || span > maxRecapSpan || candidate.StartSeconds > fileDurSec * 0.45)
+                {
+                    return null;
+                }
+            }
+            else if (candidate.Kind == SegmentKind.Preview)
+            {
+                var maxPreviewSpan = Math.Min(180.0, fileDurSec * 0.25);
+                if (span < 5.0 || span > maxPreviewSpan || candidate.StartSeconds < fileDurSec * 0.55)
+                {
+                    return null;
+                }
+            }
         }
 
         return candidate;

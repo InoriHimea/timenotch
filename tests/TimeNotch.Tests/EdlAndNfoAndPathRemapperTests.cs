@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: Copyright (C) 2026 InoriHimea and contributors
 
+using System.Text.Json;
+using TimeNotch.Analyzers.BuiltIn.FFmpeg;
 using TimeNotch.Analyzers.BuiltIn.Seeds;
 using TimeNotch.Contracts.Models;
 using TimeNotch.Contracts.Spi;
@@ -137,5 +139,85 @@ public sealed class EdlAndNfoAndPathRemapperTests
         Assert.StartsWith("enc:v1:", cipher);
         Assert.NotEqual("super-secret-token", cipher);
         Assert.Equal("super-secret-token", protector.Unprotect(cipher));
+    }
+
+    [Fact]
+    public void FFmpegProbe_ResolveEffectiveDuration_GuardsAgainstInflatedMkvContainerDuration()
+    {
+        // Real-world malformed MKV mux (e.g. broken subtitle timestamp inflating format.duration to 83m on a 23m40s episode)
+        const string malformedJson = """
+            {
+              "streams": [
+                {
+                  "index": 0,
+                  "codec_type": "video",
+                  "r_frame_rate": "24000/1001",
+                  "avg_frame_rate": "24000/1001",
+                  "disposition": { "default": 1, "attached_pic": 0 },
+                  "tags": { "DURATION": "00:23:39.920000000", "NUMBER_OF_FRAMES": "34044" }
+                },
+                {
+                  "index": 1,
+                  "codec_type": "audio",
+                  "disposition": { "default": 1 },
+                  "tags": { "DURATION": "00:23:39.968000000" }
+                },
+                {
+                  "index": 2,
+                  "codec_type": "subtitle",
+                  "duration": "5023.390000"
+                }
+              ],
+              "format": {
+                "duration": "5023.390000"
+              }
+            }
+            """;
+
+        using (var doc = JsonDocument.Parse(malformedJson))
+        {
+            var resolved = FFmpegMediaProbeService.ResolveEffectiveDurationSeconds(doc.RootElement);
+            Assert.InRange(resolved, 1419.90, 1420.05);
+        }
+
+        // Normal MKV where format.duration matches primary stream should remain untouched
+        const string normalJson = """
+            {
+              "streams": [
+                {
+                  "index": 0,
+                  "codec_type": "video",
+                  "disposition": { "default": 1, "attached_pic": 0 },
+                  "tags": { "DURATION": "00:23:40.000000000" }
+                }
+              ],
+              "format": {
+                "duration": "1420.120000"
+              }
+            }
+            """;
+
+        using (var doc = JsonDocument.Parse(normalJson))
+        {
+            var resolved = FFmpegMediaProbeService.ResolveEffectiveDurationSeconds(doc.RootElement);
+            Assert.Equal(1420.12, resolved, 2);
+        }
+    }
+
+    [Fact]
+    public void EdlSeedImporter_ClampsOverlongTailAndRejectsAbsurdCommercialSpans()
+    {
+        // When real video duration is resolved to 1419.97s, a legacy .edl entry exported with inflated EOF 5023.39s
+        // must clamp to 1419.97s and classify cleanly as Credits instead of Commercial.
+        const string legacyEdl = "1333 5023.39 2\n";
+        var fixedFile = EdlSeedImporter.ParseEdlContent(legacyEdl, Guid.NewGuid(), 1_419_968, new EdlImportOptions(), "S01E03.edl");
+        var credits = Assert.Single(fixedFile);
+        Assert.Equal(SegmentKind.Credits, credits.Kind);
+        Assert.Equal(1333.0, credits.StartSeconds, 2);
+        Assert.Equal(1419.968, credits.EndSeconds, 2);
+
+        // Even if container duration were inflated to 5023.39s, a 3690s fallback Commercial range must be rejected.
+        var inflatedFile = EdlSeedImporter.ParseEdlContent(legacyEdl, Guid.NewGuid(), 5_023_390, new EdlImportOptions(), "S01E03.edl");
+        Assert.Empty(inflatedFile);
     }
 }

@@ -97,7 +97,7 @@ export function OperationsAndSecuritySection() {
               <span>运行指标与访问安全状态</span>
             </h2>
           </div>
-          <button type="button" onClick={load} disabled={loading} className="btn btn--secondary btn-secondary-link">
+          <button type="button" onClick={load} disabled={loading} className="btn btn--soft-accent btn--sm">
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
             刷新
           </button>
@@ -176,7 +176,7 @@ export function OperationsAndSecuritySection() {
               type="button"
               disabled={creating || !backups?.supported}
               onClick={handleCreateBackup}
-              className="btn btn--primary btn-primary"
+              className="btn btn--ok"
             >
               <HardDrive className="w-3.5 h-3.5" />
               {creating ? "备份中…" : "立即热备份"}
@@ -219,7 +219,7 @@ export function OperationsAndSecuritySection() {
                 <div className="flex items-center gap-1.5 shrink-0">
                   <a
                     href={`${apiBase}/system/backups/${encodeURIComponent(b.fileName)}/download`}
-                    className="btn-secondary-link"
+                    className="btn btn--soft-ok btn--sm"
                     download={b.fileName}
                   >
                     <Download className="w-3.5 h-3.5" />

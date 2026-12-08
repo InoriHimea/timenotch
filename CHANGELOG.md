@@ -2,6 +2,16 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.1.2] - 2026-12-08
+
+Semantic button color enrichment patch for Design System v2 and `/settings`.
+
+### Changed
+
+- **Design System v2 Semantic Button Palette**:
+  - Added theme-aware semantic button variants in `globals.css` (`.btn--soft-accent`, `.btn--ok`, `.btn--soft-ok`, `.btn--info`, `.btn--soft-info`, `.btn--soft-warn`, and compact `.btn--sm`), fully harmonized with Light/Dark themes and all 6 accent color presets.
+  - Upgraded action buttons on `/settings` (`settings/page.tsx`) and `OperationsAndSecuritySection.tsx` with clear semantic visual hierarchy (Brand Accent for primary Save, Soft Indigo for Navigation/JSON input, Solid Indigo for Benchmark execution, Soft Amber for Reset defaults, Solid/Soft Emerald for Hot Backup & Export/Download, and Crimson for Delete).
+
 ## [1.1.1] - 2026-12-08
 
 UI alignment and Design System v2 polish patch for `/settings` and companion v1.1.0 components.

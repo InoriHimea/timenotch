@@ -276,7 +276,7 @@ export default function SettingsPage() {
         actions={
           <>
             {hasUnsavedChanges && <StatusBadge tone="warn">有未保存修改</StatusBadge>}
-            <Link href="/connections/" className="btn btn--secondary btn-ghost">
+            <Link href="/connections/" className="btn btn--soft-info">
               <ExternalLink className="w-3.5 h-3.5" />
               全局投递策略
             </Link>
@@ -284,7 +284,7 @@ export default function SettingsPage() {
               type="button"
               onClick={handleReset}
               disabled={loading || resetting || saving}
-              className="btn btn--secondary btn-ghost"
+              className="btn btn--soft-warn"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               {resetting ? "重置中…" : "恢复推荐默认"}
@@ -293,7 +293,7 @@ export default function SettingsPage() {
               type="button"
               onClick={handleSave}
               disabled={loading || saving}
-              className="btn btn--primary btn-primary"
+              className="btn btn--accent"
             >
               <Save className="w-3.5 h-3.5" />
               {saving ? "保存中…" : "保存全局配置"}
@@ -674,7 +674,7 @@ export default function SettingsPage() {
                   type="button"
                   disabled={benchBusy}
                   onClick={() => void handleExportAndEvaluate(false)}
-                  className="btn btn--primary btn-primary"
+                  className="btn btn--info"
                 >
                   <Play className="w-3.5 h-3.5" />
                   {benchBusy ? "评测中…" : "一键跑分（当前库）"}
@@ -683,7 +683,7 @@ export default function SettingsPage() {
                   type="button"
                   disabled={benchBusy}
                   onClick={() => void handleExportAndEvaluate(true)}
-                  className="btn btn--secondary btn-ghost"
+                  className="btn btn--soft-ok"
                 >
                   <Download className="w-3.5 h-3.5" />
                   导出脱敏金标准 JSON
@@ -691,7 +691,7 @@ export default function SettingsPage() {
                 <button
                   type="button"
                   onClick={() => setShowCustomJson((v) => !v)}
-                  className="btn btn--secondary btn-ghost"
+                  className="btn btn--soft-info"
                 >
                   {showCustomJson ? "收起外部 JSON" : "粘贴外部金标准评测"}
                 </button>
@@ -711,7 +711,7 @@ export default function SettingsPage() {
                       type="button"
                       disabled={benchBusy || !customDatasetJson.trim()}
                       onClick={() => void handleEvaluateCustomJson()}
-                      className="btn btn--primary btn-primary"
+                      className="btn btn--info"
                     >
                       <Activity className="w-3.5 h-3.5" />
                       评测此 JSON 数据集

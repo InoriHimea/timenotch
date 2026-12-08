@@ -111,7 +111,7 @@ export function ReconcileModal({
         style={{
           backgroundColor: "var(--surface)",
           borderColor: "var(--line-strong)",
-          boxShadow: "var(--shadow-lg)"
+          boxShadow: "var(--shadow-3)"
         }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -150,7 +150,7 @@ export function ReconcileModal({
                 max={5}
                 value={toleranceSec}
                 onChange={(e) => setToleranceSec(Number(e.target.value) || 1.0)}
-                className="cw-input !w-20 !py-1 text-xs"
+                className="input-cw font-mono-tech tabular-nums !w-20 !min-h-[32px] !py-1 !px-2.5 text-xs"
               />
               <span>秒</span>
             </label>

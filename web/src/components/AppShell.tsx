@@ -359,7 +359,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     className="w-1.5 h-1.5 rounded-full"
                     style={{ backgroundColor: overview?.ffmpegAvailable ? "var(--ok)" : "var(--warn)" }}
                   />
-                  v{overview?.version ?? "1.1.0"}
+                  v{overview?.version ?? "1.1.1"}
                 </span>
               </div>
             </Link>
@@ -928,7 +928,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* Mobile Floating Dock (<1024px) */}
       <nav
-        className="lg:hidden fixed bottom-3 inset-x-3 z-40 rounded-[14px] px-1.5 py-1.5 grid grid-cols-5 gap-1"
+        className="lg:hidden fixed bottom-3 inset-x-3 z-40 rounded-[14px] px-1.5 py-1.5 grid grid-cols-6 gap-1"
         style={{
           backgroundColor: "var(--tn-glass)",
           backdropFilter: "blur(12px)",

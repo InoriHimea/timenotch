@@ -10,6 +10,6 @@
     <Copyright>SPDX-FileCopyrightText: Copyright (C) 2026 InoriHimea and contributors</Copyright>
     <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/InoriHimea/timenotch</RepositoryUrl>
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
   </PropertyGroup>
 </Project>

@@ -95,3 +95,9 @@
 
 - 对应发版与流水线：版本号统一升级至 `1.1.0`（commit `43af032`，tag `v1.1.0`）；GitHub Actions CI（run `47870900071`）与 Release（run `47870900582`）全部绿色通过，成功发布多架构镜像 `ghcr.io/inorihimea/timenotch:1.1.0`（digest `sha256:b479f3fa…`）与 GitHub Release。
 - Unraid 现网升级与只读实证：通过 Docker Manager 用户模板更新至 `1.1.0` 并重建启动，容器 23s 内转 `Up (healthy)`，既有剧集/连接器/策略零丢失；现网实测 `/settings` HTTP 200、`/api/v1/settings/analyzer`（`snapToCut=true`）、`/api/v1/system/metrics`、`/playback-info`（`canRemuxHevcCopy=true`, `hasStyledAssSubtitles=true`）、`/api/v1/benchmark/export` 零路径泄漏以及 `POST /api/v1/system/backups` 生成真实 SQLite 在线热备份快照全部通过。
+
+## [已完成／本地已验证] T-017 — 系统设置页（`/settings`）布局对齐与设计系统样式修复（2026-12-08）
+
+- 根因与修复：补齐 `web/src/app/settings/page.tsx` 的 `max-w-[1440px] mx-auto px-4 sm:px-6` 主容器与卡片 `min-w-0`/`items-stretch` 对齐，消除卡片超出页头宽度并溢出的问题；全量替换误用的 `.cw-input` 与不存在变量（`--fg-*`/`--border-subtle`/`--bg-inset`/`--status-ok`）为 Design System v2 令牌、`.input-cw`、`.tn-divide-y` 与弹簧 `<Switch>`，并增加未保存修改提示徽章。
+- 关联排查修复：同步修正 `OperationsAndSecuritySection.tsx`、`ReconcileModal.tsx`（`.cw-input`→`.input-cw`、`--shadow-lg`→`--shadow-3`）及 `AppShell.tsx` 移动端底部导航栏 `grid-cols-5`→`grid-cols-6` 适配 6 个一级入口。
+- 验证证据（2026-12-08）：全仓库无效 token grep 归零；`pnpm --dir web typecheck` 0 错误、`pnpm --dir web test` 6/6 通过、`pnpm --dir web build` 10/10 静态路由导出并同步至 `wwwroot`；`dotnet test TimeNotch.sln -c Release` 62/62 通过；本地临时 Release 服务 + Headless Chrome 1920px 渲染截屏目视确认对齐与样式正常。

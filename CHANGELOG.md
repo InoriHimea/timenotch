@@ -2,6 +2,19 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.1.1] - 2026-12-08
+
+UI alignment and Design System v2 polish patch for `/settings` and companion v1.1.0 components.
+
+### Fixed
+
+- **Settings Page (`/settings`) Layout & Design System Alignment**:
+  - Wrapped `/settings` main body inside `max-w-[1440px] mx-auto px-4 sm:px-6` with equal-height (`items-stretch`) and `min-w-0` cards, fixing horizontal overflow and edge misalignment relative to `PageHeader` and navigation.
+  - Replaced invalid `.cw-input` class and non-existent CSS custom properties (`--fg-*`, `--border-subtle`, `--bg-inset`, `--status-ok`) in `settings/page.tsx` and `OperationsAndSecuritySection.tsx` with Design System v2 tokens (`--ink*`, `--line`, `--surface-2`, `--ok`), `.input-cw`, `.tn-divide-y`, and spring-animated `<Switch>` controls, plus added an unsaved-changes badge.
+- **Companion v1.1.0 UI Fixes**:
+  - Fixed tolerance input styling (`.cw-input` → `.input-cw`) and dialog shadow (`--shadow-lg` → `--shadow-3`) in `ReconcileModal.tsx`.
+  - Updated mobile floating Dock grid in `AppShell.tsx` from `grid-cols-5` to `grid-cols-6` so all 6 top-level navigation items stay on a single row.
+
 ## [1.1.0] - 2026-12-08
 
 Full-lifecycle trust, configurability, hardware transcoding, modular architecture, automated testing, and operational resilience release (`F-013` ~ `F-021`).

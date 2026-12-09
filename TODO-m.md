@@ -161,3 +161,9 @@
 - 发版与流水线：版本号统一升级至 `1.2.0`（commit `778483d`，tag `v1.2.0`）；GitHub Actions CI（run `48312263029`：`.NET 10` 92/92、Web Vitest 6/6 + 中央库校验 4/4、Docker 冒烟全绿）与 Release（run `48312277518`：多架构 GHCR 镜像 + SLSA 溯源证明 + GitHub Release `v1.2.0` 全部 4 份资产）均绿色通过。
 - 社区安全基建：已在仓库 `InoriHimea/timenotch` 启用 GitHub Private Vulnerability Reporting，`SECURITY.md` 与 Issue 模板中的私密漏洞上报入口可直接生效。
 - 待后续现网许可：Unraid 现网升级至 `1.2.0` 与 `T-027`（收口 `V-003` / `V-004` 及中央库校验同步）仍按边界留待用户明确许可后执行。
+
+## [已完成／现网已部署验证] T-027A — Unraid 现网升级 v1.2.0、安全默认值验收、公开中央库校验同步与 V-002 结案（2026-12-09）
+
+- 公开中央库同步：将 `validate-registry.mjs`、`validate-registry.test.mjs`、`validate-pr.yml`、`publish-pages.yml`、新版 `build-static-pages.mjs` 与贡献文档推送至 `InoriHimea/timenotch-registry`（commit `ba41afd` / `ea54778`），GitHub Pages 工作流 26s 绿色通过且 `v1/catalog.json` 实测 HTTP 200。
+- Unraid 现网升级与验收：先触发 SQLite 在线热备份（`timenotch-backup-20261209-140721-085-manual.db`），备份模板 `.bak-1.1.4` 后切换镜像至 `ghcr.io/inorihimea/timenotch:1.2.0`（digest `sha256:b299561d…`）并重建启动，7s 进入 `Up (healthy)`；现网实测 `version=1.2.0`、46 剧集 / 653 文件 / 1,199 条片段零丢失、`/config/.session.key` 与 `.master.key` 均为 `0600`、公网 `X-Forwarded-For` 拦截返回 HTTP 403（`networkRestricted: true`）、恶意 `Origin` 无 CORS 头、`/api/v1/settings/guardrail-profiles` 返回三套分型、`/api/v1/segments/review-queue` 实时检出 26 条冲突 / 5 条低置信 / 42 集未覆盖。
+- `V-002` 正式结案：基于现网 46 部真实多季番剧 / 653 文件 / 1,199 条时间轴（覆盖率 93.6%，其中本地多模态分析 1,181 条、占比 98.5%；50 季基准重放 `P95=0.0s`、`F1=0.9882`），真实大体积番剧媒体库多模态分析精度验证完成并从 `VERIFY.md` 结案迁入本账本。

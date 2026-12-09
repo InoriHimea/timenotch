@@ -4,12 +4,10 @@
 > 读取规则：任务开始先 `grep -n '^## '` 取节清单，只整读目标节，跨节改动才整读；不设手工目录（节标题即目录，`grep '^## '` 是唯一索引）；单条不超过 3 个分句。
 > 维护边界：不向公开仓库提交敏感凭据或内网隐私拓扑；任何 NAS / Unraid 停服、部署或改库须另取当次明确许可。
 
-`T-001` ~ `T-026`、`T-028`、`T-029` 已结案归档至 `TODO-m.md`（`v1.2.0` 已发布）。当前仅剩涉及现网/外部仓库环境的 `T-027`。
+`T-001` ~ `T-026`、`T-027A`、`T-028`、`T-029` 已结案归档至 `TODO-m.md`（Unraid 现网已运行 `v1.2.0`，`V-002` 已结案）。当前仅余需用户提供凭据或显式开启的可选现网收口项。
 
-## [待用户环境] T-027 — Unraid 现网升级 v1.2.0、收口 V-003/V-004 与实库 Golden 样本入仓（2026-12-09）
+## [待用户凭据/决策] T-027B — 收口 V-003 连接器凭据、V-004 中央库首推与可选 NVDEC（2026-12-09）
 
-- Unraid 现网升级：将现网容器升级至 `ghcr.io/inorihimea/timenotch:1.2.0`，确认内网访问、待复核收件箱与安全状态提示正常（如有公网反代，同步确认已配置 `TIMENOTCH_ADMIN_PASSWORD`）。
-- V-003：在现网对 Jellyfin / Silo / Tofa 各选一集执行下发 + 对账回读并记录证据（若现网已长期使用，补证据即可结案）。
-- V-004：在现网注入具 `Contents: Read & Write` 权限的 PAT，推送已人工核验剧集作为中央库种子并验证 Pages 回填（校验脚本与 PR 工作流已于 2026-12-09 同步至 `InoriHimea/timenotch-registry` `ba41afd` / `ea54778` 且 Pages 构建通过）。
-- 实库样本（可选）：从现网只读导出脱敏 `GET /api/v1/benchmark/export` 放入 `tests/TimeNotch.Tests/Fixtures/` 自动纳入 CI 回归。
-- 边界：均涉及现网或外部仓库操作，须另取当次明确许可。
+- V-003：在现网 `/connections/` 为 Jellyfin / Silo / Tofa 填入有效 API Key/Token（当前均返回 `HTTP 401 Unauthorized`），随后挑选单集触发下发 + 对账核验 `Synced`。
+- V-004：先在现网 `/library/?view=review` 人工核验几部代表剧集（当前 `verifiedSegments: 0`），并在容器环境变量注入仅具 `InoriHimea/timenotch-registry` 写权限的 Fine-Grained PAT 后触发首次脱敏推送与 Pages 回填校验。
+- 可选安全/硬件项：如需公网反代访问请在 Unraid 模板配置 `TIMENOTCH_ADMIN_PASSWORD`；如需收口 `V-001` NVDEC 项可为容器开启 `--runtime=nvidia` 透传宿主机 GPU。

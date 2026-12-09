@@ -807,7 +807,7 @@ public sealed class MediaArtworkAndStreamService
                     break;
                 case HardwareTranscodeMode.Vaapi:
                     args.AddRange([
-                        "-vf", "format=nv12,hwupload,scale_vaapi=w='min(1280,iw)':h=-2",
+                        "-vf", "scale='min(1280,iw)':-2,format=nv12,hwupload",
                         "-c:v", "h264_vaapi",
                         "-qp", "24",
                         "-g", "30"

@@ -2,6 +2,15 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.2.3] - 2026-12-09
+
+Fix VAAPI filter chain compatibility with open-source `intel-media-va-driver` (removes `scale_vaapi` VPP shader dependency).
+
+### Fixed
+
+- **VAAPI `h264_vaapi` Filter Chain (`MediaArtworkAndStreamService`)**:
+  - Switched the VAAPI video filter from `format=nv12,hwupload,scale_vaapi=...` to `scale='min(1280,iw)':-2,format=nv12,hwupload`, eliminating `VAProfile is not supported` failures on Intel GPUs running Debian/Ubuntu's open-source `intel-media-va-driver` so `h264_vaapi` encodes directly on GPU with zero software fallback.
+
 ## [1.2.2] - 2026-12-09
 
 Intel/AMD Linux VAAPI hardware transcoding fixes for dual-GPU hosts and full-pack zero-PAT registry export.

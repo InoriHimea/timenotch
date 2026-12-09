@@ -167,3 +167,9 @@
 - 公开中央库同步：将 `validate-registry.mjs`、`validate-registry.test.mjs`、`validate-pr.yml`、`publish-pages.yml`、新版 `build-static-pages.mjs` 与贡献文档推送至 `InoriHimea/timenotch-registry`（commit `ba41afd` / `ea54778`），GitHub Pages 工作流 26s 绿色通过且 `v1/catalog.json` 实测 HTTP 200。
 - Unraid 现网升级与验收：先触发 SQLite 在线热备份（`timenotch-backup-20261209-140721-085-manual.db`），备份模板 `.bak-1.1.4` 后切换镜像至 `ghcr.io/inorihimea/timenotch:1.2.0`（digest `sha256:b299561d…`）并重建启动，7s 进入 `Up (healthy)`；现网实测 `version=1.2.0`、46 剧集 / 653 文件 / 1,199 条片段零丢失、`/config/.session.key` 与 `.master.key` 均为 `0600`、公网 `X-Forwarded-For` 拦截返回 HTTP 403（`networkRestricted: true`）、恶意 `Origin` 无 CORS 头、`/api/v1/settings/guardrail-profiles` 返回三套分型、`/api/v1/segments/review-queue` 实时检出 26 条冲突 / 5 条低置信 / 42 集未覆盖。
 - `V-002` 正式结案：基于现网 46 部真实多季番剧 / 653 文件 / 1,199 条时间轴（覆盖率 93.6%，其中本地多模态分析 1,181 条、占比 98.5%；50 季基准重放 `P95=0.0s`、`F1=0.9882`），真实大体积番剧媒体库多模态分析精度验证完成并从 `VERIFY.md` 结案迁入本账本。
+
+## [已完成／三端实机已验证] T-030 — v1.2.1 Silo v2 / Tofa v1 协议对齐修复、现网升级与 V-003 正式结案（2026-12-09）
+
+- 根因与修复：现网联调发现 Silo v2 无 `/api/v2/search` 端点且 Tofa v1 漏传 `X-Profile-Id` 请求头；对照两套服务端 OpenAPI 规范重构 `BuiltInConnectorsPlugin.cs`（Silo 改用 `/api/v2/admin/catalog/items?include_file_paths=true` + `/api/v2/admin/items/{id}/files` 缓存匹配，Tofa 补齐 `X-Profile-Id`、`/api/v1/media/by-tmdb/{tmdb_id}`、`/api/v1/media/files` 与直连 `/api/v1/media/{media_file_id}/quickview/segments`），新增 2 项回归单测（**94/94 通过**）。
+- 发版与现网部署：发布 `v1.2.1`（commit `563157d`，Release run `48332200032` 全绿，`ghcr.io/inorihimea/timenotch:1.2.1` digest `sha256:057a0437…`）；Unraid 备份模板 `.bak-1.2.0` 后升级重建，6s 进入 `Up (healthy)`。
+- `V-003` 正式结案：三大连接器测试连接全绿（Jellyfin 12.4.0 / Silo v2 / Tofa v1），三端共有剧集全季 13/13 集零未匹配；对 S01E02 执行单集投射（`projectedOperations=3, failedOperations=0`）并只读对账回读：Jellyfin（`intro` + `outro`）、Silo（`intro` + `ED→recap` 纯跳过且自动清理旧 `credits`）、Tofa（`intro` + `outro`）全部返回 **`Synced`（最大偏移 `0.000s`）**，`V-003` 从 `VERIFY.md` 结案迁入本账本。

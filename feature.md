@@ -9,8 +9,8 @@
 
 ### 需求与边界
 
-- 已落地本地模板与校验：`deploy/registry-template/` 已内置 `validate-registry.mjs`（严格 Schema、隐私防泄露、边界/位置/重叠护栏、`±1500ms` 时长桶冲突检测、信任汇总）与 `validate-pr.yml`，`build-static-pages.mjs` 已输出 `verified_segment_count` 与 `trust_tier`。
-- 剩余待完成：`V-004` 注入 PAT 完成现网非空种子推送、将上述校验与工作流同步至公开仓库 `InoriHimea/timenotch-registry`，以及评估与 AniSkip / TheIntroDB 的双向回馈。
+- 已落地本地模板并同步至公开中央库：`deploy/registry-template/` 与 `InoriHimea/timenotch-registry`（`ba41afd` / `ea54778`）均已上线 `validate-registry.mjs`（严格 Schema、隐私防泄露、边界/位置/重叠护栏、`±1500ms` 时长桶冲突检测、信任汇总）、`validate-pr.yml`、`build-static-pages.mjs`（`verified_segment_count` / `trust_tier`）与贡献文档，GitHub Pages 自动构建已验证通过。
+- 剩余待完成：`V-004` 注入 PAT 完成现网非空种子推送，以及评估与 AniSkip / TheIntroDB 的双向回馈。
 
 ## [提议] F-026 — 分发与生态：Unraid CA 上架与 Jellyfin 拉取式 Provider（2026-12-09）
 

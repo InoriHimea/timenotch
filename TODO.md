@@ -10,6 +10,6 @@
 
 - Unraid 现网升级：将现网容器升级至 `ghcr.io/inorihimea/timenotch:1.2.0`，确认内网访问、待复核收件箱与安全状态提示正常（如有公网反代，同步确认已配置 `TIMENOTCH_ADMIN_PASSWORD`）。
 - V-003：在现网对 Jellyfin / Silo / Tofa 各选一集执行下发 + 对账回读并记录证据（若现网已长期使用，补证据即可结案）。
-- V-004：注入具 `Contents: Read & Write` 权限的 PAT，推送现网已人工核验剧集作为中央库种子，并将 `deploy/registry-template` 的 `validate-registry.mjs` + `validate-pr.yml` 同步至 `InoriHimea/timenotch-registry`。
+- V-004：在现网注入具 `Contents: Read & Write` 权限的 PAT，推送已人工核验剧集作为中央库种子并验证 Pages 回填（校验脚本与 PR 工作流已于 2026-12-09 同步至 `InoriHimea/timenotch-registry` `ba41afd` / `ea54778` 且 Pages 构建通过）。
 - 实库样本（可选）：从现网只读导出脱敏 `GET /api/v1/benchmark/export` 放入 `tests/TimeNotch.Tests/Fixtures/` 自动纳入 CI 回归。
 - 边界：均涉及现网或外部仓库操作，须另取当次明确许可。

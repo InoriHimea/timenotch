@@ -129,3 +129,9 @@
 - 对应发版与流水线：版本号升级至 `1.1.3`（commit `fe87fbf`，tag `v1.1.3`）；GitHub Actions CI（run `48111866601`）与 Release（run `48111866515`）均绿色通过，发布多架构镜像 `ghcr.io/inorihimea/timenotch:1.1.3`（digest `sha256:faee0834…`）。
 - Unraid 现网升级与验证：通过 Docker Manager 模板更新至 `1.1.3` 并重建启动，7s 内进入 `Up (healthy)`；对 `梅比烏斯之塵 S01E03`（2 份文件）执行 `RebuildAuto` 后，精修台播放时长已实时修正为 `1419.968s`（`23:39.97`），61 分钟异常 `AD` 彻底清除（全库 `Commercial` 6→4、冲突 24→22）。
 
+## [已完成／现网已部署验证] T-023 — v1.1.4 历史脏 `DurationMs` 自愈回写、上游 Chromaprint 精确步长同步与现网验收（2026-12-09）
+
+- 算法与自愈修复：同步上游 `intro-skipper`（`1380a65`/`f011738`）将 `FFmpegMediaProbeService.ChromaprintSampleDuration` 修正为精确整数 hop `1365.0 / 11025.0`；在 `LocalMultiModalAnalyzers.cs` 与 `TimeNotchEngine.cs` 支持对偏差 >2s 的历史脏 `DurationMs` 自动回写并刷新上下文。
+- 发版与流水线：版本号升级至 `1.1.4`（commit `b56cd99`，tag `v1.1.4`）；GitHub Actions CI（run `48226332807`）与 Release（run `48226332349`）全部绿色通过，发布 `ghcr.io/inorihimea/timenotch:1.1.4`（digest `sha256:2da15c18…`）。
+- Unraid 现网升级与实测验收：通过 Docker Manager 模板更新至 `1.1.4`（7s 进入 `Up (healthy)`）；重跑 `梅比烏斯之塵 S01E03`（2 份文件）后库内 `durationMs` 全部自愈为 `1419968`（`00:23:39.968`），正确仲裁产出 `Intro 0.00–87.00s` + `Credits 1328.00–1419.97s`，零假 `AD` 零误判 `Recap`。
+

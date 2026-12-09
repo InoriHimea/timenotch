@@ -2,6 +2,17 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.1.4] - 2026-12-09
+
+Legacy catalog duration self-healing and upstream `intro-skipper` Chromaprint hop precision fix.
+
+### Fixed
+
+- **Legacy Catalog `DurationMs` Self-Healing**:
+  - Updated `ChapterAnalyzer` (`LocalMultiModalAnalyzers.cs`) and `TimeNotchEngine.cs` so re-scanning or running `RebuildAuto` on previously ingested files with stale/inflated `DurationMs` (deviation `> 2s`) persists the corrected stream duration back to the catalog and refreshes in-flight season context before arbitration.
+- **Chromaprint Hop Constant Precision (ported from `intro-skipper` `1380a65` / `f011738`)**:
+  - Updated `FFmpegMediaProbeService.ChromaprintSampleDuration` from `4096.0 / 11025.0 / 3.0` to Chromaprint's exact integer hop `1365.0 / 11025.0` (`≈ 0.12381s`), eliminating ~0.15s linear drift across a 10-minute fingerprint window.
+
 ## [1.1.3] - 2026-12-09
 
 Malformed MKV duration immunity, Commercial/Recap/Preview arbitration guardrails, and Workbench ruler polish.

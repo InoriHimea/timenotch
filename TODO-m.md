@@ -124,3 +124,8 @@
 - 仲裁与 `.edl` 护栏：在 `EdlSeedImporter` 解析前按已知片长截齐并拒收异常超长 `Commercial`（>300s 或超片长 25%）；在 `ProvenanceArbiter.ApplyDomainSanityGuardrails` 补齐 `Commercial` / `Recap` / `Preview` 时长与位置护栏（`ManualUser` 仍无条件保留）。
 - 精修台 UI 与验证：在 `WorkbenchRuler.tsx` 当 `IN`/`OUT` 手柄横向距离 <7.5% 时自动错位避让；新增 3 条回归单测，`dotnet test TimeNotch.sln -c Release` **65/65 通过**，`pnpm --dir web typecheck / test (6/6) / build (10/10)` 全通过。
 
+## [已完成／现网已部署验证] T-022 — v1.1.3 补丁发版、GHCR 镜像构建与 Unraid 现网升级验证（2026-12-09）
+
+- 对应发版与流水线：版本号升级至 `1.1.3`（commit `fe87fbf`，tag `v1.1.3`）；GitHub Actions CI（run `48111866601`）与 Release（run `48111866515`）均绿色通过，发布多架构镜像 `ghcr.io/inorihimea/timenotch:1.1.3`（digest `sha256:faee0834…`）。
+- Unraid 现网升级与验证：通过 Docker Manager 模板更新至 `1.1.3` 并重建启动，7s 内进入 `Up (healthy)`；对 `梅比烏斯之塵 S01E03`（2 份文件）执行 `RebuildAuto` 后，精修台播放时长已实时修正为 `1419.968s`（`23:39.97`），61 分钟异常 `AD` 彻底清除（全库 `Commercial` 6→4、冲突 24→22）。
+

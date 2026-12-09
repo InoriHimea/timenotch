@@ -47,7 +47,9 @@ public sealed partial class EmbeddedChapterAnalyzer(
                 continue;
             }
 
-            if (probe.DurationMs > 0 && file.DurationMs <= 0 && dataStore is not null)
+            if (probe.DurationMs > 0 &&
+                (file.DurationMs <= 0 || Math.Abs(probe.DurationMs - file.DurationMs) > 2000) &&
+                dataStore is not null)
             {
                 await dataStore.MediaCatalog.UpsertMediaFileAsync(file with { DurationMs = probe.DurationMs }, ct);
             }

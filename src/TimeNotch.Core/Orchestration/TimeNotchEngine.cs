@@ -759,16 +759,22 @@ public sealed partial class TimeNotchEngine(
                 }
                 try
                 {
-                    // Refresh any files whose DurationMs was probed and persisted by an earlier analyzer
+                    // Refresh any files whose DurationMs was newly probed or self-healed by an earlier analyzer
                     for (var i = 0; i < seasonContextFiles.Count; i++)
                     {
-                        if (seasonContextFiles[i].DurationMs <= 0)
+                        var refreshed = await dataStore.MediaCatalog.GetMediaFileAsync(seasonContextFiles[i].MediaFileId, ct);
+                        if (refreshed is { DurationMs: > 0 } && refreshed.DurationMs != seasonContextFiles[i].DurationMs)
                         {
-                            var refreshed = await dataStore.MediaCatalog.GetMediaFileAsync(seasonContextFiles[i].MediaFileId, ct);
-                            if (refreshed is { DurationMs: > 0 })
-                            {
-                                seasonContextFiles[i] = refreshed;
-                            }
+                            seasonContextFiles[i] = refreshed;
+                        }
+                    }
+
+                    for (var i = 0; i < groupTargets.Count; i++)
+                    {
+                        var refreshed = await dataStore.MediaCatalog.GetMediaFileAsync(groupTargets[i].MediaFileId, ct);
+                        if (refreshed is { DurationMs: > 0 } && refreshed.DurationMs != groupTargets[i].DurationMs)
+                        {
+                            groupTargets[i] = refreshed;
                         }
                     }
 

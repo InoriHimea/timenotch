@@ -59,7 +59,12 @@ public sealed record KeyframeVisualPage(
 
 public sealed partial class FFmpegMediaProbeService
 {
-    public const double ChromaprintSampleDuration = 4096.0 / 11025.0 / 3.0;
+    /// <summary>
+    /// Duration in seconds of one Chromaprint fingerprint point (hop duration).
+    /// Chromaprint uses integer division <c>4096 / 3 = 1365</c> samples at 11025 Hz (≈ 0.12381s).
+    /// Ported from upstream intro-skipper commits 1380a65 / f011738.
+    /// </summary>
+    public const double ChromaprintSampleDuration = 1365.0 / 11025.0;
     private bool? _cudaSupported;
 
     public string FFmpegExecutable { get; set; } = Environment.GetEnvironmentVariable("TIMENOTCH_FFMPEG_PATH") ?? "ffmpeg";

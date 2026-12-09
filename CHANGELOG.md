@@ -2,6 +2,21 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.2.2] - 2026-12-09
+
+Intel/AMD Linux VAAPI hardware transcoding fixes for dual-GPU hosts and full-pack zero-PAT registry export.
+
+### Fixed
+
+- **VAAPI Hardware Transcode Drivers & Dual-GPU DRI Node Selection**:
+  - Bundled `intel-media-va-driver` and `mesa-va-drivers` on `linux/amd64` in `deploy/Dockerfile` so VAAPI works out of the box when `/dev/dri` is passed through.
+  - Added `MediaArtworkAndStreamService.ResolveVaapiDevicePath` to inspect `/sys/class/drm/renderD*/device/driver` and automatically select the Intel (`i915`/`xe`) or AMD (`amdgpu`) render node on dual-GPU hosts where `/dev/dri/renderD128` belongs to NVIDIA, and prioritized `VAAPI` ahead of `QSV` in `Auto` mode for standard Linux containers.
+
+### Added
+
+- **Full Sanitized Registry Pack Export (`?all=true`)**:
+  - Extended `POST /api/v1/registry/preview?all=true` to return all sanitized registry packs (without requiring `TIMENOTCH_REGISTRY_TOKEN`) for zero-PAT PR contributions.
+
 ## [1.2.1] - 2026-12-09
 
 Real-world Silo v2 and Tofa v1 connector resolution fixes validated against live server OpenAPI specifications.

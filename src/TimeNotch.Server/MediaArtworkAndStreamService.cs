@@ -530,7 +530,7 @@ public sealed class MediaArtworkAndStreamService
             SubtitleTracks: subtitleTracks,
             CanRemuxHevcCopy: videoIsHevc,
             CanCopyAudio: audioMp4CopySafe,
-            TranscodeEncoder: ResolveEffectiveEncoderName(HardwareTranscodeMode.Auto, availableHw, "/dev/dri/renderD128"),
+            TranscodeEncoder: ResolveEffectiveEncoderName(HardwareTranscodeMode.Auto, availableHw, ResolveVaapiDevicePath(null)),
             AvailableHardwareEncoders: availableHw,
             HasStyledAssSubtitles: hasStyledAss);
 
@@ -605,6 +605,75 @@ public sealed class MediaArtworkAndStreamService
         }
     }
 
+    /// <summary>
+    /// Resolves the best VAAPI-capable DRI render node. On dual-GPU hosts where /dev/dri/renderD128 belongs to
+    /// NVIDIA and /dev/dri/renderD129 belongs to Intel i915/xe or AMD amdgpu, prefers the non-NVIDIA render node.
+    /// </summary>
+    public static string ResolveVaapiDevicePath(string? configuredPath)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredPath) &&
+            !string.Equals(configuredPath.Trim(), "/dev/dri/renderD128", StringComparison.Ordinal) &&
+            File.Exists(configuredPath.Trim()))
+        {
+            return configuredPath.Trim();
+        }
+
+        if (Directory.Exists("/dev/dri"))
+        {
+            var renderNodes = Directory.EnumerateFiles("/dev/dri", "renderD*")
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .ToList();
+
+            if (renderNodes.Count > 0)
+            {
+                foreach (var node in renderNodes)
+                {
+                    var name = Path.GetFileName(node);
+                    var driverLink = $"/sys/class/drm/{name}/device/driver";
+                    try
+                    {
+                        var target = File.ResolveLinkTarget(driverLink, returnFinalTarget: true)?.Name;
+                        if (!string.IsNullOrWhiteSpace(target) &&
+                            (target.Equals("i915", StringComparison.OrdinalIgnoreCase) ||
+                             target.Equals("xe", StringComparison.OrdinalIgnoreCase) ||
+                             target.Equals("amdgpu", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            return node;
+                        }
+                    }
+                    catch
+                    {
+                        // ignore sysfs errors
+                    }
+                }
+
+                foreach (var node in renderNodes)
+                {
+                    var name = Path.GetFileName(node);
+                    var driverLink = $"/sys/class/drm/{name}/device/driver";
+                    try
+                    {
+                        var target = File.ResolveLinkTarget(driverLink, returnFinalTarget: true)?.Name;
+                        if (string.IsNullOrWhiteSpace(target) ||
+                            (!target.Contains("nvidia", StringComparison.OrdinalIgnoreCase) &&
+                             !target.Contains("nouveau", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            return node;
+                        }
+                    }
+                    catch
+                    {
+                        return node;
+                    }
+                }
+
+                return renderNodes[0];
+            }
+        }
+
+        return string.IsNullOrWhiteSpace(configuredPath) ? "/dev/dri/renderD128" : configuredPath.Trim();
+    }
+
     public HardwareTranscodeMode ResolveEffectiveTranscodeMode(
         HardwareTranscodeMode requestedMode,
         IReadOnlyList<string> availableEncoders,
@@ -615,13 +684,15 @@ public sealed class MediaArtworkAndStreamService
             return HardwareTranscodeMode.Software;
         }
 
+        var effectiveVaapiDevice = ResolveVaapiDevicePath(vaapiDevicePath);
+
         bool CanUse(HardwareTranscodeMode mode, string encoderName)
         {
             if (_failedHwEncoders.ContainsKey(mode))
             {
                 return false;
             }
-            if (mode == HardwareTranscodeMode.Vaapi && !File.Exists(vaapiDevicePath))
+            if (mode == HardwareTranscodeMode.Vaapi && !File.Exists(effectiveVaapiDevice))
             {
                 return false;
             }
@@ -635,10 +706,10 @@ public sealed class MediaArtworkAndStreamService
         if (requestedMode == HardwareTranscodeMode.Vaapi)
             return CanUse(HardwareTranscodeMode.Vaapi, "h264_vaapi") ? HardwareTranscodeMode.Vaapi : HardwareTranscodeMode.Software;
 
-        // Auto priority: NVENC -> QSV -> VAAPI -> Software
+        // Auto priority: NVENC -> VAAPI (works out-of-the-box with Linux Intel/AMD VA drivers) -> QSV -> Software
         if (CanUse(HardwareTranscodeMode.Nvenc, "h264_nvenc")) return HardwareTranscodeMode.Nvenc;
-        if (CanUse(HardwareTranscodeMode.Qsv, "h264_qsv")) return HardwareTranscodeMode.Qsv;
         if (CanUse(HardwareTranscodeMode.Vaapi, "h264_vaapi")) return HardwareTranscodeMode.Vaapi;
+        if (CanUse(HardwareTranscodeMode.Qsv, "h264_qsv")) return HardwareTranscodeMode.Qsv;
         return HardwareTranscodeMode.Software;
     }
 
@@ -809,11 +880,12 @@ public sealed class MediaArtworkAndStreamService
         string vaapiDevicePath = "/dev/dri/renderD128")
     {
         var selectedAudioIdx = Math.Max(0, audioOrderIndex ?? 0);
+        var effectiveVaapiDevice = ResolveVaapiDevicePath(vaapiDevicePath);
         var availableHw = await ProbeAvailableHardwareEncodersAsync(ct);
-        var effectiveMode = ResolveEffectiveTranscodeMode(requestedTranscodeMode, availableHw, vaapiDevicePath);
+        var effectiveMode = ResolveEffectiveTranscodeMode(requestedTranscodeMode, availableHw, effectiveVaapiDevice);
 
         var streamed = await TryStreamWithModeAsync(
-            file, startSeconds, info, selectedAudioIdx, forceVideoTranscode, allowHevcCopy, effectiveMode, vaapiDevicePath, response, ct);
+            file, startSeconds, info, selectedAudioIdx, forceVideoTranscode, allowHevcCopy, effectiveMode, effectiveVaapiDevice, response, ct);
 
         if (!streamed && effectiveMode != HardwareTranscodeMode.Software && !ct.IsCancellationRequested)
         {

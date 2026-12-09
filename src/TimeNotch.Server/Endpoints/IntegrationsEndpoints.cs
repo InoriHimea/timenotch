@@ -152,7 +152,7 @@ public static class IntegrationsEndpoints
             },
             statusCode: StatusCodes.Status405MethodNotAllowed));
 
-        api.MapPost("/registry/preview", async (CancellationToken ct) =>
+        api.MapPost("/registry/preview", async (bool? all, CancellationToken ct) =>
         {
             var cfg = RegistryConfigResolver.Resolve(await dataStore.Settings.GetRegistryConfigAsync(ct)).Config;
             var provider = pluginRegistry.RegistrySyncProviders.FirstOrDefault(
@@ -163,7 +163,7 @@ public static class IntegrationsEndpoints
             var allFiles = await dataStore.MediaCatalog.ListMediaFilesAsync(ct: ct);
             var allSegments = await dataStore.Segments.ListSegmentsAsync(ct: ct);
             var packs = provider.BuildSanitizedPacks(cfg, allSeries, allFiles, allSegments);
-            return Results.Ok(new { packCount = packs.Count, packs = packs.Take(20) });
+            return Results.Ok(new { packCount = packs.Count, packs = (all ?? false) ? packs : packs.Take(20).ToList() });
         });
 
         api.MapPost("/registry/push", async (CancellationToken ct) =>

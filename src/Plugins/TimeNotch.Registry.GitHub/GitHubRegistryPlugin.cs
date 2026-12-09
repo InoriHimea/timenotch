@@ -217,27 +217,58 @@ public sealed class GitHubRegistryProvider(
                 .OrderBy(eg => eg.Key)
                 .Select(eg =>
                 {
-                    var variants = eg
-                        .GroupBy(v => v.Segment.DurationMs > 0 ? v.Segment.DurationMs : v.File.DurationMs)
-                        .OrderBy(vg => vg.Key)
-                        .Select(vg => new RegistryVariantEntry
+                    // Cluster files whose durations fall within ±1500ms into a single variant bucket so
+                    // duplicate/multi-release files of the same cut never collide or emit duplicate kinds.
+                    var orderedByDur = eg
+                        .Select(v => (DurMs: v.Segment.DurationMs > 0 ? v.Segment.DurationMs : v.File.DurationMs, Item: v))
+                        .Where(x => x.DurMs > 0)
+                        .OrderBy(x => x.DurMs)
+                        .ToList();
+
+                    var clusters = new List<(long AnchorDurMs, List<(CanonicalSegment Segment, MediaFileItem File)> Items)>();
+                    foreach (var entry in orderedByDur)
+                    {
+                        if (clusters.Count == 0 ||
+                            Math.Abs(entry.DurMs - clusters[^1].AnchorDurMs) > DurationVariantMatcher.DefaultToleranceMs)
                         {
-                            DurationMs = vg.Key,
-                            Segments =
-                            [
-                                .. vg.OrderBy(s => s.Segment.StartSeconds)
-                                     .ThenBy(s => s.Segment.Kind)
-                                     .Select(s => new RegistrySegmentEntry
-                                     {
-                                         Kind = s.Segment.Kind.ToString().ToLowerInvariant(),
-                                         StartSeconds = Math.Round(s.Segment.StartSeconds, 3),
-                                         EndSeconds = Math.Round(s.Segment.EndSeconds, 3),
-                                         Origin = s.Segment.Provenance.OriginKind.ToString(),
-                                         Provider = s.Segment.Provenance.ProviderId,
-                                         Confidence = Math.Round(s.Segment.Provenance.Confidence, 3),
-                                         Verified = s.Segment.Provenance.VerificationState == SegmentVerificationState.UserVerified
-                                     })
-                            ]
+                            clusters.Add((entry.DurMs, [entry.Item]));
+                        }
+                        else
+                        {
+                            clusters[^1].Items.Add(entry.Item);
+                        }
+                    }
+
+                    var variants = clusters
+                        .Select(cluster =>
+                        {
+                            var deduped = cluster.Items
+                                .GroupBy(s => s.Segment.Kind)
+                                .Select(kg => kg
+                                    .OrderByDescending(s => s.Segment.Provenance.VerificationState == SegmentVerificationState.UserVerified)
+                                    .ThenByDescending(s => (int)s.Segment.Provenance.OriginKind)
+                                    .ThenByDescending(s => s.Segment.Provenance.Confidence)
+                                    .ThenByDescending(s => s.Segment.UpdatedAtUtc)
+                                    .First())
+                                .OrderBy(s => s.Segment.StartSeconds)
+                                .ThenBy(s => s.Segment.Kind)
+                                .Select(s => new RegistrySegmentEntry
+                                {
+                                    Kind = s.Segment.Kind.ToString().ToLowerInvariant(),
+                                    StartSeconds = Math.Round(s.Segment.StartSeconds, 3),
+                                    EndSeconds = Math.Round(s.Segment.EndSeconds, 3),
+                                    Origin = s.Segment.Provenance.OriginKind.ToString(),
+                                    Provider = s.Segment.Provenance.ProviderId,
+                                    Confidence = Math.Round(s.Segment.Provenance.Confidence, 3),
+                                    Verified = s.Segment.Provenance.VerificationState == SegmentVerificationState.UserVerified
+                                })
+                                .ToList();
+
+                            return new RegistryVariantEntry
+                            {
+                                DurationMs = cluster.AnchorDurMs,
+                                Segments = deduped
+                            };
                         })
                         .ToList();
 

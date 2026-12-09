@@ -2,6 +2,13 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Central Registry Multi-File Variant Clustering & Deduplication (`GitHubRegistryPlugin`)**:
+  - Updated `BuildSanitizedPacks` to cluster near-identical file durations (`±1500ms`) into a single variant bucket and deduplicate segments per `SegmentKind` (preferring `UserVerified` > higher `OriginKind` > higher `Confidence`), preventing duplicate kinds or colliding variant buckets when an episode has multiple video releases in the library.
+
 ## [1.2.3] - 2026-12-09
 
 Fix VAAPI filter chain compatibility with open-source `intel-media-va-driver` (removes `scale_vaapi` VPP shader dependency).

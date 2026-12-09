@@ -109,6 +109,78 @@ public sealed class GitHubRegistryAndEngineIntegrationTests
     }
 
     [Fact]
+    public void GitHubRegistry_ClustersNearIdenticalDurationsAndDeduplicatesKindsAcrossDuplicateFiles()
+    {
+        var series = new MediaSeries
+        {
+            Title = "Multi-Release Anime",
+            RootPath = "/media/multi",
+            ProviderIds = new ExternalProviderIds { TmdbId = "98865" }
+        };
+
+        var fileA = new MediaFileItem
+        {
+            SeriesId = series.SeriesId,
+            SeasonNumber = 1,
+            EpisodeNumber = 3,
+            Title = "EP03 Copy A",
+            StorageMountId = "m1",
+            RelativePath = "ep03-a.mkv",
+            CanonicalPath = "/media/multi/ep03-a.mkv",
+            DurationMs = 1_419_968
+        };
+        // Second file of same episode within ±1500ms tolerance
+        var fileB = fileA with { MediaFileId = Guid.NewGuid(), Title = "EP03 Copy B", DurationMs = 1_420_400 };
+
+        var segments = new[]
+        {
+            new CanonicalSegment
+            {
+                MediaFileId = fileA.MediaFileId,
+                SeriesId = series.SeriesId,
+                Kind = SegmentKind.Intro,
+                StartSeconds = 0,
+                EndSeconds = 87,
+                DurationMs = fileA.DurationMs,
+                Provenance = new SegmentProvenance
+                {
+                    OriginKind = SegmentOriginKind.LocalAnalysis,
+                    ProviderId = "analyzer.chromaprint",
+                    Confidence = 0.90
+                }
+            },
+            new CanonicalSegment
+            {
+                MediaFileId = fileB.MediaFileId,
+                SeriesId = series.SeriesId,
+                Kind = SegmentKind.Intro,
+                StartSeconds = 0,
+                EndSeconds = 87.5,
+                DurationMs = fileB.DurationMs,
+                Provenance = new SegmentProvenance
+                {
+                    OriginKind = SegmentOriginKind.ManualUser,
+                    ProviderId = "manual.workbench",
+                    Confidence = 1.0,
+                    VerificationState = SegmentVerificationState.UserVerified
+                }
+            }
+        };
+
+        var provider = new GitHubRegistryProvider(new AesGcmSecretProtector(new byte[32]), () => new HttpClient());
+        var packs = provider.BuildSanitizedPacks(new RegistrySyncConfig(), [series], [fileA, fileB], segments);
+        var s01 = Assert.Single(packs, p => p.RelativeGitPath.EndsWith("/s01.json", StringComparison.Ordinal));
+        var parsed = JsonSerializer.Deserialize<RegistrySeasonPack>(s01.JsonContent)!;
+
+        var ep = Assert.Single(parsed.Episodes);
+        var variant = Assert.Single(ep.Variants);
+        var seg = Assert.Single(variant.Segments);
+        Assert.Equal("intro", seg.Kind);
+        Assert.True(seg.Verified);
+        Assert.Equal(87.5, seg.EndSeconds);
+    }
+
+    [Fact]
     public void CjkSubtitleAndChapterAnalyzers_DetectAnimePreviewAndOpEd()
     {
         var cues = new[]

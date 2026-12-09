@@ -135,3 +135,23 @@
 - 发版与流水线：版本号升级至 `1.1.4`（commit `b56cd99`，tag `v1.1.4`）；GitHub Actions CI（run `48226332807`）与 Release（run `48226332349`）全部绿色通过，发布 `ghcr.io/inorihimea/timenotch:1.1.4`（digest `sha256:2da15c18…`）。
 - Unraid 现网升级与实测验收：通过 Docker Manager 模板更新至 `1.1.4`（7s 进入 `Up (healthy)`）；重跑 `梅比烏斯之塵 S01E03`（2 份文件）后库内 `durationMs` 全部自愈为 `1419968`（`00:23:39.968`），正确仲裁产出 `Intro 0.00–87.00s` + `Credits 1328.00–1419.97s`，零假 `AD` 零误判 `Recap`。
 
+
+## [已完成／本地已验证] T-024 — F-022 安全默认值实现与回归（2026-12-09）
+
+- 安全修复与加固：重构 `OptionalAuthService` 改用独立随机 32B `.session.key`（POSIX `0600`）+ 密码摘要派生签名密钥并升级 `tn2` 令牌，同步加固 `.master.key` 为 `0600`；新增 `SecurityGuards.cs`（`NetworkAccessGuard` 仅放行回环/私网/CGNAT/ULA 并校验全链路代理头、`LoginAttemptThrottle` 15 分钟 10 次失败限流）；`Program.cs` 移除 `AllowAnyOrigin` CORS 改白名单（`TIMENOTCH_CORS_ORIGINS`），并收紧 Webhook 免鉴权仅限 `POST /api/v1/webhooks/{source}` 保护 `GET /api/v1/webhooks/queue`；前端 `AppShell.tsx` / `OperationsAndSecuritySection.tsx` 补齐公网拦截 403 锁屏与状态提示，同步更新部署模板与 `README.md` / `CHANGELOG.md`。
+- 验证证据（2026-12-09）：独立 worktree 实证复现 v1.1.4 离线伪造 `tn1` cookie 绕过登录（HTTP 200），修复后返回 HTTP 401；新增 `SecurityHardeningTests` 24 项用例，`dotnet build TimeNotch.sln -c Release` 0 警告 0 错误，`dotnet test TimeNotch.sln -c Release` **89/89 通过**，`pnpm --dir web typecheck / test (6/6) / build` 全绿，Release 实机冒烟通过（内网 200、反代公网 403、恶意 Origin 无 CORS、`.session.key` `0600`）。
+
+## [已完成／本地已验证] T-025 — F-023 社区基础设施文档与模板（2026-12-09）
+
+- 交付物：新增 `README.en.md`（与 `README.md` 互链）、`CONTRIBUTING.md`、`SECURITY.md`（含私密漏洞报告渠道与 `< 1.2.0` 会话伪造安全公告）、`CODE_OF_CONDUCT.md`、`.github/ISSUE_TEMPLATE/`（`accuracy.yml` / `bug_report.yml` / `feature_request.yml` / `config.yml`）与 `.github/pull_request_template.md`。
+- 校验证据（2026-12-09）：全部 Markdown 相对链接 0 断链，4 个 Issue Template YAML 解析通过，`deploy/unraid/my-timenotch.xml` `xmllint` 通过。
+
+## [已完成／本地已验证] T-028 — F-024 分型护栏配置表、Golden 回归夹具与待复核收件箱（2026-12-09）
+
+- 后端与基准：新增 `SegmentGuardrailProfiles.cs` 集中管理 `Anime`/`Series`/`Movie` 阈值并重构 `ProvenanceArbiter`；扩展 `AccuracyBenchmarkRunner` 支持 `ParseDatasetJson` 与 `CompareProfiles` A/B 指标差值对比；新增 `tests/TimeNotch.Tests/Fixtures/realworld-regressions.golden.json` 纳入 CI 自动回归；新增 `GetReviewQueueAsync` 与 `GET /api/v1/segments/review-queue`、`GET /api/v1/settings/guardrail-profiles`。
+- 前端与验证：在 `web/src/app/library/page.tsx` 新增「待复核」收件箱视图（冲突/低置信/未覆盖筛选 + 一键跳转精修台）；`dotnet test TimeNotch.sln -c Release` **92/92 通过**，`pnpm --dir web typecheck / test (6/6) / build` 全绿。
+
+## [已完成／本地模板已验证] T-029 — F-025 中央库 PR 校验脚本与工作流模板（2026-12-09）
+
+- 交付物：在 `deploy/registry-template/` 新增零依赖 `scripts/validate-registry.mjs`（严格 Schema、路径/凭据防泄露、时长边界、位置护栏、跨类型重叠、`±1500ms` 变体桶冲突检测与 Markdown 信任汇总）、`scripts/validate-registry.test.mjs` 与 `.github/workflows/validate-pr.yml`，并在 `publish-pages.yml` 与主仓 `.github/workflows/ci.yml` 接入自动门禁；`build-static-pages.mjs` 同步输出 `verified_segment_count` 与 `trust_tier`。
+- 校验证据（2026-12-09）：`node --test deploy/registry-template/scripts/validate-registry.test.mjs` **4/4 通过**，全部 Workflow YAML 校验通过。

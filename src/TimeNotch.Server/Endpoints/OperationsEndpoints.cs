@@ -18,7 +18,7 @@ public static class OperationsEndpoints
         SqliteBackupService backupService,
         OptionalAuthService authService)
     {
-        api.MapGet("/system/metrics", async (CancellationToken ct) =>
+        api.MapGet("/system/metrics", async (NetworkAccessGuard networkGuard, CancellationToken ct) =>
         {
             var series = await dataStore.MediaCatalog.ListSeriesAsync(ct);
             var files = await dataStore.MediaCatalog.ListMediaFilesAsync(null, null, ct);
@@ -79,7 +79,9 @@ public static class OperationsEndpoints
                     passwordLoginEnabled = authService.PasswordLoginEnabled,
                     apiKeyEnabled = authService.ApiKeyEnabled,
                     webhookSecretEnabled = authService.WebhookSecretEnabled,
-                    mediaStreamExposedWithoutAuth = !authService.AuthRequired
+                    mediaStreamExposedWithoutAuth = !authService.AuthRequired,
+                    networkRestricted = !authService.AuthRequired && !networkGuard.AllowPublicUnauthenticated,
+                    publicUnauthenticatedAllowed = !authService.AuthRequired && networkGuard.AllowPublicUnauthenticated
                 }
             });
         });

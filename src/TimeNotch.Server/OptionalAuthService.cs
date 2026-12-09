@@ -15,19 +15,75 @@ public sealed class OptionalAuthService
     private readonly string? _webhookSecret;
     private readonly byte[] _hmacKey;
 
+    private const string TokenPrefix = "tn2";
+
+    /// <param name="signingKey">
+    /// Secret random key material (>= 32 bytes) used to sign session cookies. When omitted, an ephemeral
+    /// random key is generated (sessions do not survive restarts). Production hosts must pass the contents of
+    /// <see cref="LoadOrCreateSigningKey"/>; never derive it from public/predictable data such as file paths.
+    /// </param>
     public OptionalAuthService(
         string? adminPassword = null,
         string? apiKey = null,
         string? webhookSecret = null,
-        string? signingSeed = null)
+        byte[]? signingKey = null)
     {
         _adminPassword = NormalizeSecret(adminPassword ?? Environment.GetEnvironmentVariable("TIMENOTCH_ADMIN_PASSWORD"));
         _apiKey = NormalizeSecret(apiKey ?? Environment.GetEnvironmentVariable("TIMENOTCH_API_KEY"));
         _webhookSecret = NormalizeSecret(webhookSecret ?? Environment.GetEnvironmentVariable("TIMENOTCH_WEBHOOK_SECRET"));
 
-        var seed = signingSeed
-                   ?? $"{_adminPassword ?? ""}|{_apiKey ?? ""}|timenotch-session-v1";
-        _hmacKey = SHA256.HashData(Encoding.UTF8.GetBytes(seed));
+        var keyMaterial = signingKey is { Length: >= 32 } ? signingKey : RandomNumberGenerator.GetBytes(32);
+
+        // Bind the session signature to the current admin password so rotating the password invalidates
+        // every previously issued session cookie.
+        var passwordDigest = SHA256.HashData(Encoding.UTF8.GetBytes(_adminPassword ?? ""));
+        using var kdf = new HMACSHA256(keyMaterial);
+        _hmacKey = kdf.ComputeHash(
+            [.. Encoding.UTF8.GetBytes("timenotch-session-v2|"), .. passwordDigest]);
+    }
+
+    /// <summary>
+    /// Loads (or creates on first run) a dedicated 32-byte random session signing key stored next to the data store.
+    /// </summary>
+    public static byte[] LoadOrCreateSigningKey(string keyFilePath)
+    {
+        if (File.Exists(keyFilePath))
+        {
+            try
+            {
+                var existing = Convert.FromBase64String(File.ReadAllText(keyFilePath).Trim());
+                if (existing.Length >= 32)
+                {
+                    return existing;
+                }
+            }
+            catch (FormatException)
+            {
+                // Corrupted key file -> regenerate below (only invalidates existing sessions).
+            }
+        }
+
+        var dir = Path.GetDirectoryName(Path.GetFullPath(keyFilePath));
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        var key = RandomNumberGenerator.GetBytes(32);
+        File.WriteAllText(keyFilePath, Convert.ToBase64String(key));
+        if (!OperatingSystem.IsWindows())
+        {
+            try
+            {
+                File.SetUnixFileMode(keyFilePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+            catch (Exception)
+            {
+                // Best effort on filesystems that do not support POSIX modes (e.g. some SMB shares).
+            }
+        }
+
+        return key;
     }
 
     public bool PasswordLoginEnabled => _adminPassword is not null;
@@ -72,7 +128,8 @@ public sealed class OptionalAuthService
     public string IssueSessionToken(TimeSpan? lifetime = null)
     {
         var exp = DateTimeOffset.UtcNow.Add(lifetime ?? TimeSpan.FromDays(14)).ToUnixTimeSeconds();
-        var payload = $"tn1.{exp}";
+        var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+        var payload = $"{TokenPrefix}.{exp}.{nonce}";
         var sig = ComputeSignature(payload);
         return $"{payload}.{sig}";
     }
@@ -85,18 +142,19 @@ public sealed class OptionalAuthService
         }
 
         var parts = token.Split('.');
-        if (parts.Length != 3 || parts[0] != "tn1" || !long.TryParse(parts[1], out var exp))
+        if (parts.Length != 4 || parts[0] != TokenPrefix || !long.TryParse(parts[1], out var exp))
         {
             return false;
         }
 
-        if (DateTimeOffset.FromUnixTimeSeconds(exp) < DateTimeOffset.UtcNow)
+        if (exp <= 0 || exp > DateTimeOffset.MaxValue.ToUnixTimeSeconds() ||
+            DateTimeOffset.FromUnixTimeSeconds(exp) < DateTimeOffset.UtcNow)
         {
             return false;
         }
 
-        var expectedSig = ComputeSignature($"{parts[0]}.{parts[1]}");
-        return FixedTimeEquals(expectedSig, parts[2]);
+        var expectedSig = ComputeSignature($"{parts[0]}.{parts[1]}.{parts[2]}");
+        return FixedTimeEquals(expectedSig, parts[3]);
     }
 
     public bool IsRequestAuthenticated(HttpRequest request)

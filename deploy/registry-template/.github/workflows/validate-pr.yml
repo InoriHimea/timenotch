@@ -1,0 +1,35 @@
+name: Validate Registry Pull Request
+
+on:
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "validate-pr-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate Packs & Dry-Run Static Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run validator self-tests
+        run: node --test scripts/validate-registry.test.mjs
+
+      - name: Validate all registry season packs (schema, privacy, bounds, overlaps, buckets)
+        run: node scripts/validate-registry.mjs --summary-file "$GITHUB_STEP_SUMMARY"
+
+      - name: Dry-run static Pages compilation
+        run: node scripts/build-static-pages.mjs

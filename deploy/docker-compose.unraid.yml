@@ -35,10 +35,15 @@ services:
       # TIMENOTCH_INCREMENTAL_SWEEP_MINUTES: "0"
       # Optional: TMDB API Key / Bearer Token for high-res TV/Movie/Anime poster & backdrop fetching (TVMaze/AniList/Bangumi work without key)
       # TIMENOTCH_TMDB_API_KEY: ""
-      # Optional: enable zero-friction authentication (all disabled by default for LAN use)
+      # Optional: authentication. With none set, the API only accepts loopback / private LAN / Tailscale clients
+      # (public clients forwarded by a reverse proxy or tunnel get HTTP 403). Set a password before exposing it.
       # TIMENOTCH_ADMIN_PASSWORD: ""
       # TIMENOTCH_API_KEY: ""
       # TIMENOTCH_WEBHOOK_SECRET: ""
+      # NOT recommended: allow unauthenticated access from public networks
+      # TIMENOTCH_ALLOW_PUBLIC_UNAUTHENTICATED: "false"
+      # Optional: allow-list cross-origin consoles/tools (same-origin only by default)
+      # TIMENOTCH_CORS_ORIGINS: "https://console.example.com"
       # Optional: explicit master key for AES-GCM credential encryption (otherwise auto-generated in /config/.master.key)
       # TIMENOTCH_MASTER_KEY: "change-me-to-a-long-random-passphrase"
       # Optional: HTTP proxy for AniSkip / TheIntroDB / IntroDB / ARM / GitHub API

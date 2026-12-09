@@ -228,6 +228,18 @@ public sealed class EndToEndServerAndMockPlayersTests
             evalResp.EnsureSuccessStatusCode();
             var evalReport = await evalResp.Content.ReadFromJsonAsync<BenchmarkEvaluationReport>(WebJson);
             Assert.Equal(1, evalReport!.TotalEpisodes);
+
+            // 8. Guardrail profiles & Review Queue HTTP endpoints
+            var profilesJson = await client.GetStringAsync("/api/v1/settings/guardrail-profiles");
+            Assert.Contains("\"anime\"", profilesJson, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("\"series\"", profilesJson, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("\"movie\"", profilesJson, StringComparison.OrdinalIgnoreCase);
+
+            var reviewQueue = await client.GetFromJsonAsync<ReviewQueueResponse>("/api/v1/segments/review-queue", WebJson);
+            Assert.NotNull(reviewQueue);
+            Assert.Equal(1, reviewQueue!.TotalFiles);
+            Assert.Equal(1, reviewQueue.VerifiedFiles);
+            Assert.Equal(0, reviewQueue.ConflictedCount);
         }
         finally
         {

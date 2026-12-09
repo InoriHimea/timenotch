@@ -2,6 +2,34 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.2.0] - 2026-12-09
+
+Secure-by-default authentication & network hardening (`F-022`), open-source community infrastructure (`F-023`), data-driven guardrail profiles & review queue (`F-024`), and central registry PR validation (`F-025`).
+
+### Security
+
+- **Session Cookie Forgery Fix (`OptionalAuthService`)**:
+  - Replaced the predictable `.master.key` file-path signing seed with a per-installation 32-byte random `.session.key` (`0600` permissions on POSIX) mixed with the SHA-256 digest of `TIMENOTCH_ADMIN_PASSWORD`, and upgraded session tokens to prefix `tn2` with a random per-token nonce. Rotating `TIMENOTCH_ADMIN_PASSWORD` now immediately invalidates all existing sessions, and pre-1.2.0 `tn1` cookies are rejected (users simply sign in again).
+  - Hardened `.master.key` creation in `AesGcmSecretProtector` to `0600` on POSIX filesystems.
+- **Secure-by-Default LAN-Only Access Guard (`NetworkAccessGuard`)**:
+  - When neither `TIMENOTCH_ADMIN_PASSWORD` nor `TIMENOTCH_API_KEY` is configured, `/api/*` now only serves loopback, RFC 1918 private LAN, link-local, CGNAT (Tailscale `100.64.0.0/10`) and IPv6 ULA clients, inspecting both the peer IP and forwarded proxy headers (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`, RFC 7239 `Forwarded`). Public-network requests receive HTTP 403 (`networkRestricted: true`) and a clear lock screen in the Web console until auth is configured (or `TIMENOTCH_ALLOW_PUBLIC_UNAUTHENTICATED=true` is explicitly opted in).
+  - Restricted the webhook auth exemption to inbound `POST /api/v1/webhooks/{source}` only so `GET /api/v1/webhooks/queue` remains protected by standard authentication.
+- **CORS Allow-List & Login Rate Limiting**:
+  - Replaced wildcard `AllowAnyOrigin()` CORS with same-origin-only by default, plus explicit `TIMENOTCH_CORS_ORIGINS` allow-listing (and automatic `:3000` dev server allowance in `Development`).
+  - Added per-client sliding-window failed-login throttling (`LoginAttemptThrottle`: 10 failures per 15 minutes, returning HTTP 429 with `Retry-After`).
+
+### Added
+
+- **Community & Open-Source Documentation (`F-023`)**:
+  - Added English README (`README.en.md`) cross-linked with `README.md`, `CONTRIBUTING.md`, `SECURITY.md` (with private vulnerability reporting and `< 1.2.0` session-cookie advisory), `CODE_OF_CONDUCT.md`, GitHub issue forms (detection accuracy with sanitized benchmark export, bug report, feature request) and PR template.
+  - Updated `/api/v1/auth/status`, `/api/v1/system/metrics`, `OperationsAndSecuritySection`, `AppShell`, `deploy/docker-compose.unraid.yml`, and `deploy/unraid/my-timenotch.xml` to reflect LAN-only and public-unauthenticated states.
+- **Data-Driven Guardrail Profiles, Golden Fixtures & Review Queue (`F-024`)**:
+  - Centralized `ProvenanceArbiter` thresholds into `SegmentGuardrailProfile` (`Anime` / `Series` / `Movie`, auto-resolved by media kind & duration) and exposed `GET /api/v1/settings/guardrail-profiles`.
+  - Extended `AccuracyBenchmarkRunner` with `ParseDatasetJson`, `CompareProfiles` (A/B before/after F1/MAE/mismatch deltas), and auto-discovered `tests/TimeNotch.Tests/Fixtures/*.golden.json` regression fixtures (`realworld-regressions.golden.json` covering v1.0.1–v1.1.4 production pitfalls across Anime, 45-min TV Series, and Movies).
+  - Added prioritized Review Queue (`GET /api/v1/segments/review-queue` + "待复核" view in `/library/`) ordering `Conflicted` → `LowConfidence` → `Uncovered` items with one-click jump into the Workbench so manual fixes feed directly into golden exports.
+- **Central Registry PR Validation & Trust Model (`F-025` Foundation)**:
+  - Added `deploy/registry-template/scripts/validate-registry.mjs` (+ `validate-registry.test.mjs` & `.github/workflows/validate-pr.yml`) enforcing strict schema, privacy/leak checks, duration bounds, positional guardrails, cross-kind overlap checks, `±1500ms` variant-bucket collision detection, and Markdown trust summaries on every PR and before Pages publish; added `verified_segment_count` / `trust_tier` to `catalog.json`.
+
 ## [1.1.4] - 2026-12-09
 
 Legacy catalog duration self-healing and upstream `intro-skipper` Chromaprint hop precision fix.

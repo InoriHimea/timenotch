@@ -4,10 +4,37 @@
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using TimeNotch.Contracts.Models;
+using TimeNotch.Core.Arbitration;
 using TimeNotch.Core.Benchmark;
 using TimeNotch.Core.Delivery;
 
 namespace TimeNotch.Core.Orchestration;
+
+public sealed record ReviewQueueItem(
+    Guid MediaFileId,
+    Guid? SeriesId,
+    string SeriesTitle,
+    string EpisodeLabel,
+    int? SeasonNumber,
+    int? EpisodeNumber,
+    long DurationMs,
+    string Reason,
+    SegmentKind? Kind,
+    double? StartSeconds,
+    double? EndSeconds,
+    double? Confidence,
+    string? ProviderId,
+    SegmentOriginKind? OriginKind,
+    SegmentVerificationState? VerificationState,
+    int SegmentCount);
+
+public sealed record ReviewQueueResponse(
+    int TotalFiles,
+    int VerifiedFiles,
+    int ConflictedCount,
+    int LowConfidenceCount,
+    int UncoveredCount,
+    IReadOnlyList<ReviewQueueItem> Items);
 
 public sealed partial class TimeNotchEngine
 {
@@ -191,7 +218,8 @@ public sealed partial class TimeNotchEngine
                             c.DurationMs > 0 ? c.DurationMs : file.DurationMs,
                             c.Provenance.OriginKind,
                             c.Provenance.ProviderId,
-                            Math.Round(c.Provenance.Confidence, 4)));
+                            Math.Round(c.Provenance.Confidence, 4),
+                            SanitizeUpstreamReference(c.Provenance.UpstreamReference)));
                     }
                 }
 
@@ -218,11 +246,14 @@ public sealed partial class TimeNotchEngine
             var label = group.Key.SeriesId.HasValue && seriesById.TryGetValue(group.Key.SeriesId.Value, out var series)
                 ? $"{SanitizeBenchmarkLabel(series.Title, seriesOrdinal)} S{group.Key.Season:D2}"
                 : $"Series-{seriesOrdinal:D2} S{group.Key.Season:D2}";
+            var avgDurationSec = episodeCases.Where(e => e.DurationMs > 0).Select(e => e.DurationMs / 1000.0).DefaultIfEmpty(0).Average();
+            var contentProfile = SegmentGuardrailProfile.Resolve(firstFile.MediaKind, avgDurationSec).Profile;
 
             seasons.Add(new BenchmarkSeasonCase(
                 label,
                 firstFile.MediaKind,
-                episodeCases));
+                episodeCases,
+                contentProfile));
         }
 
         return new BenchmarkDataset(
@@ -231,6 +262,159 @@ public sealed partial class TimeNotchEngine
             ExportedAtUtc: DateTimeOffset.UtcNow,
             BoundaryToleranceSeconds: toleranceSeconds > 0 ? toleranceSeconds : AccuracyBenchmarkRunner.DefaultToleranceSeconds,
             Seasons: seasons);
+    }
+
+    /// <summary>
+    /// Builds a prioritized "Review Queue" inbox surfacing conflicted segments, low-confidence automated segments,
+    /// and uncovered files so manual reviews directly improve library coverage and feed golden benchmark exports.
+    /// </summary>
+    public async Task<ReviewQueueResponse> GetReviewQueueAsync(
+        double lowConfidenceThreshold = 0.85,
+        int limit = 100,
+        string? reasonFilter = null,
+        CancellationToken ct = default)
+    {
+        var files = await dataStore.MediaCatalog.ListMediaFilesAsync(ct: ct);
+        var seriesById = (await dataStore.MediaCatalog.ListSeriesAsync(ct)).ToDictionary(s => s.SeriesId);
+        var allSegments = await dataStore.Segments.ListSegmentsAsync(ct: ct);
+        var allTombstones = await dataStore.Tombstones.ListTombstonesAsync(ct: ct);
+
+        var segmentsByFile = allSegments.GroupBy(s => s.MediaFileId).ToDictionary(g => g.Key, g => g.ToList());
+        var tombstonedFiles = allTombstones.Select(t => t.MediaFileId).ToHashSet();
+
+        var conflicted = new List<ReviewQueueItem>();
+        var lowConfidence = new List<ReviewQueueItem>();
+        var uncovered = new List<ReviewQueueItem>();
+        var verifiedFiles = 0;
+
+        foreach (var file in files)
+        {
+            var segs = segmentsByFile.TryGetValue(file.MediaFileId, out var list) ? list : [];
+            if (segs.Any(s => s.Provenance.OriginKind == SegmentOriginKind.ManualUser ||
+                              s.Provenance.VerificationState == SegmentVerificationState.UserVerified))
+            {
+                verifiedFiles++;
+            }
+
+            var seriesTitle = file.SeriesId.HasValue && seriesById.TryGetValue(file.SeriesId.Value, out var sInfo)
+                ? sInfo.Title
+                : (file.SeriesTitle ?? file.Title);
+            var epLabel = file.MediaKind == MediaKind.Movie
+                ? "电影"
+                : $"S{(file.SeasonNumber ?? 0):D2}E{(file.EpisodeNumber ?? 0):D2}";
+
+            foreach (var seg in segs)
+            {
+                if (seg.Provenance.OriginKind == SegmentOriginKind.ManualUser ||
+                    seg.Provenance.VerificationState == SegmentVerificationState.UserVerified)
+                {
+                    continue;
+                }
+
+                if (seg.Provenance.VerificationState == SegmentVerificationState.Conflicted)
+                {
+                    conflicted.Add(new ReviewQueueItem(
+                        file.MediaFileId,
+                        file.SeriesId,
+                        seriesTitle,
+                        epLabel,
+                        file.SeasonNumber,
+                        file.EpisodeNumber,
+                        file.DurationMs,
+                        "Conflicted",
+                        seg.Kind,
+                        seg.StartSeconds,
+                        seg.EndSeconds,
+                        seg.Provenance.Confidence,
+                        seg.Provenance.ProviderId,
+                        seg.Provenance.OriginKind,
+                        seg.Provenance.VerificationState,
+                        segs.Count));
+                }
+                else if (seg.Provenance.Confidence < lowConfidenceThreshold)
+                {
+                    lowConfidence.Add(new ReviewQueueItem(
+                        file.MediaFileId,
+                        file.SeriesId,
+                        seriesTitle,
+                        epLabel,
+                        file.SeasonNumber,
+                        file.EpisodeNumber,
+                        file.DurationMs,
+                        "LowConfidence",
+                        seg.Kind,
+                        seg.StartSeconds,
+                        seg.EndSeconds,
+                        seg.Provenance.Confidence,
+                        seg.Provenance.ProviderId,
+                        seg.Provenance.OriginKind,
+                        seg.Provenance.VerificationState,
+                        segs.Count));
+                }
+            }
+
+            if (segs.Count == 0 && !tombstonedFiles.Contains(file.MediaFileId))
+            {
+                uncovered.Add(new ReviewQueueItem(
+                    file.MediaFileId,
+                    file.SeriesId,
+                    seriesTitle,
+                    epLabel,
+                    file.SeasonNumber,
+                    file.EpisodeNumber,
+                    file.DurationMs,
+                    "Uncovered",
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    0));
+            }
+        }
+
+        conflicted = [.. conflicted.OrderBy(i => i.Confidence ?? 0).ThenBy(i => i.SeriesTitle).ThenBy(i => i.SeasonNumber).ThenBy(i => i.EpisodeNumber)];
+        lowConfidence = [.. lowConfidence.OrderBy(i => i.Confidence ?? 0).ThenBy(i => i.SeriesTitle).ThenBy(i => i.SeasonNumber).ThenBy(i => i.EpisodeNumber)];
+        uncovered = [.. uncovered.OrderBy(i => i.SeriesTitle).ThenBy(i => i.SeasonNumber).ThenBy(i => i.EpisodeNumber)];
+
+        IEnumerable<ReviewQueueItem> merged = reasonFilter?.Trim().ToLowerInvariant() switch
+        {
+            "conflicted" => conflicted,
+            "lowconfidence" => lowConfidence,
+            "uncovered" => uncovered,
+            _ => conflicted.Concat(lowConfidence).Concat(uncovered)
+        };
+
+        var capped = merged.Take(Math.Clamp(limit, 1, 500)).ToList();
+
+        return new ReviewQueueResponse(
+            TotalFiles: files.Count,
+            VerifiedFiles: verifiedFiles,
+            ConflictedCount: conflicted.Count,
+            LowConfidenceCount: lowConfidence.Count,
+            UncoveredCount: uncovered.Count,
+            Items: capped);
+    }
+
+    private static string? SanitizeUpstreamReference(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        // Strip anything resembling a filesystem path, URI, or credential while keeping safe tags like "snap:black+silence"
+        if (raw.Contains("://", StringComparison.Ordinal) ||
+            raw.Contains('\\') ||
+            raw.Contains('/') ||
+            raw.Length > 120)
+        {
+            return null;
+        }
+
+        return raw.Trim();
     }
 
     private static string SanitizeBenchmarkLabel(string? rawTitle, int ordinal)

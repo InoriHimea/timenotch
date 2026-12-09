@@ -1,0 +1,41 @@
+name: "💡 Feature request / 功能提议"
+description: New connector, storage backend, notification channel or workflow improvement
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        New extension axes (WebDAV/S3, Plex, Telegram/ntfy…) are prioritized by **real demand**. Please describe the setup you actually run.
+        新扩展方向按真实需求排序，请描述你实际的部署场景。
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: What are you trying to do, and what blocks you today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+  - type: dropdown
+    id: axis
+    attributes:
+      label: Related SPI axis (if any)
+      options:
+        - Storage backend
+        - Data store
+        - Metadata provider
+        - Analyzer / seed source
+        - Central registry
+        - Player connector / delivery policy
+        - Trigger / notification
+        - Web console / workflow
+        - Not sure
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contribution
+      options:
+        - label: I can help test against a real instance of the target system.
+        - label: I am willing to implement this as a plugin / PR.

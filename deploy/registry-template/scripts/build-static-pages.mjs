@@ -39,6 +39,7 @@ if (fs.existsSync(dataDir)) {
 
         const seasons = [];
         let segmentTotal = 0;
+        let verifiedTotal = 0;
 
         for (const file of fs.readdirSync(seriesDir)) {
           if (!/^s\d+\.json$/i.test(file)) continue;
@@ -48,7 +49,12 @@ if (fs.existsSync(dataDir)) {
           seasons.push(pack.season);
           for (const ep of pack.episodes ?? []) {
             for (const v of ep.variants ?? []) {
-              segmentTotal += (v.segments ?? []).length;
+              for (const seg of v.segments ?? []) {
+                segmentTotal++;
+                if (seg.verified || seg.origin === "ManualUser") {
+                  verifiedTotal++;
+                }
+              }
             }
           }
         }
@@ -78,6 +84,13 @@ if (fs.existsSync(dataDir)) {
           ids,
           seasons: seasons.sort((a, b) => a - b),
           segment_count: segmentTotal,
+          verified_segment_count: verifiedTotal,
+          trust_tier:
+            segmentTotal > 0 && verifiedTotal === segmentTotal
+              ? "verified"
+              : verifiedTotal > 0
+                ? "mixed"
+                : "automated",
           series_base: targetSeriesRel
         });
       }

@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Film,
   FolderSearch,
+  Inbox,
   LayoutGrid,
   List,
   Play,
@@ -23,6 +24,7 @@ import {
   KIND_LABELS,
   openScopedScanModal,
   ORIGIN_LABELS,
+  ReviewQueueResponseDto,
   SCAN_COMPLETED_EVENT,
   SegmentKind,
   SegmentOriginKind,
@@ -71,8 +73,13 @@ function LibraryInner() {
   const seriesId = params.get("seriesId");
   const qParam = params.get("q") ?? "";
   const selectedFile = params.get("file");
+  const viewParam = params.get("view");
 
-  const [viewMode, setViewMode] = useState<"posters" | "episodes">("posters");
+  const [viewMode, setViewMode] = useState<"posters" | "episodes" | "review">(
+    viewParam === "review" ? "review" : viewParam === "episodes" ? "episodes" : "posters"
+  );
+  const [reviewFilter, setReviewFilter] = useState<"all" | "Conflicted" | "LowConfidence" | "Uncovered">("all");
+  const [reviewQueue, setReviewQueue] = useState<ReviewQueueResponseDto | null>(null);
   const [query, setQuery] = useState(qParam);
   const [yearFilter, setYearFilter] = useState<string>("all");
   const [mediaTypeFilter, setMediaTypeFilter] = useState<MediaTypeFilter>("all");
@@ -143,12 +150,14 @@ function LibraryInner() {
     Promise.all([
       apiFetch<SeriesCatalogItemDto[]>("/series/catalog"),
       apiFetch<FileWithSegmentsRow[]>(`/files?${qs.toString()}`),
-      apiFetch<IngestStatusSnapshotDto>("/ingest/status").catch(() => null)
+      apiFetch<IngestStatusSnapshotDto>("/ingest/status").catch(() => null),
+      apiFetch<ReviewQueueResponseDto>("/segments/review-queue?limit=200").catch(() => null)
     ])
-      .then(([cat, fileRows, ing]) => {
+      .then(([cat, fileRows, ing, rq]) => {
         setCatalog(cat);
         setRows(fileRows);
         setIngestStatus(ing);
+        setReviewQueue(rq);
         setError(null);
       })
       .catch((e) => setError(e instanceof Error ? e.message : "加载失败"));
@@ -354,7 +363,16 @@ function LibraryInner() {
                 onChange={setViewMode}
                 options={[
                   { value: "posters", label: "海报墙", icon: <LayoutGrid className="w-3.5 h-3.5" /> },
-                  { value: "episodes", label: "单集列表", icon: <List className="w-3.5 h-3.5" /> }
+                  { value: "episodes", label: "单集列表", icon: <List className="w-3.5 h-3.5" /> },
+                  {
+                    value: "review",
+                    label:
+                      reviewQueue &&
+                      reviewQueue.conflictedCount + reviewQueue.lowConfidenceCount + reviewQueue.uncoveredCount > 0
+                        ? `待复核 (${reviewQueue.conflictedCount + reviewQueue.lowConfidenceCount + reviewQueue.uncoveredCount})`
+                        : "待复核",
+                    icon: <Inbox className="w-3.5 h-3.5" />
+                  }
                 ]}
               />
             </div>
@@ -773,6 +791,123 @@ function LibraryInner() {
               <Eyebrow>
                 {rows.length} EPISODES · {filteredCatalog.length} SERIES
               </Eyebrow>
+            </section>
+          )}
+
+          {/* VIEW 3: PRIORITIZED REVIEW QUEUE INBOX (conflicts -> low confidence -> uncovered) */}
+          {viewMode === "review" && (
+            <section className="flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      {
+                        id: "all" as const,
+                        label: `全部 (${
+                          reviewQueue
+                            ? reviewQueue.conflictedCount + reviewQueue.lowConfidenceCount + reviewQueue.uncoveredCount
+                            : 0
+                        })`
+                      },
+                      { id: "Conflicted" as const, label: `存在冲突 (${reviewQueue?.conflictedCount ?? 0})` },
+                      { id: "LowConfidence" as const, label: `低置信度 (${reviewQueue?.lowConfidenceCount ?? 0})` },
+                      { id: "Uncovered" as const, label: `尚未覆盖 (${reviewQueue?.uncoveredCount ?? 0})` }
+                    ] as const
+                  ).map((tab) => {
+                    const active = reviewFilter === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setReviewFilter(tab.id)}
+                        className="px-3 py-1.5 rounded-[8px] text-[12px] font-medium cursor-pointer transition-colors"
+                        style={
+                          active
+                            ? { backgroundColor: "var(--accent)", color: "var(--on-accent)" }
+                            : { backgroundColor: "var(--surface-2)", color: "var(--ink-2)", border: "1px solid var(--line)" }
+                        }
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {reviewQueue && (
+                  <span className="font-mono-tech text-[11.5px] tabular-nums" style={{ color: "var(--ink-3)" }}>
+                    已人工确认 {reviewQueue.verifiedFiles} / {reviewQueue.totalFiles} 集 · 保存后自动进入基准测试集
+                  </span>
+                )}
+              </div>
+
+              {(() => {
+                const items = (reviewQueue?.items ?? []).filter(
+                  (it) => reviewFilter === "all" || it.reason === reviewFilter
+                );
+                if (items.length === 0) {
+                  return (
+                    <EmptyState
+                      title="待复核队列已清空"
+                      body="当前筛选条件下没有冲突、低置信度或未覆盖的文件。已人工确认的片段可在「设置 → 精度基准」导出为脱敏回归数据集。"
+                    />
+                  );
+                }
+                return (
+                  <div className="card p-0 overflow-hidden">
+                    <div className="tn-divide-y">
+                      {items.map((item, idx) => {
+                        const reasonTone =
+                          item.reason === "Conflicted"
+                            ? { bg: "var(--danger-soft)", fg: "var(--danger-fg)", label: "多源冲突" }
+                            : item.reason === "LowConfidence"
+                              ? { bg: "var(--warn-soft)", fg: "var(--warn-fg)", label: "低置信度" }
+                              : { bg: "var(--surface-2)", fg: "var(--ink-2)", label: "尚未覆盖" };
+
+                        return (
+                          <div
+                            key={`${item.mediaFileId}-${item.kind ?? "none"}-${idx}`}
+                            className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 transition-colors hover:bg-[var(--surface-2)]"
+                          >
+                            <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                              <span
+                                className="px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
+                                style={{ backgroundColor: reasonTone.bg, color: reasonTone.fg }}
+                              >
+                                {reasonTone.label}
+                              </span>
+                              <span className="font-medium text-[13.5px] truncate" style={{ color: "var(--ink)" }}>
+                                {item.seriesTitle}
+                              </span>
+                              <span className="font-mono-tech text-[12px]" style={{ color: "var(--ink-3)" }}>
+                                {item.episodeLabel}
+                              </span>
+                              {item.kind && <KindChip kind={item.kind} size="xs" />}
+                              {item.startSeconds != null && item.endSeconds != null && (
+                                <span className="font-mono-tech text-[12px] tabular-nums" style={{ color: "var(--ink-2)" }}>
+                                  {formatTimecode(item.startSeconds)}–{formatTimecode(item.endSeconds)}
+                                </span>
+                              )}
+                              {item.confidence != null && (
+                                <span className="font-mono-tech text-[11.5px] tabular-nums" style={{ color: "var(--ink-3)" }}>
+                                  置信度 {(item.confidence * 100).toFixed(0)}%
+                                  {item.providerId ? ` · ${item.providerId}` : ""}
+                                </span>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => openEpisodeStudio(item.mediaFileId, item.kind, item.startSeconds)}
+                              className="btn btn--soft-accent btn--sm"
+                            >
+                              <Play className="w-3 h-3" />
+                              打开精修台核对
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
             </section>
           )}
         </>

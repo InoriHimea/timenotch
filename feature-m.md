@@ -314,3 +314,46 @@
 | --- | --- |
 | 实现 | 已完成：`src/TimeNotch.Server/SqliteBackupService.cs`、`src/TimeNotch.Server/Endpoints/OperationsEndpoints.cs`、`web/src/components/OperationsAndSecuritySection.tsx`、`web/src/app/settings/page.tsx`。 |
 | 本地与实机冒烟 | 2026-12-08 `OperationsBackupAndMetricsTests` 与真实 Release 服务进程冒烟均通过（验证热备份 SQLite 3 文件头有效、轮转生效、`.master.key` 下载返回 HTTP 404）。 |
+
+## [已交付] F-022 — 安全默认值：会话签名修复、未鉴权仅限内网与登录限流（2026-12-09）
+
+### 需求与实现范围
+
+- 修复 `OptionalAuthService` 会话签名缺陷：废弃以 `.master.key` 路径字符串作 HMAC 种子，改用数据目录独立随机 `.session.key`（POSIX `0600`）混入管理员密码摘要派生密钥，令牌升级 `tn2` 前缀与随机 nonce（改密立即失效旧会话，同步加固 `.master.key` 为 `0600`）。
+- 新增 `SecurityGuards.cs`（`NetworkAccessGuard` + `LoginAttemptThrottle`）：未配置鉴权时 `/api/*` 仅允许回环/私网/CGNAT(Tailscale)/ULA（同步检查 `X-Forwarded-For`/`X-Real-IP`/`CF-Connecting-IP`/`True-Client-IP`/`Forwarded`），公网来源返回 HTTP 403 并由前端展示明确锁屏提示（`TIMENOTCH_ALLOW_PUBLIC_UNAUTHENTICATED=true` 可显式放行）；收紧 Webhook 免鉴权仅限 `POST /api/v1/webhooks/{source}`，保护 `GET /api/v1/webhooks/queue`；登录失败按 IP 15 分钟 10 次限流（HTTP 429）。
+- 移除 `AllowAnyOrigin` 全开 CORS，默认仅同源，`TIMENOTCH_CORS_ORIGINS` 显式白名单（开发环境自动放行 `:3000`）。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现 | 已完成：`src/TimeNotch.Server/OptionalAuthService.cs`、`src/TimeNotch.Server/SecurityGuards.cs`、`src/TimeNotch.Server/Program.cs`、`src/TimeNotch.Server/Endpoints/OperationsEndpoints.cs`、`src/Plugins/TimeNotch.Storage.BuiltIn/BuiltInStoragePlugin.cs`、`web/src/lib/api.ts`、`web/src/components/AppShell.tsx`、`web/src/components/OperationsAndSecuritySection.tsx`、`deploy/docker-compose.unraid.yml`、`deploy/unraid/my-timenotch.xml`。 |
+| 本地与实机冒烟 | 2026-12-09 新增 `SecurityHardeningTests`（24 项用例，总计 89/89 通过）；独立 worktree 实证复现 v1.1.4 伪造 cookie 绕过鉴权（HTTP 200），修复后返回 HTTP 401；Release 实机冒烟验证内网 200、公网反代 403、恶意 Origin 无 CORS、`.session.key` 权限 `0600`。 |
+
+## [已交付] F-023 — 社区基础设施：英文文档、贡献指南、安全策略与 Issue 模板（2026-12-09）
+
+### 需求与实现范围
+
+- 新增英文 `README.en.md`（与中文 `README.md` 互链）、`CONTRIBUTING.md`、`SECURITY.md`（含私密漏洞报告渠道与 `< 1.2.0` 会话伪造公告）与 `CODE_OF_CONDUCT.md`。
+- 新增 `.github/ISSUE_TEMPLATE/`（`accuracy.yml` 引导附带脱敏 benchmark 导出、`bug_report.yml`、`feature_request.yml`、`config.yml`）与 `.github/pull_request_template.md`。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现与校验 | 2026-12-09 全部文档与模板落地，Markdown 相对链接检查 0 断链，YAML/XML 校验通过。 |
+
+## [已交付] F-024 — 真实测试集、分型护栏配置表与待复核收件箱（2026-12-09）
+
+### 需求与实现范围
+
+- 新增 `SegmentGuardrailProfile`（`Anime` / `Series` / `Movie` 自动分型），将原散落于 `ProvenanceArbiter` 的阈值集中收敛为可审阅、可对比配置表，并暴露 `GET /api/v1/settings/guardrail-profiles`。
+- 扩展 `AccuracyBenchmarkRunner` 新增 `ParseDatasetJson` 与 `CompareProfiles`（输出 F1 / Precision / Recall / MAE / P95 差值及已修复/新回归列表）；新增 `tests/TimeNotch.Tests/Fixtures/realworld-regressions.golden.json`（覆盖 v1.0.1–v1.1.4 现网踩坑：漂移 EDL、损坏时长超长 AD、00:00 社区 Recap 误标、无 OP/ED 集、45 分钟剧集与剧场版电影）并在 CI 自动加载全部 `Fixtures/*.golden.json`。
+- 新增 `TimeNotchEngine.GetReviewQueueAsync`、`GET /api/v1/segments/review-queue` 与剧集库 `/library/`「待复核」收件箱视图，按 `Conflicted` → `LowConfidence` → `Uncovered` 排序，一键直达精修台形成人工标注回流基准闭环。
+
+### 状态与证据
+
+| 层次 | 状态与证据边界 |
+| --- | --- |
+| 实现 | 已完成：`src/TimeNotch.Core/Arbitration/SegmentGuardrailProfiles.cs`、`src/TimeNotch.Core/Arbitration/ProvenanceArbiter.cs`、`src/TimeNotch.Core/Benchmark/AccuracyBenchmarkRunner.cs`、`src/TimeNotch.Core/Orchestration/TimeNotchEngine.SettingsAndBenchmark.cs`、`src/TimeNotch.Server/Endpoints/SettingsAndBenchmarkEndpoints.cs`、`web/src/lib/api.ts`、`web/src/app/library/page.tsx`、`tests/TimeNotch.Tests/Fixtures/realworld-regressions.golden.json`。 |
+| 本地测试 | 2026-12-09 `dotnet test TimeNotch.sln -c Release` **92/92 通过**（含外部 golden JSON 自动回归、Profile A/B 对比与 Review Queue 单测、HTTP E2E），`pnpm --dir web typecheck / test (6/6) / build` 全绿。 |

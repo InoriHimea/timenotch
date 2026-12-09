@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 InoriHimea and contributors
 
 using TimeNotch.Contracts.Models;
+using TimeNotch.Core.Arbitration;
 using TimeNotch.Core.Benchmark;
 using TimeNotch.Core.Orchestration;
 using TimeNotch.Server.Models;
@@ -88,6 +89,29 @@ public static class SettingsAndBenchmarkEndpoints
 
             var report = AccuracyBenchmarkRunner.EvaluateArbitration(dataset);
             return Results.Ok(report);
+        });
+
+        api.MapGet("/settings/guardrail-profiles", () => Results.Ok(new
+        {
+            anime = SegmentGuardrailProfile.Anime,
+            series = SegmentGuardrailProfile.Series,
+            movie = SegmentGuardrailProfile.Movie
+        }));
+
+        // --- Review Queue Inbox (conflicts, low-confidence automated segments, uncovered files) ---
+
+        api.MapGet("/segments/review-queue", async (
+            double? lowConfidenceThreshold,
+            int? limit,
+            string? reason,
+            CancellationToken ct) =>
+        {
+            var queue = await engine.GetReviewQueueAsync(
+                lowConfidenceThreshold: lowConfidenceThreshold ?? 0.85,
+                limit: limit ?? 100,
+                reasonFilter: reason,
+                ct: ct);
+            return Results.Ok(queue);
         });
     }
 }

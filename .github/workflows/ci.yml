@@ -64,6 +64,9 @@ jobs:
       - name: Run frontend unit tests (Vitest)
         run: pnpm --dir web test
 
+      - name: Run registry PR validator tests
+        run: node --test deploy/registry-template/scripts/validate-registry.test.mjs
+
       - name: Build static export
         env:
           NEXT_TELEMETRY_DISABLED: "1"

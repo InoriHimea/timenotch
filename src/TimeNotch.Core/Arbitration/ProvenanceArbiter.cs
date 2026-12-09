@@ -22,23 +22,21 @@ public sealed record ArbitrationOutcome(
 
 public static class ProvenanceArbiter
 {
-    private const double AgreementToleranceSec = 1.5;
-    private const double ConflictThresholdSec = 4.0;
-    private const double CommunityAgreementToleranceSec = 3.0;
-
     public static ArbitrationOutcome ArbitrateForFile(
         MediaFileItem file,
         IReadOnlyList<CanonicalSegment> existingSegments,
         IReadOnlyList<SegmentCandidate> candidates,
         ISet<SegmentKind> tombstonedKinds,
         long durationToleranceMs = DurationVariantMatcher.DefaultToleranceMs,
-        SeasonConsensusProfile? seasonConsensus = null)
+        SeasonConsensusProfile? seasonConsensus = null,
+        SegmentGuardrailProfile? guardrailProfile = null)
     {
         var existingByKind = existingSegments.ToDictionary(s => s.Kind);
         var winners = new List<CanonicalSegment>();
         var blockedByTombstone = new List<SegmentKind>();
         var protectedByManual = new List<SegmentKind>();
         var fileDurSec = file.DurationMs / 1000.0;
+        var profile = guardrailProfile ?? SegmentGuardrailProfile.Resolve(file.MediaKind, fileDurSec);
 
         // Track which kinds have authoritative or local analysis corroboration on this exact file
         // (checked after duration & domain sanity validation).
@@ -63,7 +61,7 @@ public static class ProvenanceArbiter
         {
             if (cand.Provenance.OriginKind is SegmentOriginKind.ManualUser or SegmentOriginKind.CentralRegistry or SegmentOriginKind.LocalAnalysis)
             {
-                var checkedLocal = ApplyDomainSanityGuardrails(cand, fileDurSec, file.MediaKind);
+                var checkedLocal = ApplyDomainSanityGuardrails(cand, fileDurSec, profile);
                 if (checkedLocal is not null)
                 {
                     localCorroboratedKinds.Add(checkedLocal.Kind);
@@ -76,12 +74,12 @@ public static class ProvenanceArbiter
         var sanitizedCandidates = new List<SegmentCandidate>(durationMatched.Count);
         foreach (var cand in durationMatched)
         {
-            if (ShouldRejectBySeasonConsensus(cand, durationMatched, localCorroboratedKinds, seasonConsensus))
+            if (ShouldRejectBySeasonConsensus(cand, durationMatched, localCorroboratedKinds, seasonConsensus, profile))
             {
                 continue;
             }
 
-            var normalized = ApplyDomainSanityGuardrails(cand, fileDurSec, file.MediaKind);
+            var normalized = ApplyDomainSanityGuardrails(cand, fileDurSec, profile);
             if (normalized is not null)
             {
                 sanitizedCandidates.Add(normalized);
@@ -127,7 +125,7 @@ public static class ProvenanceArbiter
                 .ToList();
 
             var top = ranked[0];
-            var verification = DetermineVerificationState(top, ranked);
+            var verification = DetermineVerificationState(top, ranked, profile);
 
             // Preserve existing SegmentId if updating the same file+kind
             var segmentId = existingByKind.TryGetValue(kind, out var prev) ? prev.SegmentId : Guid.NewGuid();
@@ -160,7 +158,7 @@ public static class ProvenanceArbiter
 
         // Cross-kind overlap deduplication: drop lower-priority automated Commercial/Recap/ThirdParty
         // segments that heavily overlap (>= 50%) a stronger Intro/Credits segment.
-        winners = DeduplicateCrossKindOverlaps(winners);
+        winners = DeduplicateCrossKindOverlaps(winners, profile);
 
         return new ArbitrationOutcome(
             [.. winners.OrderBy(w => w.StartSeconds)],
@@ -198,7 +196,8 @@ public static class ProvenanceArbiter
         SegmentCandidate candidate,
         IReadOnlyList<SegmentCandidate> allFileCandidates,
         ISet<SegmentKind> localCorroboratedKinds,
-        SeasonConsensusProfile? seasonConsensus)
+        SeasonConsensusProfile? seasonConsensus,
+        SegmentGuardrailProfile profile)
     {
         if (seasonConsensus is null ||
             candidate.Kind is not (SegmentKind.Intro or SegmentKind.Credits) ||
@@ -208,7 +207,7 @@ public static class ProvenanceArbiter
         }
 
         if (!seasonConsensus.ByKind.TryGetValue(candidate.Kind, out var consensus) ||
-            consensus.StrongLocalEpisodeCount < 3)
+            consensus.StrongLocalEpisodeCount < profile.SeasonConsensusMinStrongEpisodes)
         {
             return false;
         }
@@ -233,8 +232,8 @@ public static class ProvenanceArbiter
             }
 
             if (consensus.MedianSpanSeconds > 0 &&
-                (span < Math.Max(30.0, consensus.MedianSpanSeconds * 0.55) ||
-                 span > consensus.MedianSpanSeconds * 1.45))
+                (span < Math.Max(profile.SeasonConsensusMinSpanSec, consensus.MedianSpanSeconds * profile.SeasonConsensusMinSpanRatio) ||
+                 span > consensus.MedianSpanSeconds * profile.SeasonConsensusMaxSpanRatio))
             {
                 return true;
             }
@@ -242,8 +241,8 @@ public static class ProvenanceArbiter
         else if (candidate.Provenance.OriginKind == SegmentOriginKind.ThirdPartyPlatform)
         {
             if (consensus.MedianSpanSeconds > 0 &&
-                (span < Math.Max(30.0, consensus.MedianSpanSeconds * 0.55) ||
-                 span > consensus.MedianSpanSeconds * 1.45))
+                (span < Math.Max(profile.SeasonConsensusMinSpanSec, consensus.MedianSpanSeconds * profile.SeasonConsensusMinSpanRatio) ||
+                 span > consensus.MedianSpanSeconds * profile.SeasonConsensusMaxSpanRatio))
             {
                 return true;
             }
@@ -255,8 +254,8 @@ public static class ProvenanceArbiter
                 other.Kind == candidate.Kind &&
                 other.Provenance.OriginKind == SegmentOriginKind.ThirdPartyPlatform &&
                 !string.Equals(other.Provenance.ProviderId, candidate.Provenance.ProviderId, StringComparison.OrdinalIgnoreCase) &&
-                Math.Abs(other.StartSeconds - candidate.StartSeconds) <= CommunityAgreementToleranceSec &&
-                Math.Abs(other.EndSeconds - candidate.EndSeconds) <= CommunityAgreementToleranceSec);
+                Math.Abs(other.StartSeconds - candidate.StartSeconds) <= profile.CommunityAgreementToleranceSec &&
+                Math.Abs(other.EndSeconds - candidate.EndSeconds) <= profile.CommunityAgreementToleranceSec);
 
             if (!hasIndependentCommunityAgreement)
             {
@@ -267,10 +266,10 @@ public static class ProvenanceArbiter
         return false;
     }
 
-    private static SegmentCandidate? ApplyDomainSanityGuardrails(
+    public static SegmentCandidate? ApplyDomainSanityGuardrails(
         SegmentCandidate candidate,
         double fileDurSec,
-        MediaKind mediaKind)
+        SegmentGuardrailProfile profile)
     {
         if (candidate.Provenance.OriginKind == SegmentOriginKind.ManualUser)
         {
@@ -283,40 +282,42 @@ public static class ProvenanceArbiter
         var isHeuristicVisual = candidate.Provenance.OriginKind == SegmentOriginKind.LocalAnalysis &&
             candidate.Provenance.ProviderId.StartsWith("analyzer.keyframe", StringComparison.OrdinalIgnoreCase);
 
-        if (fileDurSec >= 300.0)
+        if (fileDurSec >= profile.MinFileDurationForGuardrailsSec)
         {
             if (candidate.Kind == SegmentKind.Intro)
             {
                 // Intro cannot sit in the second half of an episode
-                if (candidate.StartSeconds > fileDurSec * 0.50 || candidate.EndSeconds > fileDurSec * 0.58)
+                if (candidate.StartSeconds > fileDurSec * profile.IntroMaxStartRatio ||
+                    candidate.EndSeconds > fileDurSec * profile.IntroMaxEndRatio)
                 {
                     return null;
                 }
 
-                if (isExternalSeed && (span < 25.0 || span > 150.0))
+                if (isExternalSeed && (span < profile.IntroExternalSeedMinSpanSec || span > profile.IntroExternalSeedMaxSpanSec))
                 {
                     return null;
                 }
 
                 if (isThirdParty)
                 {
-                    // Guard against noisy crowdsourced TheIntroDB blobs (e.g. 0:00–2:46 cold open + recap)
-                    // or tiny false blips (e.g. 26s mid-scene blip)
-                    if (span > 135.0 || span < 20.0)
+                    // Guard against noisy crowdsourced TheIntroDB blobs or tiny false blips
+                    if (span > profile.IntroThirdPartyMaxSpanSec || span < profile.IntroThirdPartyMinSpanSec)
                     {
                         return null;
                     }
 
-                    // A < 65s uncorroborated third-party "Intro" starting right at 00:00 is almost always a
-                    // Recap / cold-open summary (standard TV anime OPs are ~85–95s). Reclassify to Recap so
-                    // it does not falsely masquerade as Intro.
-                    if (candidate.StartSeconds <= 2.0 && span < 65.0)
+                    // A short uncorroborated third-party "Intro" starting right at 00:00 is almost always a
+                    // Recap / cold-open summary (standard TV anime OPs are ~85–95s). Reclassify to Recap.
+                    if (profile.IntroZeroStartReclassifyRecapMaxSpanSec > 0 &&
+                        candidate.StartSeconds <= profile.IntroZeroStartThresholdSec &&
+                        span < profile.IntroZeroStartReclassifyRecapMaxSpanSec)
                     {
                         return candidate with { Kind = SegmentKind.Recap };
                     }
 
-                    // Non-00:00 third-party Intro shorter than 35s is almost always a misaligned/noisy entry
-                    if (candidate.StartSeconds > 2.0 && span < 35.0)
+                    // Non-00:00 third-party Intro shorter than threshold is almost always a misaligned/noisy entry
+                    if (candidate.StartSeconds > profile.IntroZeroStartThresholdSec &&
+                        span < profile.IntroThirdPartyNonZeroMinSpanSec)
                     {
                         return null;
                     }
@@ -325,31 +326,25 @@ public static class ProvenanceArbiter
             else if (candidate.Kind == SegmentKind.Credits)
             {
                 // Credits cannot sit in the first half of an episode
-                if (candidate.StartSeconds < fileDurSec * 0.55)
+                if (candidate.StartSeconds < fileDurSec * profile.CreditsMinStartRatio)
                 {
                     return null;
                 }
 
-                if (isExternalSeed)
+                if (isExternalSeed && (span < profile.CreditsExternalSeedMinSpanSec || span > profile.CreditsExternalSeedMaxSpanSec))
                 {
-                    var maxSeedCreditsSpan = mediaKind == MediaKind.Movie ? 600.0 : 180.0;
-                    if (span < 25.0 || span > maxSeedCreditsSpan)
-                    {
-                        return null;
-                    }
+                    return null;
                 }
 
-                if (isThirdParty && (span < 15.0 || span > 240.0))
+                if (isThirdParty && (span < profile.CreditsThirdPartyMinSpanSec || span > profile.CreditsThirdPartyMaxSpanSec))
                 {
                     return null;
                 }
 
                 if (isHeuristicVisual)
                 {
-                    var maxHeuristicSpan = mediaKind == MediaKind.Movie
-                        ? Math.Min(600.0, fileDurSec * 0.22)
-                        : Math.Min(180.0, fileDurSec * 0.16);
-                    if (span < 20.0 || span > maxHeuristicSpan)
+                    var maxHeuristicSpan = Math.Min(profile.CreditsHeuristicMaxSpanSec, fileDurSec * profile.CreditsHeuristicMaxDurationRatio);
+                    if (span < profile.CreditsHeuristicMinSpanSec || span > maxHeuristicSpan)
                     {
                         return null;
                     }
@@ -357,24 +352,24 @@ public static class ProvenanceArbiter
             }
             else if (candidate.Kind == SegmentKind.Commercial)
             {
-                var maxCommercialSpan = Math.Min(300.0, fileDurSec * 0.25);
-                if (span < 3.0 || span > maxCommercialSpan)
+                var maxCommercialSpan = Math.Min(profile.CommercialMaxSpanSec, fileDurSec * profile.CommercialMaxDurationRatio);
+                if (span < profile.CommercialMinSpanSec || span > maxCommercialSpan)
                 {
                     return null;
                 }
             }
             else if (candidate.Kind == SegmentKind.Recap)
             {
-                var maxRecapSpan = Math.Min(300.0, fileDurSec * 0.35);
-                if (span < 5.0 || span > maxRecapSpan || candidate.StartSeconds > fileDurSec * 0.45)
+                var maxRecapSpan = Math.Min(profile.RecapMaxSpanSec, fileDurSec * profile.RecapMaxDurationRatio);
+                if (span < profile.RecapMinSpanSec || span > maxRecapSpan || candidate.StartSeconds > fileDurSec * profile.RecapMaxStartRatio)
                 {
                     return null;
                 }
             }
             else if (candidate.Kind == SegmentKind.Preview)
             {
-                var maxPreviewSpan = Math.Min(180.0, fileDurSec * 0.25);
-                if (span < 5.0 || span > maxPreviewSpan || candidate.StartSeconds < fileDurSec * 0.55)
+                var maxPreviewSpan = Math.Min(profile.PreviewMaxSpanSec, fileDurSec * profile.PreviewMaxDurationRatio);
+                if (span < profile.PreviewMinSpanSec || span > maxPreviewSpan || candidate.StartSeconds < fileDurSec * profile.PreviewMinStartRatio)
                 {
                     return null;
                 }
@@ -384,7 +379,7 @@ public static class ProvenanceArbiter
         return candidate;
     }
 
-    private static List<CanonicalSegment> DeduplicateCrossKindOverlaps(List<CanonicalSegment> winners)
+    private static List<CanonicalSegment> DeduplicateCrossKindOverlaps(List<CanonicalSegment> winners, SegmentGuardrailProfile profile)
     {
         if (winners.Count <= 1)
         {
@@ -415,7 +410,7 @@ public static class ProvenanceArbiter
                 // a misclassified duplicate (e.g. single-line .edl parsed without duration).
                 if (a.Kind == SegmentKind.Commercial &&
                     b.Kind is SegmentKind.Intro or SegmentKind.Credits or SegmentKind.Recap or SegmentKind.Preview &&
-                    overlapRatio >= 0.50)
+                    overlapRatio >= profile.CommercialOverlapDropRatio)
                 {
                     dropIndices.Add(i);
                     break;
@@ -424,7 +419,7 @@ public static class ProvenanceArbiter
                 // Third-party Recap/Intro overlapping a stronger Intro/Credits on the same span
                 if (a.Provenance.OriginKind == SegmentOriginKind.ThirdPartyPlatform &&
                     b.Kind is SegmentKind.Intro or SegmentKind.Credits &&
-                    overlapRatio >= 0.60 &&
+                    overlapRatio >= profile.ThirdPartyOverlapDropRatio &&
                     ((int)b.Provenance.OriginKind > (int)a.Provenance.OriginKind ||
                      b.Provenance.Confidence > a.Provenance.Confidence))
                 {
@@ -493,7 +488,8 @@ public static class ProvenanceArbiter
 
     private static SegmentVerificationState DetermineVerificationState(
         SegmentCandidate top,
-        IReadOnlyList<SegmentCandidate> ranked)
+        IReadOnlyList<SegmentCandidate> ranked,
+        SegmentGuardrailProfile profile)
     {
         if (top.Provenance.OriginKind == SegmentOriginKind.ManualUser ||
             top.Provenance.VerificationState == SegmentVerificationState.UserVerified)
@@ -507,8 +503,8 @@ public static class ProvenanceArbiter
             .ToList();
 
         if (peers.Any(p =>
-                Math.Abs(p.StartSeconds - top.StartSeconds) <= AgreementToleranceSec &&
-                Math.Abs(p.EndSeconds - top.EndSeconds) <= AgreementToleranceSec))
+                Math.Abs(p.StartSeconds - top.StartSeconds) <= profile.AgreementToleranceSec &&
+                Math.Abs(p.EndSeconds - top.EndSeconds) <= profile.AgreementToleranceSec))
         {
             return SegmentVerificationState.AutoConfirmed;
         }
@@ -516,8 +512,8 @@ public static class ProvenanceArbiter
         if (peers.Any(p =>
                 p.Provenance.OriginKind == top.Provenance.OriginKind &&
                 p.Provenance.Confidence >= 0.75 &&
-                (Math.Abs(p.StartSeconds - top.StartSeconds) >= ConflictThresholdSec ||
-                 Math.Abs(p.EndSeconds - top.EndSeconds) >= ConflictThresholdSec)))
+                (Math.Abs(p.StartSeconds - top.StartSeconds) >= profile.ConflictThresholdSec ||
+                 Math.Abs(p.EndSeconds - top.EndSeconds) >= profile.ConflictThresholdSec)))
         {
             return SegmentVerificationState.Conflicted;
         }

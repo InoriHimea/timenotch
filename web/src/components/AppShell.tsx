@@ -32,6 +32,7 @@ import {
   BackgroundJobSnapshot,
   IngestStatusSnapshotDto,
   JOB_STARTED_EVENT,
+  NETWORK_RESTRICTED_EVENT,
   OPEN_SCOPED_SCAN_EVENT,
   OverviewResponse,
   SCAN_COMPLETED_EVENT,
@@ -82,6 +83,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [ingestStatus, setIngestStatus] = useState<IngestStatusSnapshotDto | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatusDto | null>(null);
+  const [networkRestrictedError, setNetworkRestrictedError] = useState<string | null>(null);
   const [loginPassword, setLoginPassword] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loggingIn, setLoggingIn] = useState(false);
@@ -153,30 +155,43 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const checkAuth = useCallback(() => {
     apiFetch<AuthStatusDto>("/auth/status")
-      .then((st) => setAuthStatus(st))
+      .then((st) => {
+        setNetworkRestrictedError(null);
+        setAuthStatus(st);
+      })
       .catch(() => {});
   }, []);
 
   useEffect(() => {
     checkAuth();
     const onAuthReq = () => checkAuth();
+    const onNetworkRestricted = (ev: Event) => {
+      const custom = ev as CustomEvent<string | undefined>;
+      setNetworkRestrictedError(
+        custom.detail ||
+          "TimeNotch 未启用鉴权，仅允许内网访问。请设置 TIMENOTCH_ADMIN_PASSWORD 或 TIMENOTCH_API_KEY 后再从公网访问。"
+      );
+    };
     const onOpenScan = (ev: Event) => {
       const custom = ev as CustomEvent<Partial<ScanTriggerRequest> | undefined>;
       setScanModalPreset(custom.detail ?? {});
       setScanModalOpen(true);
     };
     window.addEventListener(AUTH_REQUIRED_EVENT, onAuthReq);
+    window.addEventListener(NETWORK_RESTRICTED_EVENT, onNetworkRestricted);
     window.addEventListener(OPEN_SCOPED_SCAN_EVENT, onOpenScan);
     return () => {
       window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthReq);
+      window.removeEventListener(NETWORK_RESTRICTED_EVENT, onNetworkRestricted);
       window.removeEventListener(OPEN_SCOPED_SCAN_EVENT, onOpenScan);
     };
   }, [checkAuth]);
 
   useEffect(() => {
+    if (networkRestrictedError) return;
     if (authStatus && authStatus.authRequired && !authStatus.authenticated) return;
     refreshOverview();
-  }, [pathname, refreshOverview, authStatus]);
+  }, [pathname, refreshOverview, authStatus, networkRestrictedError]);
 
   useEffect(() => {
     const onJobStarted = (ev: Event) => {
@@ -359,7 +374,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     className="w-1.5 h-1.5 rounded-full"
                     style={{ backgroundColor: overview?.ffmpegAvailable ? "var(--ok)" : "var(--warn)" }}
                   />
-                  v{overview?.version ?? "1.1.4"}
+                  v{overview?.version ?? "1.2.0"}
                 </span>
               </div>
             </Link>
@@ -749,6 +764,56 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         preset={scanModalPreset}
         onClose={() => setScanModalOpen(false)}
       />
+
+      {/* Secure-by-default LAN-only Network Gate (rendered when accessed from a public IP without auth) */}
+      {networkRestrictedError && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: "var(--bg)" }}
+        >
+          <div
+            className="w-full max-w-[440px] rounded-[16px] p-6 flex flex-col gap-4"
+            style={{
+              backgroundColor: "var(--surface)",
+              border: "1px solid var(--line-strong)",
+              boxShadow: "var(--shadow-3)"
+            }}
+          >
+            <div className="flex items-center gap-3">
+              <div
+                className="w-10 h-10 rounded-[11px] flex items-center justify-center shrink-0"
+                style={{ backgroundColor: "var(--warn-soft)", color: "var(--warn)" }}
+              >
+                <Lock className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="font-display text-[18px]" style={{ color: "var(--ink)" }}>
+                  仅限内网访问（未启用鉴权）
+                </h1>
+                <p className="text-[12px]" style={{ color: "var(--ink-3)" }}>
+                  公网访问已被安全默认值拦截（HTTP 403）
+                </p>
+              </div>
+            </div>
+            <p className="text-[13px] leading-relaxed" style={{ color: "var(--ink-2)" }}>
+              {networkRestrictedError}
+            </p>
+            <div
+              className="rounded-[10px] p-3 text-[12px] leading-relaxed font-mono-tech"
+              style={{ backgroundColor: "var(--surface-2)", border: "1px solid var(--line)", color: "var(--ink-2)" }}
+            >
+              TIMENOTCH_ADMIN_PASSWORD=&lt;强密码&gt;
+            </div>
+            <button
+              type="button"
+              onClick={() => checkAuth()}
+              className="btn btn--accent py-2.5 text-[13px] justify-center"
+            >
+              重新检测连接
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Optional Zero-Friction Auth Gate (only rendered when TIMENOTCH_ADMIN_PASSWORD / API_KEY is enabled) */}
       {authStatus?.authRequired && !authStatus.authenticated && (

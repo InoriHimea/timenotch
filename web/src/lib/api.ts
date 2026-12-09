@@ -230,6 +230,8 @@ export interface AuthStatusDto {
   passwordLoginEnabled: boolean;
   apiKeyEnabled: boolean;
   webhookSecretEnabled: boolean;
+  networkRestricted?: boolean;
+  publicUnauthenticatedAllowed?: boolean;
 }
 
 export interface BatchOperationSummaryDto {
@@ -596,13 +598,46 @@ export interface SystemMetricsDto {
     apiKeyEnabled: boolean;
     webhookSecretEnabled: boolean;
     mediaStreamExposedWithoutAuth: boolean;
+    /** No auth configured: API only serves loopback / private-network clients (secure default since 1.2.0). */
+    networkRestricted?: boolean;
+    /** No auth configured AND TIMENOTCH_ALLOW_PUBLIC_UNAUTHENTICATED=true: reachable from any network. */
+    publicUnauthenticatedAllowed?: boolean;
   };
+}
+
+export interface ReviewQueueItemDto {
+  mediaFileId: string;
+  seriesId?: string;
+  seriesTitle: string;
+  episodeLabel: string;
+  seasonNumber?: number;
+  episodeNumber?: number;
+  durationMs: number;
+  reason: "Conflicted" | "LowConfidence" | "Uncovered";
+  kind?: SegmentKind;
+  startSeconds?: number;
+  endSeconds?: number;
+  confidence?: number;
+  providerId?: string;
+  originKind?: SegmentOriginKind;
+  verificationState?: SegmentVerificationState;
+  segmentCount: number;
+}
+
+export interface ReviewQueueResponseDto {
+  totalFiles: number;
+  verifiedFiles: number;
+  conflictedCount: number;
+  lowConfidenceCount: number;
+  uncoveredCount: number;
+  items: ReviewQueueItemDto[];
 }
 
 export const SCAN_COMPLETED_EVENT = "timenotch:scan-completed";
 export const JOB_STARTED_EVENT = "timenotch:job-started";
 export const OPEN_SCOPED_SCAN_EVENT = "timenotch:open-scoped-scan";
 export const AUTH_REQUIRED_EVENT = "timenotch:auth-required";
+export const NETWORK_RESTRICTED_EVENT = "timenotch:network-restricted";
 
 export function notifyJobStarted(job: BackgroundJobSnapshot) {
   if (typeof window !== "undefined") {
@@ -649,8 +684,16 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
     const raw = await res.text().catch(() => res.statusText);
     let parsedMessage = raw;
     try {
-      const json = JSON.parse(raw) as { error?: string; message?: string; title?: string };
+      const json = JSON.parse(raw) as {
+        error?: string;
+        message?: string;
+        title?: string;
+        networkRestricted?: boolean;
+      };
       parsedMessage = json.error ?? json.message ?? json.title ?? raw;
+      if (res.status === 403 && json.networkRestricted && typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent(NETWORK_RESTRICTED_EVENT, { detail: parsedMessage }));
+      }
     } catch {
       // keep raw text
     }

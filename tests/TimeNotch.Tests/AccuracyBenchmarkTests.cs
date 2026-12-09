@@ -4,6 +4,7 @@
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using TimeNotch.Contracts.Models;
+using TimeNotch.Core.Arbitration;
 using TimeNotch.Core.Benchmark;
 using TimeNotch.Core.Delivery;
 using TimeNotch.Core.Orchestration;
@@ -328,5 +329,172 @@ public sealed class AccuracyBenchmarkTests
                 new BenchmarkSeasonCase("GoldenDriftedSeason S01", MediaKind.Episode, seasonAEpisodes),
                 new BenchmarkSeasonCase("GoldenChapterHybrid S02", MediaKind.Episode, seasonBEpisodes)
             ]);
+    }
+
+    [Fact]
+    public void ExternalGoldenJsonFixtures_AllPassWithZeroFpFnAndSubSecondMae()
+    {
+        var fixturesDir = Path.Combine(AppContext.BaseDirectory, "Fixtures");
+        Assert.True(Directory.Exists(fixturesDir), $"Expected golden fixtures directory at {fixturesDir}");
+
+        var files = Directory.GetFiles(fixturesDir, "*.golden.json", SearchOption.AllDirectories);
+        Assert.NotEmpty(files);
+
+        foreach (var file in files)
+        {
+            var json = File.ReadAllText(file);
+            var dataset = AccuracyBenchmarkRunner.ParseDatasetJson(json);
+            var report = AccuracyBenchmarkRunner.EvaluateArbitration(dataset);
+
+            Assert.True(report.TotalEpisodes > 0, $"Fixture {Path.GetFileName(file)} had no episodes.");
+            Assert.Equal(0, report.FalsePositives);
+            Assert.Equal(0, report.FalseNegatives);
+            Assert.Equal(1.0, report.F1Score);
+            Assert.Equal(1.0, report.WithinToleranceRate);
+            Assert.True(report.BoundaryMaeSeconds <= 0.5, $"Fixture {Path.GetFileName(file)} MAE {report.BoundaryMaeSeconds}s > 0.5s");
+        }
+    }
+
+    [Fact]
+    public void GuardrailProfileResolverAndComparison_QuantifiesBeforeAfterDeltas()
+    {
+        Assert.Equal(MediaContentProfile.Anime, SegmentGuardrailProfile.Resolve(MediaKind.Episode, 1440).Profile);
+        Assert.Equal(MediaContentProfile.Series, SegmentGuardrailProfile.Resolve(MediaKind.Episode, 2820).Profile);
+        Assert.Equal(MediaContentProfile.Movie, SegmentGuardrailProfile.Resolve(MediaKind.Movie, 6600).Profile);
+
+        var fixturesDir = Path.Combine(AppContext.BaseDirectory, "Fixtures");
+        var dataset = AccuracyBenchmarkRunner.ParseDatasetJson(
+            File.ReadAllText(Path.Combine(fixturesDir, "realworld-regressions.golden.json")));
+
+        // Force overly tight Anime profile on the Movie season -> misses 8-min movie credits (FN) and misclassifies 40s movie intro
+        var movieOnly = dataset with { Seasons = dataset.Seasons.Where(s => s.MediaKind == MediaKind.Movie).ToList() };
+        var comparison = AccuracyBenchmarkRunner.CompareProfiles(
+            movieOnly,
+            baselineProfile: SegmentGuardrailProfile.Anime,
+            candidateProfile: SegmentGuardrailProfile.Movie);
+
+        Assert.True(comparison.DeltaF1 > 0, $"Expected Movie profile to improve F1 over Anime on movies (delta={comparison.DeltaF1})");
+        Assert.Equal(1.0, comparison.Candidate.F1Score);
+        Assert.NotEmpty(comparison.ResolvedMismatches);
+        Assert.Empty(comparison.RegressedMismatches);
+    }
+
+    [Fact]
+    public async Task ReviewQueue_PrioritizesConflictsLowConfidenceAndUncoveredExcludingVerifiedAndTombstoned()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"tn-rq-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new SqliteDataStoreProvider($"Data Source={Path.Combine(tempDir, "rq.db")}");
+            await store.InitializeAsync();
+            var registry = new TimeNotchPluginRegistry(NullLogger<TimeNotchPluginRegistry>.Instance);
+            var engine = new TimeNotchEngine(registry, store, new BidirectionalPathRemapper(), NullLogger<TimeNotchEngine>.Instance);
+
+            var series = await store.MediaCatalog.UpsertSeriesAsync(new MediaSeries
+            {
+                Title = "ReviewQueue Test",
+                RootPath = "/media/review-queue"
+            });
+
+            MediaFileItem MakeFile(int ep) => new()
+            {
+                SeriesId = series.SeriesId,
+                StorageMountId = "m1",
+                Title = $"EP{ep:D2}",
+                RelativePath = $"ep{ep:D2}.mkv",
+                CanonicalPath = $"/media/ep{ep:D2}.mkv",
+                MediaKind = MediaKind.Episode,
+                SeriesTitle = series.Title,
+                SeasonNumber = 1,
+                EpisodeNumber = ep,
+                DurationMs = 1440_000
+            };
+
+            var fConflict = await store.MediaCatalog.UpsertMediaFileAsync(MakeFile(1));
+            var fLowConf = await store.MediaCatalog.UpsertMediaFileAsync(MakeFile(2));
+            var fUncovered = await store.MediaCatalog.UpsertMediaFileAsync(MakeFile(3));
+            var fVerified = await store.MediaCatalog.UpsertMediaFileAsync(MakeFile(4));
+            var fTombstoned = await store.MediaCatalog.UpsertMediaFileAsync(MakeFile(5));
+
+            await store.Segments.UpsertCanonicalSegmentAsync(new CanonicalSegment
+            {
+                MediaFileId = fConflict.MediaFileId,
+                SeriesId = series.SeriesId,
+                Kind = SegmentKind.Intro,
+                StartSeconds = 60,
+                EndSeconds = 150,
+                DurationMs = fConflict.DurationMs,
+                Provenance = new SegmentProvenance
+                {
+                    OriginKind = SegmentOriginKind.LocalAnalysis,
+                    ProviderId = "analyzer.chromaprint",
+                    Confidence = 0.78,
+                    VerificationState = SegmentVerificationState.Conflicted
+                }
+            });
+
+            await store.Segments.UpsertCanonicalSegmentAsync(new CanonicalSegment
+            {
+                MediaFileId = fLowConf.MediaFileId,
+                SeriesId = series.SeriesId,
+                Kind = SegmentKind.Credits,
+                StartSeconds = 1350,
+                EndSeconds = 1440,
+                DurationMs = fLowConf.DurationMs,
+                Provenance = new SegmentProvenance
+                {
+                    OriginKind = SegmentOriginKind.LocalAnalysis,
+                    ProviderId = "analyzer.keyframe_roll",
+                    Confidence = 0.65,
+                    VerificationState = SegmentVerificationState.Unverified
+                }
+            });
+
+            await store.Segments.UpsertCanonicalSegmentAsync(new CanonicalSegment
+            {
+                MediaFileId = fVerified.MediaFileId,
+                SeriesId = series.SeriesId,
+                Kind = SegmentKind.Intro,
+                StartSeconds = 60,
+                EndSeconds = 150,
+                DurationMs = fVerified.DurationMs,
+                Provenance = new SegmentProvenance
+                {
+                    OriginKind = SegmentOriginKind.ManualUser,
+                    ProviderId = "manual.user",
+                    Confidence = 0.50, // even low confidence manual edits are never queued
+                    VerificationState = SegmentVerificationState.UserVerified
+                }
+            });
+
+            await store.Tombstones.UpsertTombstoneAsync(new SegmentTombstone
+            {
+                MediaFileId = fTombstoned.MediaFileId,
+                Kind = SegmentKind.Intro,
+                Reason = "No OP on this episode"
+            });
+
+            var queue = await engine.GetReviewQueueAsync();
+            Assert.Equal(5, queue.TotalFiles);
+            Assert.Equal(1, queue.VerifiedFiles);
+            Assert.Equal(1, queue.ConflictedCount);
+            Assert.Equal(1, queue.LowConfidenceCount);
+            Assert.Equal(1, queue.UncoveredCount);
+            Assert.Equal(3, queue.Items.Count);
+            Assert.Equal("Conflicted", queue.Items[0].Reason);
+            Assert.Equal(fConflict.MediaFileId, queue.Items[0].MediaFileId);
+            Assert.Equal("LowConfidence", queue.Items[1].Reason);
+            Assert.Equal(fLowConf.MediaFileId, queue.Items[1].MediaFileId);
+            Assert.Equal("Uncovered", queue.Items[2].Reason);
+            Assert.Equal(fUncovered.MediaFileId, queue.Items[2].MediaFileId);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
     }
 }

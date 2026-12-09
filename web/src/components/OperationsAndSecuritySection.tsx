@@ -134,11 +134,19 @@ export function OperationsAndSecuritySection() {
               ))}
             </div>
 
-            {metrics.security.mediaStreamExposedWithoutAuth ? (
+            {metrics.security.publicUnauthenticatedAllowed ? (
+              <Notice tone="error">
+                <strong>危险：未启用鉴权且已显式允许公网访问：</strong>
+                已设置 <code className="font-mono-tech">TIMENOTCH_ALLOW_PUBLIC_UNAUTHENTICATED=true</code>，任何网络都可无需登录访问
+                控制台、媒体流（<code className="font-mono-tech">/api/v1/files/*/stream</code>）与全部管理接口。请立即设置{" "}
+                <code className="font-mono-tech">TIMENOTCH_ADMIN_PASSWORD</code> 和/或{" "}
+                <code className="font-mono-tech">TIMENOTCH_API_KEY</code>，并移除该放行开关。
+              </Notice>
+            ) : metrics.security.mediaStreamExposedWithoutAuth ? (
               <Notice tone="warn">
-                <strong>当前未启用访问鉴权（开放局域网模式）：</strong>
-                Web 控制台与媒体流接口（<code className="font-mono-tech">/api/v1/files/*/stream</code>
-                ）当前无需登录即可访问。若通过反代暴露到公网或不受信网段，强烈建议在容器环境变量中设置{" "}
+                <strong>当前未启用访问鉴权（仅限内网模式）：</strong>
+                控制台与媒体流接口（<code className="font-mono-tech">/api/v1/files/*/stream</code>
+                ）仅接受回环 / 私网 / Tailscale 来源，经反代或隧道转发的公网请求会被拒绝（HTTP 403）。如需从公网访问，请在容器环境变量中设置{" "}
                 <code className="font-mono-tech">TIMENOTCH_ADMIN_PASSWORD</code>（Web 锁屏密码）和/或{" "}
                 <code className="font-mono-tech">TIMENOTCH_API_KEY</code>，并为 Webhook 配置{" "}
                 <code className="font-mono-tech">TIMENOTCH_WEBHOOK_SECRET</code>。

@@ -1,0 +1,126 @@
+{
+  "name": "TimeNotch Real-World Production Regressions (v1.0.1–v1.1.4)",
+  "schemaVersion": "1.1",
+  "exportedAtUtc": "2026-12-09T12:00:00Z",
+  "boundaryToleranceSeconds": 1.5,
+  "seasons": [
+    {
+      "label": "Anime-Production-Pitfalls S01",
+      "mediaKind": "Episode",
+      "contentProfile": "Anime",
+      "episodes": [
+        {
+          "episodeKey": "S01E01",
+          "seasonNumber": 1,
+          "episodeNumber": 1,
+          "durationMs": 1440000,
+          "expected": [
+            { "kind": "Intro", "startSeconds": 0.0, "endSeconds": 89.5 },
+            { "kind": "Credits", "startSeconds": 1335.0, "endSeconds": 1425.0 },
+            { "kind": "Preview", "startSeconds": 1425.0, "endSeconds": 1440.0 }
+          ],
+          "candidates": [
+            { "kind": "Intro", "startSeconds": 0.0, "endSeconds": 89.5, "durationMs": 1440000, "originKind": "LocalAnalysis", "providerId": "analyzer.chapter", "confidence": 0.98, "upstreamReference": "chapter:OP" },
+            { "kind": "Credits", "startSeconds": 1335.0, "endSeconds": 1425.0, "durationMs": 1440000, "originKind": "LocalAnalysis", "providerId": "analyzer.chapter", "confidence": 0.98, "upstreamReference": "chapter:ED" },
+            { "kind": "Preview", "startSeconds": 1425.0, "endSeconds": 1440.0, "durationMs": 1440000, "originKind": "LocalAnalysis", "providerId": "analyzer.subtitle_cjk", "confidence": 0.90, "upstreamReference": "sub:次回予告" },
+            { "kind": "Intro", "startSeconds": 5.0, "endSeconds": 84.5, "durationMs": 1440000, "originKind": "ExternalSeed", "providerId": "seed.edl", "confidence": 0.88 },
+            { "kind": "Credits", "startSeconds": 1340.0, "endSeconds": 1420.0, "durationMs": 1440000, "originKind": "ExternalSeed", "providerId": "seed.edl", "confidence": 0.88 }
+          ]
+        },
+        {
+          "episodeKey": "S01E02",
+          "seasonNumber": 1,
+          "episodeNumber": 2,
+          "durationMs": 1440000,
+          "expected": [
+            { "kind": "Recap", "startSeconds": 0.0, "endSeconds": 45.0 },
+            { "kind": "Intro", "startSeconds": 85.0, "endSeconds": 175.0 },
+            { "kind": "Credits", "startSeconds": 1335.0, "endSeconds": 1425.0 }
+          ],
+          "candidates": [
+            { "kind": "Intro", "startSeconds": 0.0, "endSeconds": 45.0, "durationMs": 1440000, "originKind": "ThirdPartyPlatform", "providerId": "community.theintrodb", "confidence": 0.80 },
+            { "kind": "Intro", "startSeconds": 85.2, "endSeconds": 174.9, "durationMs": 1440000, "originKind": "LocalAnalysis", "providerId": "analyzer.chromaprint", "confidence": 0.92, "upstreamReference": "snap:black+silence" },
+            { "kind": "Credits", "startSeconds": 1335.3, "endSeconds": 1424.8, "durationMs": 1440000, "originKind": "LocalAnalysis", "providerId": "analyzer.chromaprint", "confidence": 0.91, "upstreamReference": "snap:silence" },
+            { "kind": "Intro", "startSeconds": 90.0, "endSeconds": 170.0, "durationMs": 1440000, "originKind": "ExternalSeed", "providerId": "seed.edl", "confidence": 0.88 },
+            { "kind": "Credits", "startSeconds": 1340.0, "endSeconds": 1420.0, "durationMs": 1440000, "originKind": "ExternalSeed", "providerId": "seed.edl", "confidence": 0.88 },
+            { "kind": "Credits", "startSeconds": 1080.0, "endSeconds": 1438.0, "durationMs": 1440000, "originKind": "LocalAnalysis", "providerId": "analyzer.keyframe_roll", "confidence": 0.72 }
+          ]
+        },
+        {
+          "episodeKey": "S01E03",
+          "seasonNumber": 1,
+          "episodeNumber": 3,
+          "durationMs": 1419968,
+          "expected": [
+            { "kind": "Intro", "startSeconds": 0.0, "endSeconds": 87.0 },
+            { "kind": "Credits", "startSeconds": 1328.0, "endSeconds": 1419.968 }
+          ],
+          "candidates": [
+            { "kind": "Intro", "startSeconds": 0.0, "endSeconds": 87.0, "durationMs": 1419968, "originKind": "LocalAnalysis", "providerId": "analyzer.chromaprint", "confidence": 0.93 },
+            { "kind": "Credits", "startSeconds": 1328.0, "endSeconds": 1419.968, "durationMs": 1419968, "originKind": "LocalAnalysis", "providerId": "analyzer.chromaprint", "confidence": 0.92 },
+            { "kind": "Commercial", "startSeconds": 100.0, "endSeconds": 1320.0, "durationMs": 1419968, "originKind": "ExternalSeed", "providerId": "seed.edl", "confidence": 0.80 },
+            { "kind": "Commercial", "startSeconds": 2.0, "endSeconds": 85.0, "durationMs": 1419968, "originKind": "ExternalSeed", "providerId": "seed.edl", "confidence": 0.85 },
+            { "kind": "Intro", "startSeconds": 5.0, "endSeconds": 82.0, "durationMs": 1419968, "originKind": "ExternalSeed", "providerId": "seed.edl", "confidence": 0.88 },
+            { "kind": "Credits", "startSeconds": 1333.0, "endSeconds": 1414.0, "durationMs": 1419968, "originKind": "ExternalSeed", "providerId": "seed.edl", "confidence": 0.88 }
+          ]
+        },
+        {
+          "episodeKey": "S01E04",
+          "seasonNumber": 1,
+          "episodeNumber": 4,
+          "durationMs": 1440000,
+          "expected": [],
+          "candidates": [
+            { "kind": "Intro", "startSeconds": 40.0, "endSeconds": 130.0, "durationMs": 1440000, "originKind": "ExternalSeed", "providerId": "seed.edl", "confidence": 0.85 },
+            { "kind": "Credits", "startSeconds": 1340.0, "endSeconds": 1430.0, "durationMs": 1440000, "originKind": "ThirdPartyPlatform", "providerId": "community.aniskip", "confidence": 0.78 },
+            { "kind": "Intro", "startSeconds": 1100.0, "endSeconds": 1190.0, "durationMs": 1440000, "originKind": "ThirdPartyPlatform", "providerId": "community.theintrodb", "confidence": 0.82 }
+          ]
+        }
+      ]
+    },
+    {
+      "label": "Prestige-Drama-45m S01",
+      "mediaKind": "Episode",
+      "contentProfile": "Series",
+      "episodes": [
+        {
+          "episodeKey": "S01E01",
+          "seasonNumber": 1,
+          "episodeNumber": 1,
+          "durationMs": 2820000,
+          "expected": [
+            { "kind": "Intro", "startSeconds": 0.0, "endSeconds": 48.0 },
+            { "kind": "Credits", "startSeconds": 2610.0, "endSeconds": 2820.0 }
+          ],
+          "candidates": [
+            { "kind": "Intro", "startSeconds": 0.0, "endSeconds": 48.0, "durationMs": 2820000, "originKind": "ThirdPartyPlatform", "providerId": "community.theintrodb", "confidence": 0.90 },
+            { "kind": "Credits", "startSeconds": 2610.0, "endSeconds": 2820.0, "durationMs": 2820000, "originKind": "LocalAnalysis", "providerId": "analyzer.keyframe_roll", "confidence": 0.86 }
+          ]
+        }
+      ]
+    },
+    {
+      "label": "Theatrical-Film",
+      "mediaKind": "Movie",
+      "contentProfile": "Movie",
+      "episodes": [
+        {
+          "episodeKey": "MOVIE",
+          "seasonNumber": 0,
+          "episodeNumber": 0,
+          "durationMs": 6600000,
+          "expected": [
+            { "kind": "Intro", "startSeconds": 0.0, "endSeconds": 40.0 },
+            { "kind": "Credits", "startSeconds": 6120.0, "endSeconds": 6600.0 }
+          ],
+          "candidates": [
+            { "kind": "Credits", "startSeconds": 6120.0, "endSeconds": 6600.0, "durationMs": 6600000, "originKind": "LocalAnalysis", "providerId": "analyzer.keyframe_roll", "confidence": 0.89 },
+            { "kind": "Credits", "startSeconds": 5100.0, "endSeconds": 6600.0, "durationMs": 6600000, "originKind": "LocalAnalysis", "providerId": "analyzer.keyframe_card", "confidence": 0.95 },
+            { "kind": "Intro", "startSeconds": 0.0, "endSeconds": 40.0, "durationMs": 6600000, "originKind": "ThirdPartyPlatform", "providerId": "community.theintrodb", "confidence": 0.85 },
+            { "kind": "Credits", "startSeconds": 6120.0, "endSeconds": 6600.0, "durationMs": 6600000, "originKind": "ExternalSeed", "providerId": "seed.edl", "confidence": 0.88 }
+          ]
+        }
+      ]
+    }
+  ]
+}

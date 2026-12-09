@@ -1,9 +1,9 @@
 <?xml version="1.0"?>
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
-<!-- TimeNotch v1.1.4 — Unraid Docker Manager Template (/boot/config/plugins/dockerMan/templates-user/my-timenotch.xml) -->
+<!-- TimeNotch v1.2.0 — Unraid Docker Manager Template (/boot/config/plugins/dockerMan/templates-user/my-timenotch.xml) -->
 <Container version="2">
   <Name>timenotch</Name>
-  <Repository>ghcr.io/inorihimea/timenotch:1.1.4</Repository>
+  <Repository>ghcr.io/inorihimea/timenotch:1.2.0</Repository>
   <Registry>https://ghcr.io</Registry>
   <Network>bridge</Network>
   <MyIP/>
@@ -38,7 +38,7 @@
   <Config Name="Registry Auto-Push Interval (Minutes)" Target="TIMENOTCH_REGISTRY_SYNC_INTERVAL_MINUTES" Default="360" Mode="" Description="Periodic Git Central Registry auto-push check interval in minutes (minimum 5, zero-diff commits are automatically skipped)." Type="Variable" Display="advanced" Required="false" Mask="false">360</Config>
   <Config Name="Master Encryption Key (Optional)" Target="TIMENOTCH_MASTER_KEY" Default="" Mode="" Description="Optional passphrase for AES-GCM secret encryption. Leave blank to auto-generate and persist /config/.master.key." Type="Variable" Display="advanced" Required="false" Mask="true"/>
   <Config Name="TMDB API Key / Token (Optional)" Target="TIMENOTCH_TMDB_API_KEY" Default="" Mode="" Description="Optional TMDB v3 API key or v4 Bearer token for high-resolution movie/TV posters and backdrops (AniList, Bangumi, Jikan, and TVMaze work without keys)." Type="Variable" Display="advanced" Required="false" Mask="true"/>
-  <Config Name="Admin WebUI Password (Optional)" Target="TIMENOTCH_ADMIN_PASSWORD" Default="" Mode="" Description="Optional password to lock the Web UI and API behind a signed session cookie. Leave blank for open LAN access." Type="Variable" Display="advanced" Required="false" Mask="true"/>
+  <Config Name="Admin WebUI Password (Optional)" Target="TIMENOTCH_ADMIN_PASSWORD" Default="" Mode="" Description="Optional password to lock the Web UI and API behind a signed session cookie. Leave blank for LAN-only access (public-network clients are rejected with HTTP 403 until a password or API key is set)." Type="Variable" Display="advanced" Required="false" Mask="true"/>
   <Config Name="API Key (Optional)" Target="TIMENOTCH_API_KEY" Default="" Mode="" Description="Optional API key accepted via X-Api-Key or Authorization: Bearer header." Type="Variable" Display="advanced" Required="false" Mask="true"/>
   <Config Name="Webhook Secret (Optional)" Target="TIMENOTCH_WEBHOOK_SECRET" Default="" Mode="" Description="Optional secret required on inbound /api/v1/webhooks/{source} calls via ?secret= or X-TimeNotch-Secret." Type="Variable" Display="advanced" Required="false" Mask="true"/>
   <Config Name="Incremental Sweep Minutes (Optional)" Target="TIMENOTCH_INCREMENTAL_SWEEP_MINUTES" Default="0" Mode="" Description="Optional safety-net incremental sweep interval in minutes (0 = disabled; new files are processed immediately via watcher/webhook)." Type="Variable" Display="advanced" Required="false" Mask="false">0</Config>

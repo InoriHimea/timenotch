@@ -63,6 +63,17 @@ public sealed class AesGcmSecretProtector : ISecretProtector
 
         _key = RandomNumberGenerator.GetBytes(32);
         File.WriteAllText(effectivePath, Convert.ToBase64String(_key));
+        if (!OperatingSystem.IsWindows())
+        {
+            try
+            {
+                File.SetUnixFileMode(effectivePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+            catch (Exception)
+            {
+                // Best effort on filesystems that do not support POSIX permissions.
+            }
+        }
     }
 
     public AesGcmSecretProtector(byte[] raw32ByteKey)

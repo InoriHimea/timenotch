@@ -26,6 +26,9 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Validate registry packs before publishing
+        run: node scripts/validate-registry.mjs --summary-file "$GITHUB_STEP_SUMMARY"
+
       - name: Compile static multi-ID pointers & catalog
         run: node scripts/build-static-pages.mjs
 

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: Copyright (C) 2026 InoriHimea and contributors
 
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using TimeNotch.Contracts.Models;
 using TimeNotch.Core.Arbitration;
 using TimeNotch.Core.Orchestration;
@@ -19,7 +21,8 @@ public sealed record BenchmarkCandidateInput(
     long DurationMs,
     SegmentOriginKind OriginKind,
     string ProviderId,
-    double Confidence = 0.95);
+    double Confidence = 0.95,
+    string? UpstreamReference = null);
 
 public sealed record BenchmarkEpisodeCase(
     string EpisodeKey,
@@ -32,7 +35,8 @@ public sealed record BenchmarkEpisodeCase(
 public sealed record BenchmarkSeasonCase(
     string Label,
     MediaKind MediaKind,
-    IReadOnlyList<BenchmarkEpisodeCase> Episodes);
+    IReadOnlyList<BenchmarkEpisodeCase> Episodes,
+    MediaContentProfile? ContentProfile = null);
 
 public sealed record BenchmarkDataset(
     string Name,
@@ -91,16 +95,43 @@ public sealed record BenchmarkEvaluationReport(
     IReadOnlyDictionary<SegmentKind, BenchmarkKindMetrics> ByKind,
     IReadOnlyList<BenchmarkMismatchDetail> Mismatches);
 
+public sealed record BenchmarkProfileComparisonReport(
+    string DatasetName,
+    BenchmarkEvaluationReport Baseline,
+    BenchmarkEvaluationReport Candidate,
+    double DeltaF1,
+    double DeltaPrecision,
+    double DeltaRecall,
+    double DeltaWithinToleranceRate,
+    double DeltaBoundaryMaeSeconds,
+    double DeltaBoundaryP95Seconds,
+    IReadOnlyList<BenchmarkMismatchDetail> ResolvedMismatches,
+    IReadOnlyList<BenchmarkMismatchDetail> RegressedMismatches);
+
 public static class AccuracyBenchmarkRunner
 {
-    public const string CurrentSchemaVersion = "1.0";
+    public const string CurrentSchemaVersion = "1.1";
     public const double DefaultToleranceSeconds = 2.0;
+
+    private static readonly JsonSerializerOptions DatasetJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        PropertyNameCaseInsensitive = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    public static BenchmarkDataset ParseDatasetJson(string json)
+    {
+        var dataset = JsonSerializer.Deserialize<BenchmarkDataset>(json, DatasetJsonOptions);
+        return dataset ?? throw new InvalidDataException("Benchmark dataset JSON deserialized to null.");
+    }
 
     /// <summary>
     /// Replays season consensus profiling and ProvenanceArbiter over all episodes in a benchmark dataset,
     /// then scores predicted winners against the golden expected segments.
     /// </summary>
-    public static BenchmarkEvaluationReport EvaluateArbitration(BenchmarkDataset dataset)
+    public static BenchmarkEvaluationReport EvaluateArbitration(
+        BenchmarkDataset dataset,
+        SegmentGuardrailProfile? guardrailOverride = null)
     {
         ArgumentNullException.ThrowIfNull(dataset);
 
@@ -146,7 +177,8 @@ public static class AccuracyBenchmarkRunner
                     {
                         OriginKind = c.OriginKind,
                         ProviderId = c.ProviderId,
-                        Confidence = c.Confidence
+                        Confidence = c.Confidence,
+                        UpstreamReference = c.UpstreamReference
                     }
                 }).ToList();
 
@@ -157,12 +189,16 @@ public static class AccuracyBenchmarkRunner
 
             foreach (var file in syntheticFiles)
             {
+                var effectiveProfile = guardrailOverride
+                    ?? (season.ContentProfile.HasValue ? SegmentGuardrailProfile.For(season.ContentProfile.Value) : null);
+
                 var outcome = ProvenanceArbiter.ArbitrateForFile(
                     file,
                     [],
                     candidatesByFile[file.MediaFileId],
                     new HashSet<SegmentKind>(),
-                    seasonConsensus: consensus);
+                    seasonConsensus: consensus,
+                    guardrailProfile: effectiveProfile);
 
                 predictions[keyByFileId[file.MediaFileId]] = outcome.WinningSegments
                     .Select(s => (new BenchmarkExpectedSegment(s.Kind, s.StartSeconds, s.EndSeconds), (string?)s.Provenance.ProviderId))
@@ -171,6 +207,40 @@ public static class AccuracyBenchmarkRunner
         }
 
         return ScorePredictions(dataset, predictions);
+    }
+
+    /// <summary>
+    /// Compares two guardrail profiles against the same golden dataset, reporting metric deltas and
+    /// exact mismatch regressions/resolutions so threshold edits always carry before/after evidence.
+    /// </summary>
+    public static BenchmarkProfileComparisonReport CompareProfiles(
+        BenchmarkDataset dataset,
+        SegmentGuardrailProfile baselineProfile,
+        SegmentGuardrailProfile candidateProfile)
+    {
+        var baseline = EvaluateArbitration(dataset, baselineProfile);
+        var candidate = EvaluateArbitration(dataset, candidateProfile);
+
+        static string Key(BenchmarkMismatchDetail m) => $"{m.SeasonLabel}::{m.EpisodeKey}::{m.Kind}::{m.IssueType}";
+
+        var baselineKeys = baseline.Mismatches.Select(Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var candidateKeys = candidate.Mismatches.Select(Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var resolved = baseline.Mismatches.Where(m => !candidateKeys.Contains(Key(m))).ToList();
+        var regressed = candidate.Mismatches.Where(m => !baselineKeys.Contains(Key(m))).ToList();
+
+        return new BenchmarkProfileComparisonReport(
+            DatasetName: dataset.Name,
+            Baseline: baseline,
+            Candidate: candidate,
+            DeltaF1: Math.Round(candidate.F1Score - baseline.F1Score, 4),
+            DeltaPrecision: Math.Round(candidate.Precision - baseline.Precision, 4),
+            DeltaRecall: Math.Round(candidate.Recall - baseline.Recall, 4),
+            DeltaWithinToleranceRate: Math.Round(candidate.WithinToleranceRate - baseline.WithinToleranceRate, 4),
+            DeltaBoundaryMaeSeconds: Math.Round(candidate.BoundaryMaeSeconds - baseline.BoundaryMaeSeconds, 3),
+            DeltaBoundaryP95Seconds: Math.Round(candidate.BoundaryP95Seconds - baseline.BoundaryP95Seconds, 3),
+            ResolvedMismatches: resolved,
+            RegressedMismatches: regressed);
     }
 
     public static BenchmarkEvaluationReport EvaluatePredictions(

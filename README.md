@@ -2,10 +2,12 @@
 
 **独立媒体片段时间轴中枢（Standalone Media Timeline Sync Hub）** —— 与 **CrossWatch** 对偶协同，面向多播放器生态（**Jellyfin / Silo / Tofa / Kodi & Infuse `.edl`**）的片头（Intro）、片尾（Credits）、前情提要（Recap）与下集预告（Preview）**统一检测、帧级卡槽精修、来源血缘治理、Git 静态中央库备份与差异化策略投射引擎**。
 
-[![Version](https://img.shields.io/badge/Version-1.1.4-10b981.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-1.2.0-10b981.svg)](./CHANGELOG.md)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-0b0d12.svg)](./LICENSE)
 [![.NET 10](https://img.shields.io/badge/.NET-10.0-06b6d4.svg)](https://dotnet.microsoft.com/)
 [![Next.js Static](https://img.shields.io/badge/Web_UI-CrossWatch_Style_%2B_Themes-151a25.svg)](./web)
+
+[English](./README.en.md) · [贡献指南](./CONTRIBUTING.md) · [安全策略](./SECURITY.md)
 
 ---
 
@@ -90,7 +92,9 @@ dotnet run --project src/TimeNotch.Server
 - `TIMENOTCH_REGISTRY_SYNC_INTERVAL_MINUTES`：Git 静态中央库定时自动推送检查周期（单位分钟，最低 5，默认 360，零 diff 自动跳过）。
 - `TIMENOTCH_INCREMENTAL_SWEEP_MINUTES`：可选兜底增量巡检周期（单位分钟，默认 `0` 关闭；日常新入库由文件监听与 Webhook 即时处理）。
 - `TIMENOTCH_TMDB_API_KEY`：可选 TMDB v3 API Key 或 v4 Bearer Token，用于美剧/电影/番剧高清海报与背景图拉取（留空时自动使用本地侧车、`.nfo`、AniList、Bangumi、Jikan 与免 Key 的 TVMaze）。
-- `TIMENOTCH_ADMIN_PASSWORD` / `TIMENOTCH_API_KEY` / `TIMENOTCH_WEBHOOK_SECRET`：可选零打扰访问鉴权（默认全部关闭，保留内网开箱体验；配置后启用登录锁屏、API Key 与入站 Webhook 密钥校验）。
+- `TIMENOTCH_ADMIN_PASSWORD` / `TIMENOTCH_API_KEY` / `TIMENOTCH_WEBHOOK_SECRET`：访问鉴权（配置后启用登录锁屏、API Key 与入站 Webhook 密钥校验；登录失败按来源 IP 限流，15 分钟内 10 次）。**全部留空时为「仅限内网」模式**：`/api/*` 只接受回环 / 私网 / Tailscale（CGNAT、ULA）来源，经反代或隧道转发的公网请求（检查 `X-Forwarded-For` / `X-Real-IP` / `CF-Connecting-IP` / `Forwarded`）返回 403。
+- `TIMENOTCH_ALLOW_PUBLIC_UNAUTHENTICATED`：不推荐。设为 `true` 时允许公网在未鉴权状态下访问（控制台会显示红色危险提示）。
+- `TIMENOTCH_CORS_ORIGINS`：可选，逗号分隔的跨域来源白名单；默认仅同源（内置控制台无需配置，开发环境自动放行 `:3000`）。
 
 ### Docker / Unraid 部署
 参见 [`deploy/docker-compose.unraid.yml`](./deploy/docker-compose.unraid.yml) 与 Unraid Docker Manager 模板 [`deploy/unraid/my-timenotch.xml`](./deploy/unraid/my-timenotch.xml)。

@@ -34,10 +34,27 @@ builder.Services.ConfigureHttpJsonOptions(opts =>
     opts.SerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
 });
 
+// CORS is same-origin only by default (the bundled console is served from this host). Cross-origin consoles or
+// tools must be allow-listed explicitly via TIMENOTCH_CORS_ORIGINS (comma separated). In Development, the
+// Next.js dev server on :3000 is allowed automatically.
+var corsOrigins = (Environment.GetEnvironmentVariable("TIMENOTCH_CORS_ORIGINS") ?? "")
+    .Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+    .Select(o => o.TrimEnd('/'))
+    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+var allowDevServerOrigin = builder.Environment.IsDevelopment();
 builder.Services.AddCors(opts =>
 {
     opts.AddDefaultPolicy(policy =>
-        policy.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod());
+        policy
+            .SetIsOriginAllowed(origin =>
+                corsOrigins.Contains(origin.TrimEnd('/')) ||
+                (allowDevServerOrigin &&
+                 Uri.TryCreate(origin, UriKind.Absolute, out var o) &&
+                 o.Port == 3000 &&
+                 (o.IsLoopback || System.Net.IPAddress.TryParse(o.Host, out var ip) && NetworkAccessGuard.IsPrivateOrLocal(ip))))
+            .AllowAnyHeader()
+            .AllowAnyMethod()
+            .AllowCredentials());
 });
 
 builder.Services.AddHttpClient();
@@ -97,7 +114,10 @@ builder.Services.AddSingleton(sp =>
 
 builder.Services.AddSingleton<TimeNotchEngine>();
 builder.Services.AddSingleton<RealtimeIngestTracker>();
-builder.Services.AddSingleton(sp => new OptionalAuthService(signingSeed: Path.Combine(dataDir, ".master.key")));
+builder.Services.AddSingleton(sp => new OptionalAuthService(
+    signingKey: OptionalAuthService.LoadOrCreateSigningKey(Path.Combine(dataDir, ".session.key"))));
+builder.Services.AddSingleton(sp => new NetworkAccessGuard());
+builder.Services.AddSingleton(sp => new LoginAttemptThrottle());
 builder.Services.AddSingleton(sp => new SqliteBackupService(
     dataDir,
     sp.GetRequiredService<IDataStoreProvider>().PluginId,
@@ -126,6 +146,8 @@ var jobCoordinator = app.Services.GetRequiredService<BackgroundJobCoordinator>()
 var multiNotifier = app.Services.GetRequiredService<ConfiguredMultiChannelNotifier>();
 var ingestTracker = app.Services.GetRequiredService<RealtimeIngestTracker>();
 var authService = app.Services.GetRequiredService<OptionalAuthService>();
+var networkGuard = app.Services.GetRequiredService<NetworkAccessGuard>();
+var loginThrottle = app.Services.GetRequiredService<LoginAttemptThrottle>();
 var backupService = app.Services.GetRequiredService<SqliteBackupService>();
 
 // ============================================================================
@@ -164,14 +186,55 @@ app.UseStaticFiles();
 app.UseRouting();
 app.UseCors();
 
-// Optional zero-friction authentication middleware (disabled by default unless TIMENOTCH_ADMIN_PASSWORD or TIMENOTCH_API_KEY is set)
+if (!authService.AuthRequired)
+{
+    app.Logger.LogWarning(networkGuard.AllowPublicUnauthenticated
+        ? "TimeNotch authentication is DISABLED and {Env}=true: the API is reachable from ANY network without credentials. Set TIMENOTCH_ADMIN_PASSWORD or TIMENOTCH_API_KEY."
+        : "TimeNotch authentication is disabled: the API only accepts loopback/private-network clients ({Env} not set). Set TIMENOTCH_ADMIN_PASSWORD or TIMENOTCH_API_KEY before exposing it.",
+        NetworkAccessGuard.AllowPublicEnvVar);
+}
+
+// Secure-by-default network guard: without configured auth, public-network clients are rejected.
+// Only inbound webhook deliveries (POST /api/v1/webhooks/{source}) use the webhook secret; management reads such
+// as GET /api/v1/webhooks/queue stay behind normal authentication.
+static bool IsInboundWebhook(HttpRequest request)
+    => HttpMethods.IsPost(request.Method) &&
+       (request.Path.Value ?? "").StartsWith("/api/v1/webhooks/", StringComparison.OrdinalIgnoreCase);
+app.Use(async (context, next) =>
+{
+    var path = context.Request.Path.Value ?? "";
+    if (!path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) || networkGuard.AllowPublicUnauthenticated)
+    {
+        await next();
+        return;
+    }
+
+    var isWebhook = IsInboundWebhook(context.Request);
+    var unprotected = isWebhook ? !authService.WebhookSecretEnabled : !authService.AuthRequired;
+    if (unprotected && !NetworkAccessGuard.IsPrivateNetworkRequest(context))
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await context.Response.WriteAsJsonAsync(new
+        {
+            error = isWebhook
+                ? "未配置 TIMENOTCH_WEBHOOK_SECRET 时仅接受内网来源的 Webhook。请配置 Webhook 密钥后再从公网调用。"
+                : "TimeNotch 未启用鉴权，仅允许内网访问。请设置 TIMENOTCH_ADMIN_PASSWORD 或 TIMENOTCH_API_KEY 后再从公网访问。",
+            networkRestricted = true
+        });
+        return;
+    }
+
+    await next();
+});
+
+// Authentication middleware (enforced when TIMENOTCH_ADMIN_PASSWORD or TIMENOTCH_API_KEY is set)
 app.Use(async (context, next) =>
 {
     var path = context.Request.Path.Value ?? "";
     if (!authService.AuthRequired ||
         !path.StartsWith("/api/v1/", StringComparison.OrdinalIgnoreCase) ||
         path.StartsWith("/api/v1/auth/", StringComparison.OrdinalIgnoreCase) ||
-        path.StartsWith("/api/v1/webhooks/", StringComparison.OrdinalIgnoreCase))
+        IsInboundWebhook(context.Request))
     {
         await next();
         return;
@@ -210,21 +273,34 @@ api.MapGet("/auth/status", (HttpRequest request) => Results.Ok(new
     authenticated = authService.IsRequestAuthenticated(request),
     passwordLoginEnabled = authService.PasswordLoginEnabled,
     apiKeyEnabled = authService.ApiKeyEnabled,
-    webhookSecretEnabled = authService.WebhookSecretEnabled
+    webhookSecretEnabled = authService.WebhookSecretEnabled,
+    networkRestricted = !authService.AuthRequired && !networkGuard.AllowPublicUnauthenticated,
+    publicUnauthenticatedAllowed = !authService.AuthRequired && networkGuard.AllowPublicUnauthenticated
 }));
 
-api.MapPost("/auth/login", (AuthLoginDto dto, HttpResponse response) =>
+api.MapPost("/auth/login", (AuthLoginDto dto, HttpContext httpContext, HttpResponse response) =>
 {
     if (!authService.AuthRequired)
     {
         return Results.Ok(new { authenticated = true, authRequired = false });
     }
 
+    var clientKey = LoginAttemptThrottle.ClientKey(httpContext);
+    if (loginThrottle.IsLockedOut(clientKey, out var retryAfter))
+    {
+        response.Headers.RetryAfter = Math.Ceiling(retryAfter.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return Results.Json(
+            new { error = $"登录失败次数过多，请在 {Math.Max(1, (int)Math.Ceiling(retryAfter.TotalMinutes))} 分钟后重试。" },
+            statusCode: StatusCodes.Status429TooManyRequests);
+    }
+
     if (!authService.PasswordLoginEnabled || !authService.VerifyAdminPassword(dto.Password))
     {
+        loginThrottle.RecordFailure(clientKey);
         return Results.Json(new { error = "管理员密码不正确。" }, statusCode: StatusCodes.Status401Unauthorized);
     }
 
+    loginThrottle.Reset(clientKey);
     var token = authService.IssueSessionToken();
     response.Cookies.Append(OptionalAuthService.SessionCookieName, token, new CookieOptions
     {
@@ -307,7 +383,7 @@ api.MapGet("/system/overview", async (CancellationToken ct) =>
 
     return Results.Ok(new
     {
-        version = "1.1.4",
+        version = "1.2.0",
         license = "GNU AGPL-3.0",
         ffmpegAvailable = ffmpegReady,
         dataStorePlugin = dataStore.DisplayName,

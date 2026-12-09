@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2025-2026 InoriHimea, rlauuzo, AbandonedCart (EdlFileWriter & MediaSegmentsApi interoperability)
 
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -260,6 +261,25 @@ public sealed class SiloSegmentConnector(
     ISecretProtector secretProtector,
     Func<HttpClient> httpClientFactory) : ISegmentConnector
 {
+    private static readonly TimeSpan CatalogCacheTtl = TimeSpan.FromMinutes(2);
+    private readonly ConcurrentDictionary<string, (DateTimeOffset LoadedAtUtc, List<SiloCatalogEntry> Items)> _catalogCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (DateTimeOffset LoadedAtUtc, List<SiloItemFileEntry> Files)> _itemFilesCache = new(StringComparer.Ordinal);
+
+    private sealed record SiloVersionEntry(string FileId, string? FilePath);
+    private sealed record SiloCatalogEntry(
+        string ContentId,
+        string? SeriesId,
+        string? Type,
+        string? Title,
+        string? SeriesTitle,
+        string? TmdbId,
+        string? TvdbId,
+        string? ImdbId,
+        int? SeasonNumber,
+        int? EpisodeNumber,
+        List<SiloVersionEntry> Versions);
+    private sealed record SiloItemFileEntry(string FileId, string? FilePath, int? SeasonNumber, int? EpisodeNumber);
+
     public string PluginId => "connector.silo";
     public string DisplayName => "Silo Media Server";
 
@@ -294,20 +314,375 @@ public sealed class SiloSegmentConnector(
         var targetPath = mount is not null
             ? pathRemapper.MapHubToTarget(file.CanonicalPath, mount, config.ConnectorId)
             : file.CanonicalPath;
+        var normTargetPath = NormalizePath(targetPath);
+        var fileName = Path.GetFileName(normTargetPath);
 
+        // 1. Official Silo v2 Admin Catalog (/api/v2/admin/catalog/items?include_file_paths=true + /api/v2/admin/items/{id}/files)
+        var catalog = await GetOrLoadCatalogAsync(client, config, ct);
+        if (catalog.Count > 0)
+        {
+            // 1a. Direct version file_path match
+            foreach (var item in catalog)
+            {
+                foreach (var v in item.Versions)
+                {
+                    if (!string.IsNullOrWhiteSpace(v.FilePath) &&
+                        PathsMatch(v.FilePath, normTargetPath, file.RelativePath))
+                    {
+                        return new TargetMediaBinding(item.ContentId, v.FileId, "silo_admin_catalog_path");
+                    }
+                }
+            }
+
+            // 1b. Direct episode item match by external ID (tmdb/tvdb/imdb) + S/E
+            var matchedContainers = FindMatchingCatalogItems(catalog, series, file);
+            foreach (var candidate in matchedContainers)
+            {
+                if (candidate.Versions.Count > 0 &&
+                    ((file.MediaKind == MediaKind.Movie && string.Equals(candidate.Type, "movie", StringComparison.OrdinalIgnoreCase)) ||
+                     (candidate.SeasonNumber == file.SeasonNumber && candidate.EpisodeNumber == file.EpisodeNumber)))
+                {
+                    var picked = PickVersionByPath(candidate.Versions, normTargetPath, fileName);
+                    if (picked is not null)
+                    {
+                        return new TargetMediaBinding(candidate.ContentId, picked.FileId, "silo_admin_catalog_episode");
+                    }
+                }
+            }
+
+            // 1c. Series/movie container match -> query /api/v2/admin/items/{content_id}/files
+            var containerIds = matchedContainers
+                .SelectMany(c => new[] { c.ContentId, c.SeriesId })
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.Ordinal)
+                .Take(4);
+
+            foreach (var containerId in containerIds)
+            {
+                var files = await GetOrLoadItemFilesAsync(client, config, containerId!, ct);
+                var matchedFile = MatchSiloItemFile(files, file, normTargetPath, fileName);
+                if (matchedFile is not null)
+                {
+                    return new TargetMediaBinding(containerId!, matchedFile.FileId, "silo_admin_item_files");
+                }
+            }
+
+            // 1d. Last-resort unique filename match across catalog versions
+            if (!string.IsNullOrWhiteSpace(fileName))
+            {
+                var byName = catalog
+                    .SelectMany(c => c.Versions.Select(v => (c.ContentId, Version: v)))
+                    .Where(x => !string.IsNullOrWhiteSpace(x.Version.FilePath) &&
+                                string.Equals(Path.GetFileName(NormalizePath(x.Version.FilePath!)), fileName, StringComparison.OrdinalIgnoreCase))
+                    .Take(2)
+                    .ToList();
+                if (byName.Count == 1)
+                {
+                    return new TargetMediaBinding(byName[0].ContentId, byName[0].Version.FileId, "silo_admin_catalog_filename");
+                }
+            }
+        }
+
+        // 2. Fallback for legacy/mock Silo servers exposing /api/v2/search
         var q = Uri.EscapeDataString(series?.Title ?? file.Title);
         var searchResp = await client.GetAsync($"/api/v2/search?q={q}", ct);
-        if (!searchResp.IsSuccessStatusCode)
+        if (searchResp.IsSuccessStatusCode)
+        {
+            using var doc = JsonDocument.Parse(await searchResp.Content.ReadAsStringAsync(ct));
+            if (TryExtractSiloFileId(doc.RootElement, targetPath, file.SeasonNumber, file.EpisodeNumber, out var fileId))
+            {
+                return new TargetMediaBinding(fileId!, fileId, "silo_catalog");
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<List<SiloCatalogEntry>> GetOrLoadCatalogAsync(HttpClient client, ConnectorInstanceConfig config, CancellationToken ct)
+    {
+        var cacheKey = $"{config.ConnectorId}|{config.BaseUrl}";
+        if (_catalogCache.TryGetValue(cacheKey, out var cached) &&
+            DateTimeOffset.UtcNow - cached.LoadedAtUtc < CatalogCacheTtl)
+        {
+            return cached.Items;
+        }
+
+        var items = new List<SiloCatalogEntry>();
+        string? cursor = null;
+
+        for (var page = 0; page < 25; page++)
+        {
+            var url = "/api/v2/admin/catalog/items?limit=200&include_file_paths=true" +
+                      (string.IsNullOrWhiteSpace(cursor) ? "" : $"&cursor={Uri.EscapeDataString(cursor)}");
+            using var resp = await client.GetAsync(url, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                break;
+            }
+
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+            if (doc.RootElement.TryGetProperty("items", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in arr.EnumerateArray())
+                {
+                    var contentId = ReadJsonString(el, "content_id") ?? ReadJsonString(el, "id");
+                    if (string.IsNullOrWhiteSpace(contentId))
+                    {
+                        continue;
+                    }
+
+                    var versions = new List<SiloVersionEntry>();
+                    if (el.TryGetProperty("versions", out var vArr) && vArr.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var vEl in vArr.EnumerateArray())
+                        {
+                            var fid = ReadJsonString(vEl, "file_id") ?? ReadJsonString(vEl, "id");
+                            if (!string.IsNullOrWhiteSpace(fid))
+                            {
+                                versions.Add(new SiloVersionEntry(fid, ReadJsonString(vEl, "file_path") ?? ReadJsonString(vEl, "path")));
+                            }
+                        }
+                    }
+
+                    items.Add(new SiloCatalogEntry(
+                        ContentId: contentId,
+                        SeriesId: ReadJsonString(el, "series_id"),
+                        Type: ReadJsonString(el, "type"),
+                        Title: ReadJsonString(el, "title"),
+                        SeriesTitle: ReadJsonString(el, "series_title"),
+                        TmdbId: ReadJsonString(el, "tmdb_id"),
+                        TvdbId: ReadJsonString(el, "tvdb_id"),
+                        ImdbId: ReadJsonString(el, "imdb_id"),
+                        SeasonNumber: ReadJsonInt(el, "season_number"),
+                        EpisodeNumber: ReadJsonInt(el, "episode_number"),
+                        Versions: versions));
+                }
+            }
+
+            var hasMore = doc.RootElement.TryGetProperty("page", out var pageEl) &&
+                          pageEl.ValueKind == JsonValueKind.Object &&
+                          pageEl.TryGetProperty("has_more", out var hm) &&
+                          hm.ValueKind == JsonValueKind.True;
+            cursor = hasMore ? ReadJsonString(pageEl, "next_cursor") : null;
+            if (!hasMore || string.IsNullOrWhiteSpace(cursor))
+            {
+                break;
+            }
+        }
+
+        if (items.Count > 0)
+        {
+            _catalogCache[cacheKey] = (DateTimeOffset.UtcNow, items);
+        }
+
+        return items;
+    }
+
+    private async Task<List<SiloItemFileEntry>> GetOrLoadItemFilesAsync(
+        HttpClient client,
+        ConnectorInstanceConfig config,
+        string contentId,
+        CancellationToken ct)
+    {
+        var cacheKey = $"{config.ConnectorId}|{contentId}";
+        if (_itemFilesCache.TryGetValue(cacheKey, out var cached) &&
+            DateTimeOffset.UtcNow - cached.LoadedAtUtc < CatalogCacheTtl)
+        {
+            return cached.Files;
+        }
+
+        var files = new List<SiloItemFileEntry>();
+        string? cursor = null;
+
+        for (var page = 0; page < 15; page++)
+        {
+            var url = $"/api/v2/admin/items/{Uri.EscapeDataString(contentId)}/files?limit=200" +
+                      (string.IsNullOrWhiteSpace(cursor) ? "" : $"&cursor={Uri.EscapeDataString(cursor)}");
+            using var resp = await client.GetAsync(url, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                break;
+            }
+
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+            if (doc.RootElement.TryGetProperty("items", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in arr.EnumerateArray())
+                {
+                    var fid = ReadJsonString(el, "id") ?? ReadJsonString(el, "file_id");
+                    if (string.IsNullOrWhiteSpace(fid))
+                    {
+                        continue;
+                    }
+
+                    files.Add(new SiloItemFileEntry(
+                        FileId: fid,
+                        FilePath: ReadJsonString(el, "file_path") ?? ReadJsonString(el, "path"),
+                        SeasonNumber: ReadJsonInt(el, "season_number"),
+                        EpisodeNumber: ReadJsonInt(el, "episode_number")));
+                }
+            }
+
+            var hasMore = doc.RootElement.TryGetProperty("page", out var pageEl) &&
+                          pageEl.ValueKind == JsonValueKind.Object &&
+                          pageEl.TryGetProperty("has_more", out var hm) &&
+                          hm.ValueKind == JsonValueKind.True;
+            cursor = hasMore ? ReadJsonString(pageEl, "next_cursor") : null;
+            if (!hasMore || string.IsNullOrWhiteSpace(cursor))
+            {
+                break;
+            }
+        }
+
+        _itemFilesCache[cacheKey] = (DateTimeOffset.UtcNow, files);
+        return files;
+    }
+
+    private static List<SiloCatalogEntry> FindMatchingCatalogItems(
+        List<SiloCatalogEntry> catalog,
+        MediaSeries? series,
+        MediaFileItem file)
+    {
+        var tmdb = series?.ProviderIds.TmdbId?.Trim();
+        var tvdb = series?.ProviderIds.TvdbId?.Trim();
+        var imdb = series?.ProviderIds.ImdbId?.Trim();
+
+        var byId = catalog.Where(c =>
+            (!string.IsNullOrWhiteSpace(tmdb) && string.Equals(c.TmdbId, tmdb, StringComparison.OrdinalIgnoreCase)) ||
+            (!string.IsNullOrWhiteSpace(tvdb) && string.Equals(c.TvdbId, tvdb, StringComparison.OrdinalIgnoreCase)) ||
+            (!string.IsNullOrWhiteSpace(imdb) && string.Equals(c.ImdbId, imdb, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+        if (byId.Count > 0)
+        {
+            return byId;
+        }
+
+        var wantedTitles = new[] { series?.Title, series?.OriginalTitle, series?.EnglishTitle, file.SeriesTitle, file.Title }
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Select(NormalizeTitleKey)
+            .Where(t => t.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (wantedTitles.Count == 0)
+        {
+            return [];
+        }
+
+        return catalog.Where(c =>
+            (!string.IsNullOrWhiteSpace(c.Title) && wantedTitles.Contains(NormalizeTitleKey(c.Title))) ||
+            (!string.IsNullOrWhiteSpace(c.SeriesTitle) && wantedTitles.Contains(NormalizeTitleKey(c.SeriesTitle))))
+            .ToList();
+    }
+
+    private static SiloVersionEntry? PickVersionByPath(List<SiloVersionEntry> versions, string normTargetPath, string fileName)
+    {
+        return versions.FirstOrDefault(v =>
+                   !string.IsNullOrWhiteSpace(v.FilePath) &&
+                   string.Equals(NormalizePath(v.FilePath!), normTargetPath, StringComparison.OrdinalIgnoreCase))
+               ?? versions.FirstOrDefault(v =>
+                   !string.IsNullOrWhiteSpace(v.FilePath) &&
+                   !string.IsNullOrWhiteSpace(fileName) &&
+                   string.Equals(Path.GetFileName(NormalizePath(v.FilePath!)), fileName, StringComparison.OrdinalIgnoreCase))
+               ?? versions.FirstOrDefault();
+    }
+
+    private static SiloItemFileEntry? MatchSiloItemFile(
+        List<SiloItemFileEntry> files,
+        MediaFileItem file,
+        string normTargetPath,
+        string fileName)
+    {
+        if (files.Count == 0)
         {
             return null;
         }
 
-        using var doc = JsonDocument.Parse(await searchResp.Content.ReadAsStringAsync(ct));
-        if (TryExtractSiloFileId(doc.RootElement, targetPath, file.SeasonNumber, file.EpisodeNumber, out var fileId))
+        // Exact mapped path or relative suffix match
+        var byPath = files.FirstOrDefault(f =>
+            !string.IsNullOrWhiteSpace(f.FilePath) && PathsMatch(f.FilePath!, normTargetPath, file.RelativePath));
+        if (byPath is not null)
         {
-            return new TargetMediaBinding(fileId!, fileId, "silo_catalog");
+            return byPath;
         }
 
+        // Exact filename match within the matched series
+        if (!string.IsNullOrWhiteSpace(fileName))
+        {
+            var byName = files.FirstOrDefault(f =>
+                !string.IsNullOrWhiteSpace(f.FilePath) &&
+                string.Equals(Path.GetFileName(NormalizePath(f.FilePath!)), fileName, StringComparison.OrdinalIgnoreCase));
+            if (byName is not null)
+            {
+                return byName;
+            }
+        }
+
+        // Season + episode match (or single file for movie)
+        if (file.MediaKind == MediaKind.Movie)
+        {
+            return files.FirstOrDefault();
+        }
+
+        return files.FirstOrDefault(f =>
+            f.SeasonNumber == file.SeasonNumber && f.EpisodeNumber == file.EpisodeNumber);
+    }
+
+    private static bool PathsMatch(string remotePath, string normTargetPath, string relativePath)
+    {
+        var normRemote = NormalizePath(remotePath);
+        if (string.Equals(normRemote, normTargetPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(relativePath))
+        {
+            var normRel = "/" + relativePath.Replace('\\', '/').TrimStart('/');
+            if (normRemote.EndsWith(normRel, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string NormalizePath(string p) => p.Replace('\\', '/').TrimEnd('/');
+
+    private static string NormalizeTitleKey(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        var sb = new StringBuilder(raw.Length);
+        foreach (var ch in raw)
+        {
+            if (char.IsLetterOrDigit(ch)) sb.Append(char.ToLowerInvariant(ch));
+        }
+        return sb.ToString();
+    }
+
+    private static string? ReadJsonString(JsonElement el, string prop)
+    {
+        if (!el.TryGetProperty(prop, out var v) || v.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            return null;
+        }
+        return v.ValueKind == JsonValueKind.String ? v.GetString() : v.ToString();
+    }
+
+    private static int? ReadJsonInt(JsonElement el, string prop)
+    {
+        if (!el.TryGetProperty(prop, out var v))
+        {
+            return null;
+        }
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n))
+        {
+            return n;
+        }
+        if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString(), out var parsed))
+        {
+            return parsed;
+        }
         return null;
     }
 
@@ -490,6 +865,20 @@ public sealed class TofaSegmentConnector(
 {
     public const long TofaTicksPerSecond = 10_000_000L;
 
+    private static readonly TimeSpan FilesCacheTtl = TimeSpan.FromMinutes(2);
+    private readonly ConcurrentDictionary<string, (DateTimeOffset LoadedAtUtc, List<TofaFileIndexEntry> Items)> _filesCache = new(StringComparer.Ordinal);
+
+    private sealed record TofaFileIndexEntry(
+        string MediaId,
+        string MediaFileId,
+        string? MediaType,
+        string? Title,
+        string? TmdbId,
+        string? TvdbId,
+        string? ImdbId,
+        int? SeasonNumber,
+        int? EpisodeNumber);
+
     public string PluginId => "connector.tofa";
     public string DisplayName => "Tofa Media Server";
 
@@ -523,50 +912,255 @@ public sealed class TofaSegmentConnector(
         }
 
         using var client = CreateClient(config);
-        var q = Uri.EscapeDataString(series?.Title ?? file.Title);
-        var searchResp = await client.GetAsync($"/api/v1/search?q={q}", ct);
-        if (!searchResp.IsSuccessStatusCode)
+        var targetPath = mount is not null
+            ? pathRemapper.MapHubToTarget(file.CanonicalPath, mount, config.ConnectorId)
+            : file.CanonicalPath;
+        var normTargetPath = targetPath.Replace('\\', '/').TrimEnd('/');
+        var fileName = Path.GetFileName(normTargetPath);
+
+        // 1. Primary: Exact TMDB ID lookup (/api/v1/media/by-tmdb/{tmdb_id})
+        var tmdbId = series?.ProviderIds.TmdbId?.Trim();
+        if (!string.IsNullOrWhiteSpace(tmdbId))
         {
-            return null;
+            var qs = new List<string>();
+            if (file.MediaKind == MediaKind.Movie)
+            {
+                qs.Add("media_type=movie");
+            }
+            else
+            {
+                if (file.SeasonNumber.HasValue) qs.Add($"season={file.SeasonNumber.Value}");
+                if (file.EpisodeNumber.HasValue) qs.Add($"episode={file.EpisodeNumber.Value}");
+            }
+
+            var url = $"/api/v1/media/by-tmdb/{Uri.EscapeDataString(tmdbId)}" +
+                      (qs.Count > 0 ? $"?{string.Join('&', qs)}" : "");
+            using var tmdbResp = await client.GetAsync(url, ct);
+            if (tmdbResp.IsSuccessStatusCode)
+            {
+                using var doc = JsonDocument.Parse(await tmdbResp.Content.ReadAsStringAsync(ct));
+                var mediaId = ReadJsonString(doc.RootElement, "media_id");
+                if (!string.IsNullOrWhiteSpace(mediaId) &&
+                    doc.RootElement.TryGetProperty("files", out var filesArr) &&
+                    filesArr.ValueKind == JsonValueKind.Array)
+                {
+                    var mfIds = filesArr.EnumerateArray()
+                        .Select(f => ReadJsonString(f, "media_file_id"))
+                        .Where(id => !string.IsNullOrWhiteSpace(id))
+                        .Cast<string>()
+                        .ToList();
+
+                    if (mfIds.Count == 1)
+                    {
+                        return new TargetMediaBinding(mediaId, mfIds[0], "tofa_by_tmdb");
+                    }
+
+                    if (mfIds.Count > 1)
+                    {
+                        // Multi-version episode: disambiguate via segments-overview file_path
+                        var disambiguated = await ResolveFromSegmentsOverviewAsync(client, mediaId, file, normTargetPath, fileName, ct);
+                        return disambiguated ?? new TargetMediaBinding(mediaId, mfIds[0], "tofa_by_tmdb");
+                    }
+                }
+            }
         }
 
-        using var searchDoc = JsonDocument.Parse(await searchResp.Content.ReadAsStringAsync(ct));
-        var mediaIds = ExtractCandidateIds(searchDoc.RootElement);
-
-        foreach (var mediaId in mediaIds.Take(5))
+        // 2. Secondary: Cached /api/v1/media/files index (supports tvdb/imdb/tmdb/title without search language mismatch)
+        var indexedFiles = await GetOrLoadMediaFilesIndexAsync(client, config, ct);
+        if (indexedFiles.Count > 0)
         {
-            var ovResp = await client.GetAsync($"/api/v1/media/{Uri.EscapeDataString(mediaId)}/quickview/segments-overview", ct);
-            if (!ovResp.IsSuccessStatusCode)
+            var tvdbId = series?.ProviderIds.TvdbId?.Trim();
+            var imdbId = series?.ProviderIds.ImdbId?.Trim();
+
+            var byExtId = indexedFiles.Where(item =>
+                ((!string.IsNullOrWhiteSpace(tmdbId) && string.Equals(item.TmdbId, tmdbId, StringComparison.OrdinalIgnoreCase)) ||
+                 (!string.IsNullOrWhiteSpace(tvdbId) && string.Equals(item.TvdbId, tvdbId, StringComparison.OrdinalIgnoreCase)) ||
+                 (!string.IsNullOrWhiteSpace(imdbId) && string.Equals(item.ImdbId, imdbId, StringComparison.OrdinalIgnoreCase))) &&
+                ((file.MediaKind == MediaKind.Movie && string.Equals(item.MediaType, "movie", StringComparison.OrdinalIgnoreCase)) ||
+                 (item.SeasonNumber == file.SeasonNumber && item.EpisodeNumber == file.EpisodeNumber)))
+                .ToList();
+
+            if (byExtId.Count == 1)
             {
-                continue;
+                return new TargetMediaBinding(byExtId[0].MediaId, byExtId[0].MediaFileId, "tofa_media_files_id");
+            }
+            if (byExtId.Count > 1)
+            {
+                var disambiguated = await ResolveFromSegmentsOverviewAsync(client, byExtId[0].MediaId, file, normTargetPath, fileName, ct);
+                return disambiguated ?? new TargetMediaBinding(byExtId[0].MediaId, byExtId[0].MediaFileId, "tofa_media_files_id");
             }
 
-            using var ovDoc = JsonDocument.Parse(await ovResp.Content.ReadAsStringAsync(ct));
-            if (!ovDoc.RootElement.TryGetProperty("files", out var filesArr) || filesArr.ValueKind != JsonValueKind.Array)
-            {
-                continue;
-            }
+            var wantedTitles = new[] { series?.Title, series?.OriginalTitle, series?.EnglishTitle, file.SeriesTitle, file.Title }
+                .Where(t => !string.IsNullOrWhiteSpace(t))
+                .Select(NormalizeTitleKey)
+                .Where(t => t.Length > 0)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var fEl in filesArr.EnumerateArray())
+            if (wantedTitles.Count > 0)
             {
-                var mfId = fEl.TryGetProperty("media_file_id", out var mProp) ? mProp.ToString() : null;
-                if (string.IsNullOrWhiteSpace(mfId))
+                var byTitle = indexedFiles.Where(item =>
+                    !string.IsNullOrWhiteSpace(item.Title) &&
+                    wantedTitles.Contains(NormalizeTitleKey(item.Title)) &&
+                    ((file.MediaKind == MediaKind.Movie && string.Equals(item.MediaType, "movie", StringComparison.OrdinalIgnoreCase)) ||
+                     (item.SeasonNumber == file.SeasonNumber && item.EpisodeNumber == file.EpisodeNumber)))
+                    .ToList();
+
+                if (byTitle.Count > 0)
                 {
-                    continue;
+                    return new TargetMediaBinding(byTitle[0].MediaId, byTitle[0].MediaFileId, "tofa_media_files_title");
                 }
+            }
+        }
 
-                int? sn = fEl.TryGetProperty("season_number", out var sProp) && sProp.ValueKind == JsonValueKind.Number ? sProp.GetInt32() : null;
-                int? en = fEl.TryGetProperty("episode_number", out var eProp) && eProp.ValueKind == JsonValueKind.Number ? eProp.GetInt32() : null;
+        // 3. Tertiary: /api/v1/search + segments-overview fallback
+        var queries = new[] { series?.OriginalTitle, series?.Title, file.Title }
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(2);
 
-                if ((file.MediaKind == MediaKind.Movie && sn is null) ||
-                    (sn == file.SeasonNumber && en == file.EpisodeNumber))
+        foreach (var rawQuery in queries)
+        {
+            var q = Uri.EscapeDataString(rawQuery!);
+            using var searchResp = await client.GetAsync($"/api/v1/search?q={q}", ct);
+            if (!searchResp.IsSuccessStatusCode)
+            {
+                continue;
+            }
+
+            using var searchDoc = JsonDocument.Parse(await searchResp.Content.ReadAsStringAsync(ct));
+            var mediaIds = ExtractCandidateIds(searchDoc.RootElement);
+
+            foreach (var mediaId in mediaIds.Take(5))
+            {
+                var binding = await ResolveFromSegmentsOverviewAsync(client, mediaId, file, normTargetPath, fileName, ct);
+                if (binding is not null)
                 {
-                    return new TargetMediaBinding(mediaId, mfId, "segments_overview");
+                    return binding;
                 }
             }
         }
 
         return null;
+    }
+
+    private async Task<List<TofaFileIndexEntry>> GetOrLoadMediaFilesIndexAsync(
+        HttpClient client,
+        ConnectorInstanceConfig config,
+        CancellationToken ct)
+    {
+        var cacheKey = $"{config.ConnectorId}|{config.BaseUrl}";
+        if (_filesCache.TryGetValue(cacheKey, out var cached) &&
+            DateTimeOffset.UtcNow - cached.LoadedAtUtc < FilesCacheTtl)
+        {
+            return cached.Items;
+        }
+
+        var list = new List<TofaFileIndexEntry>();
+        string? after = null;
+
+        for (var page = 0; page < 20; page++)
+        {
+            var url = "/api/v1/media/files?limit=500" +
+                      (string.IsNullOrWhiteSpace(after) ? "" : $"&after={Uri.EscapeDataString(after)}");
+            using var resp = await client.GetAsync(url, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                break;
+            }
+
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+            if (doc.RootElement.TryGetProperty("items", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in arr.EnumerateArray())
+                {
+                    var mediaId = ReadJsonString(el, "media_id");
+                    var mfId = ReadJsonString(el, "media_file_id");
+                    if (string.IsNullOrWhiteSpace(mediaId) || string.IsNullOrWhiteSpace(mfId))
+                    {
+                        continue;
+                    }
+
+                    list.Add(new TofaFileIndexEntry(
+                        MediaId: mediaId,
+                        MediaFileId: mfId,
+                        MediaType: ReadJsonString(el, "media_type"),
+                        Title: ReadJsonString(el, "title"),
+                        TmdbId: ReadJsonString(el, "tmdb_id"),
+                        TvdbId: ReadJsonString(el, "tvdb_id"),
+                        ImdbId: ReadJsonString(el, "imdb_id"),
+                        SeasonNumber: ReadJsonInt(el, "season_number"),
+                        EpisodeNumber: ReadJsonInt(el, "episode_number")));
+                }
+            }
+
+            after = ReadJsonString(doc.RootElement, "next_after");
+            if (string.IsNullOrWhiteSpace(after))
+            {
+                break;
+            }
+        }
+
+        if (list.Count > 0)
+        {
+            _filesCache[cacheKey] = (DateTimeOffset.UtcNow, list);
+        }
+
+        return list;
+    }
+
+    private static async Task<TargetMediaBinding?> ResolveFromSegmentsOverviewAsync(
+        HttpClient client,
+        string mediaId,
+        MediaFileItem file,
+        string normTargetPath,
+        string fileName,
+        CancellationToken ct)
+    {
+        using var ovResp = await client.GetAsync($"/api/v1/media/{Uri.EscapeDataString(mediaId)}/quickview/segments-overview", ct);
+        if (!ovResp.IsSuccessStatusCode)
+        {
+            return null;
+        }
+
+        using var ovDoc = JsonDocument.Parse(await ovResp.Content.ReadAsStringAsync(ct));
+        if (!ovDoc.RootElement.TryGetProperty("files", out var filesArr) || filesArr.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        TargetMediaBinding? seFallback = null;
+        foreach (var fEl in filesArr.EnumerateArray())
+        {
+            var mfId = ReadJsonString(fEl, "media_file_id");
+            if (string.IsNullOrWhiteSpace(mfId))
+            {
+                continue;
+            }
+
+            var remotePath = ReadJsonString(fEl, "file_path");
+            if (!string.IsNullOrWhiteSpace(remotePath))
+            {
+                var normRemote = remotePath.Replace('\\', '/').TrimEnd('/');
+                if (string.Equals(normRemote, normTargetPath, StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrWhiteSpace(fileName) &&
+                     string.Equals(Path.GetFileName(normRemote), fileName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return new TargetMediaBinding(mediaId, mfId, "segments_overview_path");
+                }
+            }
+
+            var sn = ReadJsonInt(fEl, "season_number");
+            var en = ReadJsonInt(fEl, "episode_number");
+
+            if (seFallback is null &&
+                ((file.MediaKind == MediaKind.Movie && sn is null) ||
+                 (sn == file.SeasonNumber && en == file.EpisodeNumber)))
+            {
+                seFallback = new TargetMediaBinding(mediaId, mfId, "segments_overview");
+            }
+        }
+
+        return seFallback;
     }
 
     public async Task<IReadOnlyList<SegmentCandidate>> PullExistingSegmentsAsync(
@@ -575,8 +1169,22 @@ public sealed class TofaSegmentConnector(
         TargetMediaBinding binding,
         CancellationToken ct = default)
     {
+        var mediaFileId = binding.TargetFileId ?? binding.TargetItemId;
         using var client = CreateClient(config);
-        var resp = await client.GetAsync($"/api/v1/media/{Uri.EscapeDataString(binding.TargetItemId)}/quickview/segments-overview", ct);
+
+        // 1. Direct per-file segments endpoint (/api/v1/media/{media_file_id}/quickview/segments)
+        using var directResp = await client.GetAsync($"/api/v1/media/{Uri.EscapeDataString(mediaFileId)}/quickview/segments", ct);
+        if (directResp.IsSuccessStatusCode)
+        {
+            using var directDoc = JsonDocument.Parse(await directResp.Content.ReadAsStringAsync(ct));
+            if (directDoc.RootElement.TryGetProperty("items", out var itemsArr) && itemsArr.ValueKind == JsonValueKind.Array)
+            {
+                return ParseTofaSegmentsArray(itemsArr, file, mediaFileId);
+            }
+        }
+
+        // 2. Fallback: segments-overview
+        using var resp = await client.GetAsync($"/api/v1/media/{Uri.EscapeDataString(binding.TargetItemId)}/quickview/segments-overview", ct);
         if (!resp.IsSuccessStatusCode)
         {
             return [];
@@ -588,55 +1196,60 @@ public sealed class TofaSegmentConnector(
             return [];
         }
 
-        var list = new List<SegmentCandidate>();
         foreach (var fEl in filesArr.EnumerateArray())
         {
-            var mfId = fEl.TryGetProperty("media_file_id", out var mProp) ? mProp.ToString() : null;
-            if (mfId != binding.TargetFileId ||
-                !fEl.TryGetProperty("segments", out var segArr) ||
-                segArr.ValueKind != JsonValueKind.Array)
+            var mfId = ReadJsonString(fEl, "media_file_id");
+            if (mfId == mediaFileId &&
+                fEl.TryGetProperty("segments", out var segArr) &&
+                segArr.ValueKind == JsonValueKind.Array)
+            {
+                return ParseTofaSegmentsArray(segArr, file, mediaFileId);
+            }
+        }
+
+        return [];
+    }
+
+    private static List<SegmentCandidate> ParseTofaSegmentsArray(JsonElement segArr, MediaFileItem file, string mediaFileId)
+    {
+        var list = new List<SegmentCandidate>();
+        foreach (var seg in segArr.EnumerateArray())
+        {
+            var segType = seg.TryGetProperty("segment_type", out var st) ? st.GetString() : null;
+            var startTicks = seg.TryGetProperty("start_ticks", out var sEl) && sEl.TryGetInt64(out var sv) ? sv : -1;
+            var endTicks = seg.TryGetProperty("end_ticks", out var eEl) && eEl.TryGetInt64(out var ev) ? ev : -1;
+            if (startTicks < 0 || endTicks <= startTicks)
             {
                 continue;
             }
 
-            foreach (var seg in segArr.EnumerateArray())
+            var kind = segType switch
             {
-                var segType = seg.TryGetProperty("segment_type", out var st) ? st.GetString() : null;
-                var startTicks = seg.TryGetProperty("start_ticks", out var sEl) && sEl.TryGetInt64(out var sv) ? sv : -1;
-                var endTicks = seg.TryGetProperty("end_ticks", out var eEl) && eEl.TryGetInt64(out var ev) ? ev : -1;
-                if (startTicks < 0 || endTicks <= startTicks)
-                {
-                    continue;
-                }
+                "intro" => SegmentKind.Intro,
+                "outro" => SegmentKind.Credits,
+                "recap" => SegmentKind.Recap,
+                "preview" => SegmentKind.Preview,
+                "commercial" => SegmentKind.Commercial,
+                _ => (SegmentKind?)null
+            };
 
-                var kind = segType switch
+            if (kind.HasValue)
+            {
+                list.Add(new SegmentCandidate
                 {
-                    "intro" => SegmentKind.Intro,
-                    "outro" => SegmentKind.Credits,
-                    "recap" => SegmentKind.Recap,
-                    "preview" => SegmentKind.Preview,
-                    "commercial" => SegmentKind.Commercial,
-                    _ => (SegmentKind?)null
-                };
-
-                if (kind.HasValue)
-                {
-                    list.Add(new SegmentCandidate
+                    MediaFileId = file.MediaFileId,
+                    Kind = kind.Value,
+                    StartSeconds = startTicks / (double)TofaTicksPerSecond,
+                    EndSeconds = endTicks / (double)TofaTicksPerSecond,
+                    DurationMs = file.DurationMs,
+                    Provenance = new SegmentProvenance
                     {
-                        MediaFileId = file.MediaFileId,
-                        Kind = kind.Value,
-                        StartSeconds = startTicks / (double)TofaTicksPerSecond,
-                        EndSeconds = endTicks / (double)TofaTicksPerSecond,
-                        DurationMs = file.DurationMs,
-                        Provenance = new SegmentProvenance
-                        {
-                            OriginKind = SegmentOriginKind.ExternalSeed,
-                            ProviderId = "seed.player_import",
-                            Confidence = 0.85,
-                            UpstreamReference = $"tofa:file:{mfId}:{segType}"
-                        }
-                    });
-                }
+                        OriginKind = SegmentOriginKind.ExternalSeed,
+                        ProviderId = "seed.player_import",
+                        Confidence = 0.85,
+                        UpstreamReference = $"tofa:file:{mediaFileId}:{segType}"
+                    }
+                });
             }
         }
 
@@ -654,27 +1267,31 @@ public sealed class TofaSegmentConnector(
         var mediaFileId = binding.TargetFileId ?? binding.TargetItemId;
         using var client = CreateClient(config);
 
-        // Fetch existing segment IDs from segments-overview if TargetItemId != TargetFileId
+        // Fetch existing segment IDs via direct endpoint first, falling back to segments-overview
         var existingByType = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var ovResp = await client.GetAsync($"/api/v1/media/{Uri.EscapeDataString(binding.TargetItemId)}/quickview/segments-overview", ct);
-        if (ovResp.IsSuccessStatusCode)
+        using var directResp = await client.GetAsync($"/api/v1/media/{Uri.EscapeDataString(mediaFileId)}/quickview/segments", ct);
+        if (directResp.IsSuccessStatusCode)
         {
-            using var ovDoc = JsonDocument.Parse(await ovResp.Content.ReadAsStringAsync(ct));
-            if (ovDoc.RootElement.TryGetProperty("files", out var filesArr) && filesArr.ValueKind == JsonValueKind.Array)
+            using var directDoc = JsonDocument.Parse(await directResp.Content.ReadAsStringAsync(ct));
+            if (directDoc.RootElement.TryGetProperty("items", out var itemsArr) && itemsArr.ValueKind == JsonValueKind.Array)
             {
-                foreach (var fEl in filesArr.EnumerateArray())
+                CollectExistingSegmentIds(itemsArr, existingByType);
+            }
+        }
+        else
+        {
+            using var ovResp = await client.GetAsync($"/api/v1/media/{Uri.EscapeDataString(binding.TargetItemId)}/quickview/segments-overview", ct);
+            if (ovResp.IsSuccessStatusCode)
+            {
+                using var ovDoc = JsonDocument.Parse(await ovResp.Content.ReadAsStringAsync(ct));
+                if (ovDoc.RootElement.TryGetProperty("files", out var filesArr) && filesArr.ValueKind == JsonValueKind.Array)
                 {
-                    if ((fEl.TryGetProperty("media_file_id", out var mProp) ? mProp.ToString() : null) == mediaFileId &&
-                        fEl.TryGetProperty("segments", out var segs) && segs.ValueKind == JsonValueKind.Array)
+                    foreach (var fEl in filesArr.EnumerateArray())
                     {
-                        foreach (var s in segs.EnumerateArray())
+                        if (ReadJsonString(fEl, "media_file_id") == mediaFileId &&
+                            fEl.TryGetProperty("segments", out var segs) && segs.ValueKind == JsonValueKind.Array)
                         {
-                            var id = s.TryGetProperty("id", out var idEl) ? idEl.ToString() : null;
-                            var st = s.TryGetProperty("segment_type", out var stEl) ? stEl.GetString() : null;
-                            if (!string.IsNullOrWhiteSpace(id) && !string.IsNullOrWhiteSpace(st))
-                            {
-                                existingByType[st] = id;
-                            }
+                            CollectExistingSegmentIds(segs, existingByType);
                         }
                     }
                 }
@@ -720,6 +1337,19 @@ public sealed class TofaSegmentConnector(
         }
     }
 
+    private static void CollectExistingSegmentIds(JsonElement segs, Dictionary<string, string> existingByType)
+    {
+        foreach (var s in segs.EnumerateArray())
+        {
+            var id = ReadJsonString(s, "id");
+            var st = ReadJsonString(s, "segment_type");
+            if (!string.IsNullOrWhiteSpace(id) && !string.IsNullOrWhiteSpace(st))
+            {
+                existingByType[st] = id;
+            }
+        }
+    }
+
     private HttpClient CreateClient(ConnectorInstanceConfig config)
     {
         var client = httpClientFactory();
@@ -731,7 +1361,49 @@ public sealed class TofaSegmentConnector(
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         }
 
+        if (!string.IsNullOrWhiteSpace(config.ProfileId))
+        {
+            client.DefaultRequestHeaders.TryAddWithoutValidation("X-Profile-Id", config.ProfileId);
+        }
+
         return client;
+    }
+
+    private static string NormalizeTitleKey(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        var sb = new StringBuilder(raw.Length);
+        foreach (var ch in raw)
+        {
+            if (char.IsLetterOrDigit(ch)) sb.Append(char.ToLowerInvariant(ch));
+        }
+        return sb.ToString();
+    }
+
+    private static string? ReadJsonString(JsonElement el, string prop)
+    {
+        if (!el.TryGetProperty(prop, out var v) || v.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        {
+            return null;
+        }
+        return v.ValueKind == JsonValueKind.String ? v.GetString() : v.ToString();
+    }
+
+    private static int? ReadJsonInt(JsonElement el, string prop)
+    {
+        if (!el.TryGetProperty(prop, out var v))
+        {
+            return null;
+        }
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n))
+        {
+            return n;
+        }
+        if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString(), out var parsed))
+        {
+            return parsed;
+        }
+        return null;
     }
 
     private static List<string> ExtractCandidateIds(JsonElement el)

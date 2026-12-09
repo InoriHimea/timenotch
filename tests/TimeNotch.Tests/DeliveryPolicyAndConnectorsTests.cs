@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: Copyright (C) 2026 InoriHimea and contributors
 
+using System.Net;
+using System.Text;
 using TimeNotch.Connectors.BuiltIn;
+using TimeNotch.Contracts.Spi;
 using TimeNotch.Contracts.Models;
 using TimeNotch.Core.Delivery;
 using Xunit;
@@ -284,6 +287,158 @@ public sealed class DeliveryPolicyAndConnectorsTests
         Assert.False(DeliveryPolicyResolver.IsOverridingGlobal(legacyDefault));
         Assert.Equal(2.0, DeliveryPolicyResolver.ResolveEffectivePolicy(legacyCustom, globalPolicy).StartOffsetSeconds);
         Assert.Equal(1.0, DeliveryPolicyResolver.ResolveEffectivePolicy(legacyDefault, globalPolicy).StartOffsetSeconds);
+    }
+
+    [Fact]
+    public async Task SiloConnector_ResolvesViaAdminCatalogAndItemFiles_EvenAcrossDifferentRootPaths()
+    {
+        var handler = new StubHttpHandler(req =>
+        {
+            var path = req.RequestUri!.PathAndQuery;
+            if (path.StartsWith("/api/v2/admin/catalog/items", StringComparison.Ordinal))
+            {
+                return JsonOk("""
+                {
+                  "items": [
+                    {
+                      "content_id": "series-abc",
+                      "type": "series",
+                      "title": "Demo Anime",
+                      "tmdb_id": "90123",
+                      "versions": []
+                    }
+                  ],
+                  "page": { "has_more": false, "next_cursor": null }
+                }
+                """);
+            }
+
+            if (path.StartsWith("/api/v2/admin/items/series-abc/files", StringComparison.Ordinal))
+            {
+                return JsonOk("""
+                {
+                  "items": [
+                    {
+                      "id": "silo-file-e02",
+                      "file_path": "/volume1/different-root/Demo/S01E02.mkv",
+                      "season_number": 1,
+                      "episode_number": 2
+                    }
+                  ],
+                  "page": { "has_more": false, "next_cursor": null }
+                }
+                """);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var connector = new SiloSegmentConnector(new StubProtector(), () => new HttpClient(handler, disposeHandler: false));
+        var cfg = new ConnectorInstanceConfig
+        {
+            ConnectorId = "conn-silo-test",
+            PluginId = "connector.silo",
+            Name = "Silo",
+            BaseUrl = "http://silo.local:8090",
+            ProfileId = "profile-1"
+        };
+        var series = new MediaSeries
+        {
+            Title = "完全不同的繁體譯名",
+            RootPath = "/media/anime/Demo",
+            ProviderIds = new ExternalProviderIds { TmdbId = "90123" }
+        };
+        var file = MakeEpisode(2) with { CanonicalPath = "/media/anime/Demo/Season 1/S01E02.mkv", RelativePath = "Demo/Season 1/S01E02.mkv" };
+
+        var binding = await connector.ResolveTargetMediaAsync(cfg, series, file, null, new StubRemapper());
+        Assert.NotNull(binding);
+        Assert.Equal("series-abc", binding!.TargetItemId);
+        Assert.Equal("silo-file-e02", binding.TargetFileId);
+        Assert.Equal("silo_admin_item_files", binding.MatchedBy);
+    }
+
+    [Fact]
+    public async Task TofaConnector_SendsProfileHeader_ResolvesByTmdbAndPullsDirectSegments()
+    {
+        string? seenProfileHeader = null;
+        var handler = new StubHttpHandler(req =>
+        {
+            if (req.Headers.TryGetValues("X-Profile-Id", out var vals))
+            {
+                seenProfileHeader = vals.FirstOrDefault();
+            }
+
+            var path = req.RequestUri!.PathAndQuery;
+            if (path.StartsWith("/api/v1/media/by-tmdb/90123?season=1&episode=2", StringComparison.Ordinal))
+            {
+                return JsonOk("""
+                {
+                  "media_id": "tofa-media-1",
+                  "files": [
+                    { "media_file_id": "tofa-mf-e02" }
+                  ]
+                }
+                """);
+            }
+
+            if (path.Equals("/api/v1/media/tofa-mf-e02/quickview/segments", StringComparison.Ordinal))
+            {
+                return JsonOk("""
+                {
+                  "items": [
+                    { "id": "seg-1", "segment_type": "intro", "start_ticks": 800000000, "end_ticks": 1700000000 },
+                    { "id": "seg-2", "segment_type": "outro", "start_ticks": 13300000000, "end_ticks": 14150000000 }
+                  ]
+                }
+                """);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var connector = new TofaSegmentConnector(new StubProtector(), () => new HttpClient(handler, disposeHandler: false));
+        var cfg = new ConnectorInstanceConfig
+        {
+            ConnectorId = "conn-tofa-test",
+            PluginId = "connector.tofa",
+            Name = "Tofa",
+            BaseUrl = "http://tofa.local:33333",
+            ProfileId = "tofa-prof-42"
+        };
+        var series = new MediaSeries
+        {
+            Title = "Demo",
+            RootPath = "/media/anime/Demo",
+            ProviderIds = new ExternalProviderIds { TmdbId = "90123" }
+        };
+        var file = MakeEpisode(2);
+
+        var binding = await connector.ResolveTargetMediaAsync(cfg, series, file, null, new StubRemapper());
+        Assert.NotNull(binding);
+        Assert.Equal("tofa-media-1", binding!.TargetItemId);
+        Assert.Equal("tofa-mf-e02", binding.TargetFileId);
+        Assert.Equal("tofa_by_tmdb", binding.MatchedBy);
+        Assert.Equal("tofa-prof-42", seenProfileHeader);
+
+        var pulled = await connector.PullExistingSegmentsAsync(cfg, file, binding);
+        Assert.Equal(2, pulled.Count);
+        Assert.Contains(pulled, s => s.Kind == SegmentKind.Intro && Math.Abs(s.StartSeconds - 80.0) < 0.01);
+        Assert.Contains(pulled, s => s.Kind == SegmentKind.Credits && Math.Abs(s.EndSeconds - 1415.0) < 0.01);
+    }
+
+    private static HttpResponseMessage JsonOk(string json) =>
+        new(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+
+    private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(responder(request));
+    }
+
+    private sealed class StubProtector : ISecretProtector
+    {
+        public string Protect(string plaintext) => plaintext;
+        public string Unprotect(string ciphertext) => ciphertext;
     }
 
     private sealed class StubRemapper : Contracts.Spi.IPathRemapper

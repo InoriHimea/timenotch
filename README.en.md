@@ -2,7 +2,7 @@
 
 **Standalone media timeline sync hub** — detect, refine and govern **Intro / Credits / Recap / Preview** segments once, then deliver them to every player you run: **Jellyfin, Silo, Tofa, and Kodi / Infuse (`.edl`)**.
 
-[![Version](https://img.shields.io/badge/Version-1.2.0-10b981.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-1.2.1-10b981.svg)](./CHANGELOG.md)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-0b0d12.svg)](./LICENSE)
 [![.NET 10](https://img.shields.io/badge/.NET-10.0-06b6d4.svg)](https://dotnet.microsoft.com/)
 

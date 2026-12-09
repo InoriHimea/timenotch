@@ -2,6 +2,18 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.2.1] - 2026-12-09
+
+Real-world Silo v2 and Tofa v1 connector resolution fixes validated against live server OpenAPI specifications.
+
+### Fixed
+
+- **Silo v2 Target Resolution (`SiloSegmentConnector`)**:
+  - Replaced the non-existent `/api/v2/search` lookup with Silo's official `/api/v2/admin/catalog/items?include_file_paths=true` + `/api/v2/admin/items/{id}/files` resolution (with short-lived in-memory caching, path/relative-path matching, `tmdb_id`/`tvdb_id`/`imdb_id` + `(season, episode)` matching, and normalized title matching, retaining `/api/v2/search` fallback for mocks).
+- **Tofa v1 Profile Header, TMDB/Catalog Resolution & Direct Segments Endpoint (`TofaSegmentConnector`)**:
+  - Attached `X-Profile-Id` header when `ProfileId` is configured.
+  - Added primary exact lookup via `/api/v1/media/by-tmdb/{tmdb_id}` and cached `/api/v1/media/files` catalog index fallback (eliminating Traditional/Simplified Chinese search-title mismatches), plus direct `GET /api/v1/media/{media_file_id}/quickview/segments` reads in `PullExistingSegmentsAsync` and `PushSegmentsAsync`.
+
 ## [1.2.0] - 2026-12-09
 
 Secure-by-default authentication & network hardening (`F-022`), open-source community infrastructure (`F-023`), data-driven guardrail profiles & review queue (`F-024`), and central registry PR validation (`F-025`).

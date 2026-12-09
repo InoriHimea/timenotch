@@ -11,6 +11,18 @@
 
 ---
 
+## 界面预览
+
+| 总览控制塔（星型拓扑与血缘统计） | 剧集海报墙与待复核收件箱 |
+| :---: | :---: |
+| ![TimeNotch Overview](./docs/assets/screenshot-overview.png) | ![TimeNotch Library](./docs/assets/screenshot-library.png) |
+
+| 影院级帧精修工作台（IN/OUT 卡槽与多端投射预览） | 全局默认投递策略与多播放器连接器 |
+| :---: | :---: |
+| ![TimeNotch Cinema Workbench](./docs/assets/screenshot-workbench.png) | ![TimeNotch Connections](./docs/assets/screenshot-connections.png) |
+
+---
+
 ## 核心设计理念
 
 在多媒体服务器并存（如同时运行 Jellyfin、Silo、Tofa、Kodi/Infuse）的家庭影音架构中，正如 **CrossWatch** 统一接管「观看进度与历史状态」，**TimeNotch** 作为独立的**唯一时间轴事实源（Single Source of Truth）**统一接管所有视频的片段时间轴：
@@ -97,7 +109,7 @@ dotnet run --project src/TimeNotch.Server
 - `TIMENOTCH_CORS_ORIGINS`：可选，逗号分隔的跨域来源白名单；默认仅同源（内置控制台无需配置，开发环境自动放行 `:3000`）。
 
 ### Docker / Unraid 部署
-参见 [`deploy/docker-compose.unraid.yml`](./deploy/docker-compose.unraid.yml) 与 Unraid Docker Manager 模板 [`deploy/unraid/my-timenotch.xml`](./deploy/unraid/my-timenotch.xml)。
+参见 [`deploy/docker-compose.unraid.yml`](./deploy/docker-compose.unraid.yml)、Unraid Docker Manager 模板 [`deploy/unraid/my-timenotch.xml`](./deploy/unraid/my-timenotch.xml) 与 Unraid Community Applications 模板 [`deploy/unraid/timenotch-ca.xml`](./deploy/unraid/timenotch-ca.xml)（上架指南见 [`docs/LAUNCH_AND_CA.md`](./docs/LAUNCH_AND_CA.md)）。
 
 ---
 

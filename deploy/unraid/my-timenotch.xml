@@ -9,20 +9,21 @@
   <MyIP/>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <Support>https://github.com/InoriHimea/timenotch</Support>
+  <Support>https://github.com/InoriHimea/timenotch/discussions</Support>
   <Project>https://github.com/InoriHimea/timenotch</Project>
-  <Overview>TimeNotch is a standalone Media Timeline Sync Hub (Single Source of Truth) for Intro, Credits, Recap, and Preview segments across Jellyfin, Silo, Tofa, and Kodi/Infuse .edl, with frame-accurate NLE workbench, GitHub Pages static central registry, SQLite/PostgreSQL plugins, and Gotify/Discord/Webhook notifications.</Overview>
+  <ReadMe>https://github.com/InoriHimea/timenotch/blob/main/README.en.md</ReadMe>
+  <Overview>TimeNotch is a standalone Media Timeline Sync Hub (Single Source of Truth) for Intro, Credits, Recap, and Preview segments across Jellyfin, Silo, Tofa, and Kodi/Infuse .edl, with a frame-accurate cinema workbench, review queue, delivery reconciliation, zero-config GitHub Pages central registry, and SQLite/PostgreSQL plugins.</Overview>
   <Category>MediaApp:Video MediaServer:Video Tools:</Category>
   <WebUI>http://[IP]:[PORT:5180]/</WebUI>
-  <TemplateURL/>
-  <Icon/>
+  <TemplateURL>https://raw.githubusercontent.com/InoriHimea/timenotch/main/deploy/unraid/my-timenotch.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/InoriHimea/timenotch/main/docs/assets/icon.png</Icon>
   <ExtraParams>--log-opt max-size=20m --log-opt max-file=3</ExtraParams>
   <PostArgs/>
   <CPUset/>
   <DateInstalled/>
   <DonateText/>
   <DonateLink/>
-  <Requires>Optional: Add --runtime=nvidia to ExtraParams if using Unraid NVIDIA Driver for FFmpeg NVDEC hardware decoding.</Requires>
+  <Requires>Optional hardware transcode: add --device=/dev/dri to ExtraParams for Intel/AMD VAAPI (auto-detects non-NVIDIA render nodes on dual-GPU hosts), or --runtime=nvidia for NVIDIA NVENC/NVDEC.</Requires>
   <Config Name="WebUI &amp; API Port" Target="5180" Default="5180" Mode="tcp" Description="TimeNotch Web Console and REST API v1 listening port." Type="Port" Display="always" Required="true" Mask="false">5180</Config>
   <Config Name="Config &amp; Data Directory" Target="/config" Default="/mnt/user/appdata/timenotch" Mode="rw" Description="Persistent storage for SQLite database (timenotch.db), AES-GCM master key (.master.key), and external plugins (plugins/)." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/timenotch</Config>
   <Config Name="Media Library Root" Target="/media" Default="/mnt/user/media" Mode="ro" Description="Media library mount point. Use Read-Only (ro) if you do not write .edl sidecars; switch to Read/Write (rw) if enabling the .edl sidecar connector." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/media</Config>

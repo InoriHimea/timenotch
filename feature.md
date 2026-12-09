@@ -16,6 +16,6 @@
 
 ### 需求与边界
 
-- 前置条件已全部满足（`F-022` 安全默认值、`V-001`~`V-004` 全部结案、`README.en.md` / `SECURITY.md` 就绪），可择机提交 Unraid Community Applications 模板（需补齐模板 `<Icon>` PNG 图床与 `<TemplateURL>`）。
+- 上架物料已全部就绪：`deploy/unraid/timenotch-ca.xml`、`docs/assets/icon.png`（512×512 PNG）、4 张脱敏 README 界面截图与 `docs/LAUNCH_AND_CA.md`（含 Unraid 论坛支持帖、Reddit 与中文社区首发文案）均已落地；下一步按 `docs/LAUNCH_AND_CA.md` 发支持帖并提交 Unraid CA 仓库。
 - 评估轻量 Jellyfin `MediaSegmentProvider` 插件，由 Jellyfin 主动向 TimeNotch 拉取片段，替代单向推送。
 - Plex 不立项（无官方标记写入接口，立项前需重新核实）。

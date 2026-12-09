@@ -10,6 +10,18 @@
 
 ---
 
+## Screenshots
+
+| Control Tower Overview | Poster Wall & Review Queue |
+| :---: | :---: |
+| ![TimeNotch Overview](./docs/assets/screenshot-overview.png) | ![TimeNotch Library](./docs/assets/screenshot-library.png) |
+
+| Frame-Accurate Cinema Workbench | Multi-Player Delivery Policies |
+| :---: | :---: |
+| ![TimeNotch Cinema Workbench](./docs/assets/screenshot-workbench.png) | ![TimeNotch Connections](./docs/assets/screenshot-connections.png) |
+
+---
+
 ## Why TimeNotch?
 
 If you run more than one media server or client, every one of them keeps its own (often inconsistent) idea of where the opening and ending are. Just as [CrossWatch](https://github.com/cenodude/CrossWatch) centralizes *watch state*, TimeNotch is the **single source of truth for skip segments**:
@@ -51,7 +63,7 @@ services:
     restart: unless-stopped
 ```
 
-Open `http://<host>:5180`, add a storage mount, run the first scan, then add your player connectors. Unraid users can import [`deploy/unraid/my-timenotch.xml`](./deploy/unraid/my-timenotch.xml); a fuller compose file (PostgreSQL, NVIDIA NVDEC, proxy) lives in [`deploy/docker-compose.unraid.yml`](./deploy/docker-compose.unraid.yml).
+Open `http://<host>:5180`, add a storage mount, run the first scan, then add your player connectors. Unraid users can import [`deploy/unraid/timenotch-ca.xml`](./deploy/unraid/timenotch-ca.xml) (`:latest`) or [`deploy/unraid/my-timenotch.xml`](./deploy/unraid/my-timenotch.xml) (pinned release); a fuller compose file (PostgreSQL, VAAPI / NVIDIA NVDEC, proxy) lives in [`deploy/docker-compose.unraid.yml`](./deploy/docker-compose.unraid.yml). See [`docs/LAUNCH_AND_CA.md`](./docs/LAUNCH_AND_CA.md) for Unraid Community Applications details.
 
 > [!IMPORTANT]
 > **Secure by default (≥ 1.2.0):** with no password/API key configured, the API only answers loopback, private LAN and Tailscale clients; requests forwarded from the public internet by a reverse proxy or tunnel get HTTP 403. Set `TIMENOTCH_ADMIN_PASSWORD` (and `TIMENOTCH_WEBHOOK_SECRET` for webhooks) before exposing TimeNotch remotely. See [SECURITY.md](./SECURITY.md).

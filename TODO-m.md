@@ -155,3 +155,9 @@
 
 - 交付物：在 `deploy/registry-template/` 新增零依赖 `scripts/validate-registry.mjs`（严格 Schema、路径/凭据防泄露、时长边界、位置护栏、跨类型重叠、`±1500ms` 变体桶冲突检测与 Markdown 信任汇总）、`scripts/validate-registry.test.mjs` 与 `.github/workflows/validate-pr.yml`，并在 `publish-pages.yml` 与主仓 `.github/workflows/ci.yml` 接入自动门禁；`build-static-pages.mjs` 同步输出 `verified_segment_count` 与 `trust_tier`。
 - 校验证据（2026-12-09）：`node --test deploy/registry-template/scripts/validate-registry.test.mjs` **4/4 通过**，全部 Workflow YAML 校验通过。
+
+## [已完成／CI 与 GHCR 发版已验证] T-026 — v1.2.0 安全默认值、社区基础、护栏分型与待复核收件箱正式发版（2026-12-09）
+
+- 发版与流水线：版本号统一升级至 `1.2.0`（commit `778483d`，tag `v1.2.0`）；GitHub Actions CI（run `48312263029`：`.NET 10` 92/92、Web Vitest 6/6 + 中央库校验 4/4、Docker 冒烟全绿）与 Release（run `48312277518`：多架构 GHCR 镜像 + SLSA 溯源证明 + GitHub Release `v1.2.0` 全部 4 份资产）均绿色通过。
+- 社区安全基建：已在仓库 `InoriHimea/timenotch` 启用 GitHub Private Vulnerability Reporting，`SECURITY.md` 与 Issue 模板中的私密漏洞上报入口可直接生效。
+- 待后续现网许可：Unraid 现网升级至 `1.2.0` 与 `T-027`（收口 `V-003` / `V-004` 及中央库校验同步）仍按边界留待用户明确许可后执行。

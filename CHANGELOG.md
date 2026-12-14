@@ -2,10 +2,19 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
-## [Unreleased]
+## [1.2.4] - 2026-12-14
+
+Fix Chromaprint asymmetric OP/ED truncation on dialogue-overlaid seasons, add season-corroborated silence-separated short post-ED preview splitting, and unify short preview duration guardrails (`>= 3.0s`).
 
 ### Fixed
 
+- **Chromaprint Overlap Clustering & Corroborated Outer-Envelope Consensus (`ChromaprintSeasonAnalyzer` v1.3.0)**:
+  - Replaced center-only `±15s` clustering with overlap-aware connected-component clustering (`|centerA - centerB| <= tol` or overlap `>= 50%` of shorter match) so nested partner-truncated matches of the same OP/ED remain in one consensus cluster instead of discarding full-length matches.
+  - Replaced naive boundary medians with strict-majority tight-band mode (`> 50%` within `2.0s`, defending against 1–2 pair silence or shared-preview bleeds) falling back to a 2-partner corroborated outer envelope when partner dialogue overlays cause asymmetric truncation, recovering full ~90s OPs on clean episodes.
+- **Short Post-ED Preview Recognition & EOF Snap Guard (`ChromaprintSeasonAnalyzer`, `SegmentGuardrailProfile`, `SubtitleCueAnalyzer`, `AnimePreviewDeriverAnalyzer`, `ProvenanceArbiter`)**:
+  - Updated `ShouldSnapCreditsToEof` to snap Credits to file EOF only when the matched region actually reaches near the end of Chromaprint's extracted fingerprint (`<= 1.25s`), preventing unique-audio 3–4s previews from being swallowed into Credits.
+  - Added `TrySplitSwallowedTailPreview` + season-level `ConfirmSeasonTailPreviews` to split recurring silence-separated 3–20s next-episode preview cards (e.g. ~90s ED + `>= 0.8s` silence valley + ~5s preview card) that Chromaprint previously bridged into a single `~95s` EOF Credits block, emitting `analyzer.chromaprint_tail_preview` (`Preview`) ranked below embedded chapters and subtitle cues.
+  - Aligned minimum `Preview` duration from `5.0s` to `3.0s` across `SegmentGuardrailProfile.PreviewMinSpanSec`, `SubtitleCueAnalyzer.MinimumPreviewSeconds`, and `AnimePreviewDeriverAnalyzer` to match `EmbeddedChapterAnalyzer`.
 - **Central Registry Multi-File Variant Clustering & Deduplication (`GitHubRegistryPlugin`)**:
   - Updated `BuildSanitizedPacks` to cluster near-identical file durations (`±1500ms`) into a single variant bucket and deduplicate segments per `SegmentKind` (preferring `UserVerified` > higher `OriginKind` > higher `Confidence`), preventing duplicate kinds or colliding variant buckets when an episode has multiple video releases in the library.
 

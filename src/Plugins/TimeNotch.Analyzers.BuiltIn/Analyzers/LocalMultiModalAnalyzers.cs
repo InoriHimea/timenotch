@@ -209,7 +209,7 @@ public sealed partial class EmbeddedChapterAnalyzer(
 
 public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : ISegmentAnalyzer
 {
-    public const string Version = "1.2.0";
+    public const string Version = "1.3.0";
     public const int MaxPointBitDifferences = 6;
     public const int InvertedIndexShift = 2;
     public const double MaximumTimeSkipSeconds = 3.5;
@@ -220,20 +220,36 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
     public const double MinimumCreditsSeconds = 15.0;
     public const double MaximumCreditsWindowSeconds = 450.0;
     public const double CreditsEofSnapToleranceSeconds = 4.0;
+    public const double CreditsEofFingerprintMarginSeconds = 1.25;
     public const double IntroStartSnapToleranceSeconds = 3.5;
     public const double DefaultSnapSearchRadiusSeconds = 3.5;
     public const double DefaultSilenceNoiseDb = -40.0;
     public const double DefaultSilenceMinDurationSeconds = 0.25;
     public const double DefaultBlackMinDurationSeconds = 0.15;
+    public const double TailPreviewMinCombinedCreditsSeconds = 92.5;
+    public const double TailPreviewMaxCombinedCreditsSeconds = 115.0;
+    public const double TailPreviewMinCreditsBeforeSplitSeconds = 75.0;
+    public const double TailPreviewMaxCreditsBeforeSplitSeconds = 100.0;
+    public const double TailPreviewMinDurationSeconds = 3.0;
+    public const double TailPreviewMaxDurationSeconds = 20.0;
+    public const double TailPreviewMinSilenceGapSeconds = 0.8;
+    public const double TailPreviewSingleEpisodeMinSilenceGapSeconds = 1.2;
+    public const double TailPreviewMinActiveAudioSeconds = 1.8;
 
     public string PluginId => "analyzer.chromaprint";
     public int ExecutionOrder => 20;
-    public IReadOnlyList<SegmentKind> SupportedKinds { get; } = [SegmentKind.Intro, SegmentKind.Credits];
+    public IReadOnlyList<SegmentKind> SupportedKinds { get; } = [SegmentKind.Intro, SegmentKind.Credits, SegmentKind.Preview];
 
     public readonly record struct BoundarySnapResult(
         double SnappedSeconds,
         double DeltaSeconds,
         string Evidence);
+
+    public readonly record struct TailPreviewSplitCandidate(
+        double SplitSeconds,
+        double PreviewDurationSeconds,
+        double SilenceGapSeconds,
+        double ActiveAudioAfterSilenceSeconds);
 
     public async Task<IReadOnlyList<SegmentCandidate>> AnalyzeBatchAsync(
         AnalysisBatchContext context,
@@ -351,6 +367,18 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
         }
 
         // Compare across all season neighbors for Credits consensus + EOF FFT-tail snap
+        var creditsEntries = new List<(
+            MediaFileItem File,
+            double DurationSeconds,
+            double FinalStart,
+            double FinalEnd,
+            double Confidence,
+            string? SnapNote,
+            bool PinnedToEof,
+            TailPreviewSplitCandidate? TailPreviewSplit)>();
+
+        var isAnimeSeason = context.Series?.IsAnime != false;
+
         for (var i = 0; i < orderedFiles.Count; i++)
         {
             var lhsFile = orderedFiles[i];
@@ -387,10 +415,12 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
             {
                 var credStart = lhsCred.WindowStart + consensus.Value.LhsStartSeconds;
                 var credEnd = lhsCred.WindowStart + consensus.Value.LhsEndSeconds;
+                var fpEndSec = lhsCred.WindowStart + Math.Max(0, lhsCred.Points.Length - 1) * FFmpegMediaProbeService.ChromaprintSampleDuration;
 
-                // Chromaprint's FFT window stops emitting fingerprints ~2.7s before stream EOF.
-                // Snap Credits ending within eofSnapWindowSec of EOF to the exact file duration.
-                if (durSec - credEnd <= eofSnapWindowSec)
+                // Chromaprint's FFT window stops emitting fingerprints ~2.75s before stream EOF.
+                // Only snap Credits to EOF when the matched region actually reached the end of the
+                // extracted fingerprint (avoid swallowing unique-audio 3-4s post-ED previews).
+                if (ShouldSnapCreditsToEof(durSec, credEnd, fpEndSec, eofSnapWindowSec))
                 {
                     credEnd = durSec;
                 }
@@ -409,23 +439,112 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
                         ct)
                     : (credStart, credEnd, null);
 
+                var pinnedToEof = durSec - finalEnd <= 0.5;
+                TailPreviewSplitCandidate? tailSplit = null;
+
+                // Detect silence-separated recurring short preview cards (e.g. ~90s ED + 1.5-2.5s silence + ~5s preview sting)
+                // that Chromaprint bridged into one EOF Credits block.
+                var totalCreditsSpan = finalEnd - finalStart;
+                if (enableSnapToCut &&
+                    isAnimeSeason &&
+                    lhsFile.MediaKind == MediaKind.Episode &&
+                    durSec < 2200.0 &&
+                    pinnedToEof &&
+                    totalCreditsSpan >= TailPreviewMinCombinedCreditsSeconds &&
+                    totalCreditsSpan <= TailPreviewMaxCombinedCreditsSeconds &&
+                    File.Exists(lhsFile.CanonicalPath))
+                {
+                    var tailWindowStart = Math.Max(finalStart + 70.0, durSec - 22.0);
+                    var tailWindowDur = durSec - tailWindowStart;
+                    if (tailWindowDur >= 6.0)
+                    {
+                        try
+                        {
+                            var tailSilences = await ffmpeg.DetectSilenceIntervalsAsync(
+                                lhsFile.CanonicalPath,
+                                tailWindowStart,
+                                tailWindowDur,
+                                noiseDb: silenceNoiseDb,
+                                minDurationSeconds: TailPreviewMinSilenceGapSeconds,
+                                ct: ct);
+                            tailSplit = TrySplitSwallowedTailPreview(finalStart, durSec, tailSilences);
+                        }
+                        catch
+                        {
+                            // Non-fatal: keep unsplit Credits
+                        }
+                    }
+                }
+
+                creditsEntries.Add((
+                    lhsFile,
+                    durSec,
+                    finalStart,
+                    finalEnd,
+                    consensus.Value.Confidence,
+                    snapNote,
+                    pinnedToEof,
+                    tailSplit));
+            }
+        }
+
+        // Require season-level corroboration before committing silence-separated tail preview splits
+        var eofCreditsCount = creditsEntries.Count(e => e.PinnedToEof);
+        var confirmedTailSplits = ConfirmSeasonTailPreviews(
+            creditsEntries
+                .Where(e => e.TailPreviewSplit.HasValue)
+                .ToDictionary(e => e.File.MediaFileId, e => e.TailPreviewSplit!.Value),
+            eofCreditsCount);
+
+        foreach (var entry in creditsEntries)
+        {
+            var credEnd = entry.FinalEnd;
+            var credNote = entry.SnapNote;
+
+            if (confirmedTailSplits.TryGetValue(entry.File.MediaFileId, out var split))
+            {
+                credEnd = split.SplitSeconds;
+                var splitTag = string.Create(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    $"tail-split:{split.SplitSeconds:0.00}s(silence={split.SilenceGapSeconds:0.00}s)");
+                credNote = string.IsNullOrWhiteSpace(credNote) ? splitTag : $"{credNote}|{splitTag}";
+
                 candidates.Add(new SegmentCandidate
                 {
-                    MediaFileId = lhsFile.MediaFileId,
-                    Kind = SegmentKind.Credits,
-                    StartSeconds = Math.Round(finalStart, 3),
-                    EndSeconds = Math.Round(finalEnd, 3),
-                    DurationMs = lhsFile.DurationMs,
+                    MediaFileId = entry.File.MediaFileId,
+                    Kind = SegmentKind.Preview,
+                    StartSeconds = Math.Round(split.SplitSeconds, 3),
+                    EndSeconds = Math.Round(entry.DurationSeconds, 3),
+                    DurationMs = entry.File.DurationMs,
                     Provenance = new SegmentProvenance
                     {
                         OriginKind = SegmentOriginKind.LocalAnalysis,
-                        ProviderId = "analyzer.chromaprint",
-                        Confidence = consensus.Value.Confidence,
+                        ProviderId = "analyzer.chromaprint_tail_preview",
+                        Confidence = 0.86,
                         AnalyzerVersion = Version,
-                        UpstreamReference = snapNote
+                        UpstreamReference = string.Create(
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            $"tail-preview:silence({split.SilenceGapSeconds:0.00}s)|active({split.ActiveAudioAfterSilenceSeconds:0.00}s)")
                     }
                 });
             }
+
+            candidates.Add(new SegmentCandidate
+            {
+                MediaFileId = entry.File.MediaFileId,
+                Kind = SegmentKind.Credits,
+                StartSeconds = Math.Round(entry.FinalStart, 3),
+                EndSeconds = Math.Round(credEnd, 3),
+                DurationMs = entry.File.DurationMs,
+                Provenance = new SegmentProvenance
+                {
+                    OriginKind = SegmentOriginKind.LocalAnalysis,
+                    ProviderId = "analyzer.chromaprint",
+                    Confidence = entry.Confidence,
+                    AnalyzerVersion = Version,
+                    UpstreamReference = credNote
+                }
+            });
         }
 
         return candidates;
@@ -452,8 +571,11 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
         double Confidence);
 
     /// <summary>
-    /// Aggregates matches across multiple sibling episodes into a single consensus region
-    /// using cluster voting + median boundaries to trim incidental single-pair silence/drift.
+    /// Aggregates matches across multiple sibling episodes into a single consensus region.
+    /// Uses overlap-aware connected-component clustering so nested truncated matches of the same OP/ED
+    /// stay in one cluster, then resolves each boundary via strict-majority tight mode (defending against
+    /// single/double-pair silence or shared-preview bleed) with fallback to a 2-partner corroborated outer
+    /// envelope when partner dialogue overlays cause asymmetric one-sided truncation.
     /// </summary>
     public static SharedRegionMatch? SelectConsensusMatch(
         IReadOnlyList<SharedRegionMatch> matches,
@@ -469,50 +591,359 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
             return matches[0];
         }
 
-        var clusters = new List<List<SharedRegionMatch>>();
-        foreach (var match in matches)
-        {
-            var center = (match.LhsStartSeconds + match.LhsEndSeconds) * 0.5;
-            var placed = false;
-            foreach (var cluster in clusters)
-            {
-                var rep = cluster[0];
-                var repCenter = (rep.LhsStartSeconds + rep.LhsEndSeconds) * 0.5;
-                if (Math.Abs(center - repCenter) <= clusterToleranceSeconds)
-                {
-                    cluster.Add(match);
-                    placed = true;
-                    break;
-                }
-            }
-
-            if (!placed)
-            {
-                clusters.Add([match]);
-            }
-        }
+        var clusters = BuildOverlapClusters(matches, clusterToleranceSeconds);
 
         var bestCluster = clusters
             .OrderByDescending(c => c.Count)
             .ThenByDescending(c => c.Average(m => m.Confidence))
-            .ThenByDescending(c => ComputeMedian(c.Select(m => m.LhsEndSeconds - m.LhsStartSeconds)))
+            .ThenByDescending(c => c.Max(m => m.LhsEndSeconds - m.LhsStartSeconds))
             .First();
 
         if (bestCluster.Count >= 3)
         {
-            var medStart = ComputeMedian(bestCluster.Select(m => m.LhsStartSeconds));
-            var medEnd = ComputeMedian(bestCluster.Select(m => m.LhsEndSeconds));
-            if (medEnd > medStart)
+            var resolvedStart = ResolveConsensusBoundary(
+                bestCluster.Select(m => m.LhsStartSeconds),
+                isStart: true);
+            var resolvedEnd = ResolveConsensusBoundary(
+                bestCluster.Select(m => m.LhsEndSeconds),
+                isStart: false);
+
+            if (resolvedEnd <= resolvedStart)
+            {
+                resolvedStart = ComputeMedian(bestCluster.Select(m => m.LhsStartSeconds));
+                resolvedEnd = ComputeMedian(bestCluster.Select(m => m.LhsEndSeconds));
+            }
+
+            if (resolvedEnd > resolvedStart)
             {
                 var boostedConf = Math.Clamp(Math.Round(bestCluster.Average(m => m.Confidence) + 0.015, 3), 0.75, 0.98);
-                return new SharedRegionMatch(medStart, medEnd, 0, 0, boostedConf);
+                return new SharedRegionMatch(resolvedStart, resolvedEnd, 0, 0, boostedConf);
             }
         }
 
+        // For 2-match clusters, prefer the longer match when confidences are comparable (within 0.02)
+        // so one partner-truncated match does not override a full-length match.
+        var maxConf = bestCluster.Max(m => m.Confidence);
         return bestCluster
-            .OrderByDescending(m => m.Confidence)
-            .ThenByDescending(m => m.LhsEndSeconds - m.LhsStartSeconds)
+            .Where(m => maxConf - m.Confidence <= 0.02)
+            .OrderByDescending(m => m.LhsEndSeconds - m.LhsStartSeconds)
+            .ThenByDescending(m => m.Confidence)
             .First();
+    }
+
+    private static List<List<SharedRegionMatch>> BuildOverlapClusters(
+        IReadOnlyList<SharedRegionMatch> matches,
+        double centerToleranceSeconds)
+    {
+        var n = matches.Count;
+        var parent = new int[n];
+        for (var i = 0; i < n; i++)
+        {
+            parent[i] = i;
+        }
+
+        int Find(int x)
+        {
+            while (parent[x] != x)
+            {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        }
+
+        void Union(int a, int b)
+        {
+            var ra = Find(a);
+            var rb = Find(b);
+            if (ra != rb)
+            {
+                parent[ra] = rb;
+            }
+        }
+
+        for (var i = 0; i < n; i++)
+        {
+            var a = matches[i];
+            var centerA = (a.LhsStartSeconds + a.LhsEndSeconds) * 0.5;
+            var durA = a.LhsEndSeconds - a.LhsStartSeconds;
+
+            for (var j = i + 1; j < n; j++)
+            {
+                var b = matches[j];
+                var centerB = (b.LhsStartSeconds + b.LhsEndSeconds) * 0.5;
+                var durB = b.LhsEndSeconds - b.LhsStartSeconds;
+                var overlap = Math.Min(a.LhsEndSeconds, b.LhsEndSeconds) - Math.Max(a.LhsStartSeconds, b.LhsStartSeconds);
+                var shorter = Math.Min(durA, durB);
+
+                if (Math.Abs(centerA - centerB) <= centerToleranceSeconds ||
+                    (shorter > 0 && overlap >= shorter * 0.5))
+                {
+                    Union(i, j);
+                }
+            }
+        }
+
+        var groups = new Dictionary<int, List<SharedRegionMatch>>();
+        for (var i = 0; i < n; i++)
+        {
+            var root = Find(i);
+            if (!groups.TryGetValue(root, out var list))
+            {
+                list = [];
+                groups[root] = list;
+            }
+            list.Add(matches[i]);
+        }
+
+        return [.. groups.Values];
+    }
+
+    private static double ResolveConsensusBoundary(
+        IEnumerable<double> rawValues,
+        bool isStart,
+        double modeWindowSeconds = 2.0,
+        double corroboratedEdgeToleranceSeconds = 2.0)
+    {
+        var sorted = rawValues.OrderBy(v => v).ToArray();
+        var n = sorted.Length;
+        if (n == 0)
+        {
+            return 0;
+        }
+
+        if (n == 1)
+        {
+            return sorted[0];
+        }
+
+        // 1. Check for a strict-majority (> 50%) tight band within modeWindowSeconds.
+        //    Tie-break by smallest spread first, then outermost boundary.
+        int bestStartIdx = 0;
+        int bestCount = 0;
+        double bestSpread = double.MaxValue;
+
+        for (var i = 0; i < n; i++)
+        {
+            var j = i;
+            while (j + 1 < n && sorted[j + 1] - sorted[i] <= modeWindowSeconds)
+            {
+                j++;
+            }
+
+            var count = j - i + 1;
+            var spread = sorted[j] - sorted[i];
+            var better = count > bestCount ||
+                         (count == bestCount && spread < bestSpread - 1e-6) ||
+                         (count == bestCount && Math.Abs(spread - bestSpread) <= 1e-6 &&
+                          (isStart ? sorted[i] < sorted[bestStartIdx] : sorted[j] > sorted[bestStartIdx + bestCount - 1]));
+
+            if (better)
+            {
+                bestStartIdx = i;
+                bestCount = count;
+                bestSpread = spread;
+            }
+        }
+
+        if (bestCount * 2 > n)
+        {
+            return ComputeMedian(sorted.Skip(bestStartIdx).Take(bestCount));
+        }
+
+        // 2. No tight majority (asymmetric partner truncation, e.g. dialogue overlaid on part of OP/ED):
+        //    select the outermost boundary corroborated by at least 2 independent partners within tolerance.
+        if (isStart)
+        {
+            for (var i = 0; i < n; i++)
+            {
+                var j = i;
+                while (j + 1 < n && sorted[j + 1] - sorted[i] <= corroboratedEdgeToleranceSeconds)
+                {
+                    j++;
+                }
+
+                if (j - i + 1 >= 2)
+                {
+                    return ComputeMedian(sorted.Skip(i).Take(j - i + 1));
+                }
+            }
+        }
+        else
+        {
+            for (var i = n - 1; i >= 0; i--)
+            {
+                var j = i;
+                while (j - 1 >= 0 && sorted[i] - sorted[j - 1] <= corroboratedEdgeToleranceSeconds)
+                {
+                    j--;
+                }
+
+                if (i - j + 1 >= 2)
+                {
+                    return ComputeMedian(sorted.Skip(j).Take(i - j + 1));
+                }
+            }
+        }
+
+        return ComputeMedian(sorted);
+    }
+
+    public static bool ShouldSnapCreditsToEof(
+        double fileDurationSeconds,
+        double matchedCreditsEndSeconds,
+        double fingerprintEndSeconds,
+        double eofSnapWindowSeconds)
+    {
+        if (eofSnapWindowSeconds <= 0 || fileDurationSeconds <= 0 || matchedCreditsEndSeconds <= 0)
+        {
+            return false;
+        }
+
+        if (fileDurationSeconds - matchedCreditsEndSeconds > eofSnapWindowSeconds)
+        {
+            return false;
+        }
+
+        // Only snap to EOF when the matched region reached near the end of Chromaprint's emitted
+        // fingerprint (FFT stops ~2.75s before EOF). If audio diverged earlier, preserve the tail.
+        return fingerprintEndSeconds <= 0 ||
+               fingerprintEndSeconds - matchedCreditsEndSeconds <= CreditsEofFingerprintMarginSeconds;
+    }
+
+    /// <summary>
+    /// Detects when a Chromaprint EOF Credits block (~92.5–115s) has swallowed a short (3–20s)
+    /// recurring post-ED preview title card separated by a clean silence valley (>= 0.8s)
+    /// followed by substantial non-silent audio (>= 1.8s).
+    /// </summary>
+    public static TailPreviewSplitCandidate? TrySplitSwallowedTailPreview(
+        double creditsStartSeconds,
+        double fileDurationSeconds,
+        IReadOnlyList<SilenceIntervalInfo> tailSilences)
+    {
+        var totalSpan = fileDurationSeconds - creditsStartSeconds;
+        if (fileDurationSeconds <= 0 ||
+            totalSpan < TailPreviewMinCombinedCreditsSeconds ||
+            totalSpan > TailPreviewMaxCombinedCreditsSeconds ||
+            tailSilences.Count == 0)
+        {
+            return null;
+        }
+
+        var ordered = tailSilences
+            .Where(s => s.EndSeconds > s.StartSeconds && s.DurationSeconds > 0)
+            .OrderBy(s => s.StartSeconds)
+            .ToList();
+
+        TailPreviewSplitCandidate? best = null;
+
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            var s = ordered[i];
+            if (s.DurationSeconds < TailPreviewMinSilenceGapSeconds)
+            {
+                continue;
+            }
+
+            // Must sit near the end of the episode (leaving room for a 3-20s preview card)
+            if (s.StartSeconds < creditsStartSeconds + TailPreviewMinCreditsBeforeSplitSeconds - 2.5 ||
+                s.EndSeconds > fileDurationSeconds - 2.0)
+            {
+                continue;
+            }
+
+            // Compute active (non-silent) audio after this silence valley until EOF
+            var remainingTotal = fileDurationSeconds - s.EndSeconds;
+            var trailingSilenceAfter = 0.0;
+            for (var j = i + 1; j < ordered.Count; j++)
+            {
+                var nextStart = Math.Max(s.EndSeconds, ordered[j].StartSeconds);
+                var nextEnd = Math.Min(fileDurationSeconds, ordered[j].EndSeconds);
+                if (nextEnd > nextStart)
+                {
+                    trailingSilenceAfter += nextEnd - nextStart;
+                }
+            }
+
+            var activeAudio = remainingTotal - trailingSilenceAfter;
+            if (activeAudio < TailPreviewMinActiveAudioSeconds)
+            {
+                continue;
+            }
+
+            // Place split just before preview audio starts (matching visual card fade-in inside the silence valley)
+            var splitSec = Math.Round(Math.Max(s.StartSeconds, s.EndSeconds - Math.Min(0.50, s.DurationSeconds * 0.25)), 3);
+            var edSpan = splitSec - creditsStartSeconds;
+            var previewSpan = fileDurationSeconds - splitSec;
+
+            if (edSpan < TailPreviewMinCreditsBeforeSplitSeconds ||
+                edSpan > TailPreviewMaxCreditsBeforeSplitSeconds ||
+                previewSpan < TailPreviewMinDurationSeconds ||
+                previewSpan > TailPreviewMaxDurationSeconds)
+            {
+                continue;
+            }
+
+            if (best is null || s.DurationSeconds > best.Value.SilenceGapSeconds)
+            {
+                best = new TailPreviewSplitCandidate(
+                    splitSec,
+                    Math.Round(previewSpan, 3),
+                    Math.Round(s.DurationSeconds, 3),
+                    Math.Round(activeAudio, 3));
+            }
+        }
+
+        return best;
+    }
+
+    /// <summary>
+    /// Confirms silence-separated tail preview splits at the season level so a single anomalous
+    /// pause inside one episode's ED never triggers a false Preview split.
+    /// </summary>
+    public static Dictionary<Guid, TailPreviewSplitCandidate> ConfirmSeasonTailPreviews(
+        IReadOnlyDictionary<Guid, TailPreviewSplitCandidate> rawSplits,
+        int eofCreditsEpisodeCount,
+        double previewDurationToleranceSeconds = 2.0)
+    {
+        if (rawSplits.Count == 0)
+        {
+            return [];
+        }
+
+        if (eofCreditsEpisodeCount <= 1)
+        {
+            return rawSplits
+                .Where(kv => kv.Value.SilenceGapSeconds >= TailPreviewSingleEpisodeMinSilenceGapSeconds)
+                .ToDictionary(kv => kv.Key, kv => kv.Value);
+        }
+
+        if (rawSplits.Count < 2)
+        {
+            return [];
+        }
+
+        // Find the largest duration-consistent cluster of tail previews across the season
+        var items = rawSplits.ToList();
+        List<KeyValuePair<Guid, TailPreviewSplitCandidate>> bestGroup = [];
+
+        foreach (var seed in items)
+        {
+            var group = items
+                .Where(other => Math.Abs(other.Value.PreviewDurationSeconds - seed.Value.PreviewDurationSeconds) <= previewDurationToleranceSeconds)
+                .ToList();
+            if (group.Count > bestGroup.Count)
+            {
+                bestGroup = group;
+            }
+        }
+
+        if (bestGroup.Count < 2)
+        {
+            return [];
+        }
+
+        return bestGroup.ToDictionary(kv => kv.Key, kv => kv.Value);
     }
 
     private static double ComputeMedian(IEnumerable<double> values)
@@ -1215,7 +1646,7 @@ public sealed partial class SubtitleCueAnalyzer(FFmpegMediaProbeService ffmpeg) 
     public const string Version = "1.0.0";
     public const double MinimumRecapSeconds = 15.0;
     public const double MaximumRecapSeconds = 120.0;
-    public const double MinimumPreviewSeconds = 5.0;
+    public const double MinimumPreviewSeconds = 3.0;
     public const double MaximumPreviewSeconds = 90.0;
 
     public string PluginId => "analyzer.subtitle_cjk";
@@ -1378,7 +1809,7 @@ public sealed class AnimePreviewDeriverAnalyzer : ISegmentAnalyzer
 
             var durSec = file.DurationMs / 1000.0;
             var tail = durSec - credits.EndSeconds;
-            if (tail is >= 5.0 and <= 60.0)
+            if (tail is >= 3.0 and <= 60.0)
             {
                 results.Add(new SegmentCandidate
                 {

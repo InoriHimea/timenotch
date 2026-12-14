@@ -179,3 +179,9 @@
 - `V-004` 正式结案：通过现网 `POST /api/v1/registry/preview` 导出首批 **10 部脱敏番剧（227 条时间轴）**，经 `validate-registry.mjs` 校验 0 错误 0 警告后免容器 PAT 推送至 `InoriHimea/timenotch-registry`（`6219b87`）；GitHub Actions（run `48337291954`）绿色通过，实测 `https://inorihimea.github.io/timenotch-registry/v1/catalog.json`（`count: 10`）、跨平台索引 `v1/lookup/tmdb/203737.json` 与季包 `v1/series/tmdb/203737/s01.json` 秒级回填全部命中。同步在 `POST /api/v1/registry/preview?all=true` 支持全量脱敏导出。
 - `V-001` 正式结案：Unraid 容器模板开启 `--device=/dev/dri` 后实测定位到两项通用 Linux/双显卡硬编问题并连续发布 `v1.2.2`（`d449750`，run `48337901088`：`amd64` 镜像预装 `intel-media-va-driver` / `mesa-va-drivers` + `ResolveVaapiDevicePath` 自动识别非 NVIDIA 的 `i915`/`xe`/`amdgpu` 渲染节点）与 `v1.2.3`（`ea8243c`，run `48342620620`：将 VAAPI 滤镜链改为开源驱动兼容的 `scale='min(1280,iw)':-2,format=nv12,hwupload` 消除 `scale_vaapi` VPP 依赖）。Unraid 现网升级至 `ghcr.io/inorihimea/timenotch:1.2.3`（digest `sha256:9dfd1e45…`）后 6s 转 `Up (healthy)`，实测 `/playback-info` 自动选中 `h264_vaapi`，强制硬件转码流（`?transcode=true&start=100`）6 秒稳定输出 12 MB fMP4 且**零回退警告、零报错**。
 - `VERIFY.md` 清零：`V-001` ~ `V-006` 全部结案。
+
+## [已完成／本地单测与发版流水线已验证] T-032 — v1.2.4 Chromaprint 压台词 OP 共识修复与短片尾 Preview 静音拆分识别（2026-12-14）
+
+- 根因排查：针对现网真实番剧《冰劍的魔術師將要統一世界》S02（6/9 对手集 OP 前段压台词导致 `SelectConsensusMatch` 中心点拆簇 + 中位数单向截断，干净集 S02E10 丢失前 39s OP）与《和沒有信徒的女神大人一起攻略異世界》/《偵探已經，死了。 S02》（90s ED + 1.5–2.35s 静音谷 + 5s 固定音效下集预告卡被 Chromaprint 桥接吞入 94.6s Credits，且 `PreviewMinSpanSec=5.0s` 与 `eofSnapWindowSec` 拦截 3–5s 短预告）完成逐帧/逐点指纹实证定位。
+- 算法与护栏修复：升级 `ChromaprintSeasonAnalyzer` 至 `v1.3.0`（重叠连通聚类 + 严格多数紧密带宽/双集背书外包络边界解析；`ShouldSnapCreditsToEof` 校验指纹尾部截止距离；新增 `TrySplitSwallowedTailPreview` + 全季一致性背书 `ConfirmSeasonTailPreviews` 输出 `analyzer.chromaprint_tail_preview`）；统一 `Preview` 最小时长护栏与字幕/派生下限至 `3.0s`，并在 `ProvenanceArbiter` 明确其优先级位于章节与字幕预告之下。
+- 验证与发版：新增 6 组真实场景回归单测，`.NET 10` 全套 **101/101 通过**；版本号升至 `1.2.4` 并打 tag `v1.2.4` 推送发版（Unraid 现网待用户明确许可后升级重分析验收）。

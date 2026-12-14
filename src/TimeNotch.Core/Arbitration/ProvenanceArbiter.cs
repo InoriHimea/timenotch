@@ -182,7 +182,8 @@ public static class ProvenanceArbiter
             // High-confidence cross-episode Chromaprint audio fingerprints match the exact full-length OP/ED
             // audio track without legacy ±5s .edl padding/truncation drift, so they outrank ExternalSeed (300)
             // while deferring to embedded chapters (350), CentralRegistry (400), and ManualUser (500).
-            if (candidate.Provenance.ProviderId.Equals("analyzer.chromaprint", StringComparison.OrdinalIgnoreCase) &&
+            if (candidate.Kind is SegmentKind.Intro or SegmentKind.Credits &&
+                candidate.Provenance.ProviderId.Equals("analyzer.chromaprint", StringComparison.OrdinalIgnoreCase) &&
                 candidate.Provenance.Confidence >= 0.85)
             {
                 return (int)SegmentOriginKind.ExternalSeed + 25; // 325: between ExternalSeed (300) and analyzer.chapter (350)
@@ -466,6 +467,11 @@ public static class ProvenanceArbiter
         if (providerId.StartsWith("analyzer.subtitle", StringComparison.OrdinalIgnoreCase))
         {
             return 30;
+        }
+
+        if (providerId.Equals("analyzer.chromaprint_tail_preview", StringComparison.OrdinalIgnoreCase))
+        {
+            return 28;
         }
 
         if (providerId.Equals("community.theintrodb", StringComparison.OrdinalIgnoreCase))

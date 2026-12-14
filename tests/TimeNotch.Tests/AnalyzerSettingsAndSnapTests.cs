@@ -162,4 +162,185 @@ public sealed class AnalyzerSettingsAndSnapTests
         Assert.Equal(0, snap.DeltaSeconds, 3);
         Assert.Equal("none", snap.Evidence);
     }
+
+    [Fact]
+    public void SelectConsensusMatch_RecoversFullLengthIntroWhenMajorityPartnersHaveDialogueOverlay()
+    {
+        // Real-world S02E10 distribution: 6 partners have 25-73s of dialogue overlaid over the OP start,
+        // 1 partner has 8s overlay + 2.7s post-OP bleed, and 2 clean partners match the full ~89s OP.
+        var matches = new[]
+        {
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(83.076, 136.314, 0, 0, 0.94),
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(104.990, 136.686, 0, 0, 0.94),
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(87.905, 135.695, 0, 0, 0.95),
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(108.581, 135.571, 0, 0, 0.95),
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(118.857, 135.695, 0, 0, 0.95),
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(45.933, 135.571, 0, 0, 0.95), // clean full OP
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(72.181, 135.819, 0, 0, 0.94),
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(55.838, 138.419, 0, 0, 0.94), // single-pair tail bleed
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(47.048, 135.695, 0, 0, 0.96)  // clean full OP
+        };
+
+        var consensus = ChromaprintSeasonAnalyzer.SelectConsensusMatch(matches, clusterToleranceSeconds: 15.0);
+        Assert.NotNull(consensus);
+        Assert.InRange(consensus!.Value.LhsStartSeconds, 45.9, 47.1);
+        Assert.InRange(consensus.Value.LhsEndSeconds, 135.5, 136.0);
+        Assert.True(consensus.Value.LhsEndSeconds - consensus.Value.LhsStartSeconds >= 88.5);
+    }
+
+    [Fact]
+    public void SelectConsensusMatch_StrictMajorityModeDefendsAgainstDoubleOutlierBleed()
+    {
+        // Even if 2 pairs leak 6s of pre-OP silence and 3s of post-OP silence, a strict majority (6/8)
+        // agreeing tightly on [125.0, 215.0] must keep boundaries anchored to the clean consensus.
+        var matches = new[]
+        {
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(119.0, 218.0, 0, 0, 0.91),
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(119.5, 217.5, 0, 0, 0.91),
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(125.0, 215.0, 0, 0, 0.94),
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(124.8, 214.9, 0, 0, 0.95),
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(125.1, 215.1, 0, 0, 0.93),
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(125.0, 215.0, 0, 0, 0.94),
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(124.9, 215.0, 0, 0, 0.94),
+            new ChromaprintSeasonAnalyzer.SharedRegionMatch(125.2, 214.8, 0, 0, 0.93)
+        };
+
+        var consensus = ChromaprintSeasonAnalyzer.SelectConsensusMatch(matches);
+        Assert.NotNull(consensus);
+        Assert.InRange(consensus!.Value.LhsStartSeconds, 124.8, 125.2);
+        Assert.InRange(consensus.Value.LhsEndSeconds, 214.8, 215.2);
+    }
+
+    [Fact]
+    public void ShouldSnapCreditsToEof_OnlySnapsWhenMatchReachesFingerprintTail()
+    {
+        // Chromaprint FFT stops at ~1417.25s on a 1420.03s file: match reaching 1417.25s snaps to EOF
+        Assert.True(ChromaprintSeasonAnalyzer.ShouldSnapCreditsToEof(
+            fileDurationSeconds: 1420.03,
+            matchedCreditsEndSeconds: 1417.25,
+            fingerprintEndSeconds: 1417.25,
+            eofSnapWindowSeconds: 4.0));
+
+        // Match stopping at 1415.8s while fingerprint continued to 1417.25s means unique tail audio (short preview): do NOT swallow
+        Assert.False(ChromaprintSeasonAnalyzer.ShouldSnapCreditsToEof(
+            fileDurationSeconds: 1420.03,
+            matchedCreditsEndSeconds: 1415.80,
+            fingerprintEndSeconds: 1417.25,
+            eofSnapWindowSeconds: 4.0));
+    }
+
+    [Fact]
+    public void TrySplitSwallowedTailPreview_SplitsSilenceSeparatedShortPreviewCardAndIgnoresNormalEofEd()
+    {
+        // 1. Real-world pattern A (Zero-Believers Goddess): 90s ED + 2.35s silence + 4.49s preview card
+        var goddessSilences = new[]
+        {
+            new SilenceIntervalInfo(1413.195, 1415.541, 2.346),
+            new SilenceIntervalInfo(1419.412, 1420.032, 0.620)
+        };
+        var goddessSplit = ChromaprintSeasonAnalyzer.TrySplitSwallowedTailPreview(1325.387, 1420.032, goddessSilences);
+        Assert.NotNull(goddessSplit);
+        Assert.InRange(goddessSplit!.Value.SplitSeconds, 1414.8, 1415.3);
+        Assert.InRange(goddessSplit.Value.PreviewDurationSeconds, 4.7, 5.2);
+
+        // 2. Real-world pattern B (Tanmoshi S2): 90s ED + 1.51s silence + 4.35s preview card
+        var tanmoshiSilences = new[]
+        {
+            new SilenceIntervalInfo(1414.161, 1415.673, 1.513),
+            new SilenceIntervalInfo(1419.391, 1420.011, 0.620)
+        };
+        var tanmoshiSplit = ChromaprintSeasonAnalyzer.TrySplitSwallowedTailPreview(1325.398, 1420.023, tanmoshiSilences);
+        Assert.NotNull(tanmoshiSplit);
+        Assert.InRange(tanmoshiSplit!.Value.SplitSeconds, 1415.0, 1415.5);
+        Assert.InRange(tanmoshiSplit.Value.PreviewDurationSeconds, 4.5, 5.0);
+
+        // 3. Normal 90s ED fading to EOF silence (no audio after silence) must NOT split
+        var normalEdSilences = new[]
+        {
+            new SilenceIntervalInfo(1418.195, 1420.032, 1.837)
+        };
+        Assert.Null(ChromaprintSeasonAnalyzer.TrySplitSwallowedTailPreview(1330.117, 1420.032, normalEdSilences));
+    }
+
+    [Fact]
+    public void ConfirmSeasonTailPreviews_RequiresMultiEpisodeCorroborationAcrossEofSeason()
+    {
+        var ep1 = Guid.NewGuid();
+        var ep2 = Guid.NewGuid();
+        var ep3 = Guid.NewGuid();
+
+        // Single anomalous episode inside a 5-episode EOF season must NOT trigger a split
+        var singleOnly = ChromaprintSeasonAnalyzer.ConfirmSeasonTailPreviews(
+            new Dictionary<Guid, ChromaprintSeasonAnalyzer.TailPreviewSplitCandidate>
+            {
+                [ep1] = new(1415.04, 4.99, 2.35, 3.87)
+            },
+            eofCreditsEpisodeCount: 5);
+        Assert.Empty(singleOnly);
+
+        // Consistent ~5s tail preview across multiple episodes is corroborated and confirmed
+        var corroborated = ChromaprintSeasonAnalyzer.ConfirmSeasonTailPreviews(
+            new Dictionary<Guid, ChromaprintSeasonAnalyzer.TailPreviewSplitCandidate>
+            {
+                [ep1] = new(1415.04, 4.99, 2.35, 3.87),
+                [ep2] = new(1415.08, 4.95, 2.34, 3.85),
+                [ep3] = new(1408.00, 12.03, 1.10, 10.0) // unrelated outlier duration
+            },
+            eofCreditsEpisodeCount: 5);
+        Assert.Equal(2, corroborated.Count);
+        Assert.True(corroborated.ContainsKey(ep1));
+        Assert.True(corroborated.ContainsKey(ep2));
+        Assert.False(corroborated.ContainsKey(ep3));
+    }
+
+    [Fact]
+    public void ShortPreview3To5Seconds_PassesArbiterAndDefersToSubtitleCue()
+    {
+        var file = new MediaFileItem
+        {
+            MediaFileId = Guid.NewGuid(),
+            SeriesId = Guid.NewGuid(),
+            MediaKind = MediaKind.Episode,
+            Title = "S01E10",
+            StorageMountId = "mnt-1",
+            RelativePath = "goddess/S01E10.mp4",
+            CanonicalPath = "/media/goddess/S01E10.mp4",
+            DurationMs = 1_420_000
+        };
+
+        // 4.7s tail preview candidate must pass default Anime guardrail profile
+        var tailPreview = new SegmentCandidate
+        {
+            MediaFileId = file.MediaFileId,
+            Kind = SegmentKind.Preview,
+            StartSeconds = 1415.3,
+            EndSeconds = 1420.0,
+            DurationMs = file.DurationMs,
+            Provenance = new SegmentProvenance
+            {
+                OriginKind = SegmentOriginKind.LocalAnalysis,
+                ProviderId = "analyzer.chromaprint_tail_preview",
+                Confidence = 0.86
+            }
+        };
+
+        var soloOutcome = TimeNotch.Core.Arbitration.ProvenanceArbiter.ArbitrateForFile(
+            file, [], [tailPreview], new HashSet<SegmentKind>());
+        var winner = Assert.Single(soloOutcome.WinningSegments);
+        Assert.Equal(SegmentKind.Preview, winner.Kind);
+        Assert.Equal(1415.3, winner.StartSeconds, 3);
+
+        // When a subtitle cue preview also exists (e.g. 4.2s), subtitle cue outranks tail-preview heuristic
+        var subCues = SubtitleCueAnalyzer.MatchCues(
+            file.MediaFileId,
+            file.DurationMs,
+            [new SubtitleCueInfo(1415.8, 1419.5, "次回予告 第11話")]);
+        var subPreview = Assert.Single(subCues);
+        Assert.Equal(SegmentKind.Preview, subPreview.Kind);
+
+        var combinedOutcome = TimeNotch.Core.Arbitration.ProvenanceArbiter.ArbitrateForFile(
+            file, [], [tailPreview, subPreview], new HashSet<SegmentKind>());
+        var combinedWinner = Assert.Single(combinedOutcome.WinningSegments);
+        Assert.Equal("analyzer.subtitle_cjk", combinedWinner.Provenance.ProviderId);
+    }
 }

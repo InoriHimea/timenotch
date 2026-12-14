@@ -63,7 +63,7 @@ public sealed record SegmentGuardrailProfile
     public double RecapMaxDurationRatio { get; init; } = 0.35;
     public double RecapMaxStartRatio { get; init; } = 0.45;
 
-    public double PreviewMinSpanSec { get; init; } = 5.0;
+    public double PreviewMinSpanSec { get; init; } = 3.0;
     public double PreviewMaxSpanSec { get; init; } = 180.0;
     public double PreviewMaxDurationRatio { get; init; } = 0.25;
     public double PreviewMinStartRatio { get; init; } = 0.55;

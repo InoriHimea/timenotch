@@ -207,9 +207,12 @@ public sealed partial class EmbeddedChapterAnalyzer(
 // 2. Chromaprint Audio Fingerprint Analyzer (Ported Inverted-XOR PopCount Math)
 // ============================================================================
 
-public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : ISegmentAnalyzer
+public sealed class ChromaprintSeasonAnalyzer(
+    FFmpegMediaProbeService ffmpeg,
+    IDataStoreProvider? dataStore = null,
+    Func<MediaFileItem, string, double, double, CancellationToken, Task<uint[]>>? fingerprintExtractorOverride = null) : ISegmentAnalyzer
 {
-    public const string Version = "1.3.0";
+    public const string Version = "1.4.0";
     public const int MaxPointBitDifferences = 6;
     public const int InvertedIndexShift = 2;
     public const double MaximumTimeSkipSeconds = 3.5;
@@ -281,15 +284,16 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
 
             var durSec = file.DurationMs / 1000.0;
             var (introWindowEnd, creditsStart) = ComputeSearchWindows(durSec);
-            var introFp = await ffmpeg.ExtractChromaprintAsync(file.CanonicalPath, 0, introWindowEnd, ct);
+            var introFp = await GetOrExtractFingerprintAsync(file, "intro", 0, introWindowEnd, ct);
             if (introFp.Length > 0)
             {
                 introFingerprints[file.MediaFileId] = introFp;
             }
 
-            if (durSec - creditsStart >= MinimumCreditsSeconds)
+            var creditsWinDur = durSec - creditsStart;
+            if (creditsWinDur >= MinimumCreditsSeconds)
             {
-                var creditsFp = await ffmpeg.ExtractChromaprintAsync(file.CanonicalPath, creditsStart, durSec - creditsStart, ct);
+                var creditsFp = await GetOrExtractFingerprintAsync(file, "credits", creditsStart, creditsWinDur, ct);
                 if (creditsFp.Length > 0)
                 {
                     creditsFingerprints[file.MediaFileId] = (creditsStart, creditsFp);
@@ -300,11 +304,24 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
         var candidates = new List<SegmentCandidate>();
         var detectedIntroEnds = new Dictionary<Guid, double>();
         var orderedFiles = context.Files.Where(f => f.DurationMs > 0).ToList();
+        var targetFilter = context.TargetFileIds;
 
-        // Compare across all season neighbors for Intro consensus (avoid stopping on first outlier pair)
+        // Compare across all season neighbors for Intro consensus.
+        // Non-target reference siblings that ALREADY have an Intro skip outer matching & FFmpeg snap-to-cut completely;
+        // non-target siblings still lacking an Intro run fast in-memory matching to support airing/cour backfill.
         for (var i = 0; i < orderedFiles.Count; i++)
         {
             var lhsFile = orderedFiles[i];
+            var isTarget = targetFilter is null || targetFilter.Contains(lhsFile.MediaFileId);
+            context.ExistingSegmentsByFile.TryGetValue(lhsFile.MediaFileId, out var lhsExisting);
+            var existingIntro = lhsExisting?.FirstOrDefault(s => s.Kind == SegmentKind.Intro);
+
+            if (!isTarget && existingIntro is not null)
+            {
+                detectedIntroEnds[lhsFile.MediaFileId] = existingIntro.EndSeconds;
+                continue;
+            }
+
             if (!introFingerprints.TryGetValue(lhsFile.MediaFileId, out var lhsFp))
             {
                 continue;
@@ -366,7 +383,9 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
             }
         }
 
-        // Compare across all season neighbors for Credits consensus + EOF FFT-tail snap
+        // Compare across all season neighbors for Credits consensus + EOF FFT-tail snap.
+        // Non-target reference siblings that ALREADY have Credits skip FFmpeg snap/silence calls while contributing
+        // their persisted tail-preview duration as read-only season corroboration evidence.
         var creditsEntries = new List<(
             MediaFileItem File,
             double DurationSeconds,
@@ -376,18 +395,50 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
             string? SnapNote,
             bool PinnedToEof,
             TailPreviewSplitCandidate? TailPreviewSplit)>();
+        var priorSiblingsTailPreviews = new Dictionary<Guid, TailPreviewSplitCandidate>();
+        var priorSiblingsEofCreditsCount = 0;
 
         var isAnimeSeason = context.Series?.IsAnime != false;
 
         for (var i = 0; i < orderedFiles.Count; i++)
         {
             var lhsFile = orderedFiles[i];
+            var durSec = lhsFile.DurationMs / 1000.0;
+            var isTarget = targetFilter is null || targetFilter.Contains(lhsFile.MediaFileId);
+            context.ExistingSegmentsByFile.TryGetValue(lhsFile.MediaFileId, out var lhsExisting);
+            var existingCredits = lhsExisting?.FirstOrDefault(s => s.Kind == SegmentKind.Credits);
+
+            if (!isTarget && existingCredits is not null)
+            {
+                var existingPreview = lhsExisting?.FirstOrDefault(s => s.Kind == SegmentKind.Preview);
+                if (existingPreview is not null &&
+                    durSec - existingPreview.EndSeconds <= 1.5 &&
+                    Math.Abs(existingPreview.StartSeconds - existingCredits.EndSeconds) <= 1.5)
+                {
+                    var pDur = existingPreview.EndSeconds - existingPreview.StartSeconds;
+                    if (pDur is >= TailPreviewMinDurationSeconds and <= TailPreviewMaxDurationSeconds)
+                    {
+                        priorSiblingsEofCreditsCount++;
+                        priorSiblingsTailPreviews[lhsFile.MediaFileId] = new TailPreviewSplitCandidate(
+                            existingPreview.StartSeconds,
+                            Math.Round(pDur, 3),
+                            TailPreviewMinSilenceGapSeconds,
+                            Math.Round(pDur, 3));
+                    }
+                }
+                else if (durSec - existingCredits.EndSeconds <= 1.0)
+                {
+                    priorSiblingsEofCreditsCount++;
+                }
+
+                continue;
+            }
+
             if (!creditsFingerprints.TryGetValue(lhsFile.MediaFileId, out var lhsCred))
             {
                 continue;
             }
 
-            var durSec = lhsFile.DurationMs / 1000.0;
             var maxDur = Math.Max(MinimumCreditsSeconds + 1, durSec - lhsCred.WindowStart - 1.0);
             var pairMatches = new List<SharedRegionMatch>();
             for (var j = 0; j < orderedFiles.Count; j++)
@@ -489,11 +540,15 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
         }
 
         // Require season-level corroboration before committing silence-separated tail preview splits
-        var eofCreditsCount = creditsEntries.Count(e => e.PinnedToEof);
+        var eofCreditsCount = priorSiblingsEofCreditsCount + creditsEntries.Count(e => e.PinnedToEof);
+        var combinedRawSplits = new Dictionary<Guid, TailPreviewSplitCandidate>(priorSiblingsTailPreviews);
+        foreach (var entry in creditsEntries.Where(e => e.TailPreviewSplit.HasValue))
+        {
+            combinedRawSplits[entry.File.MediaFileId] = entry.TailPreviewSplit!.Value;
+        }
+
         var confirmedTailSplits = ConfirmSeasonTailPreviews(
-            creditsEntries
-                .Where(e => e.TailPreviewSplit.HasValue)
-                .ToDictionary(e => e.File.MediaFileId, e => e.TailPreviewSplit!.Value),
+            combinedRawSplits,
             eofCreditsCount);
 
         foreach (var entry in creditsEntries)
@@ -548,6 +603,55 @@ public sealed class ChromaprintSeasonAnalyzer(FFmpegMediaProbeService ffmpeg) : 
         }
 
         return candidates;
+    }
+
+    private async Task<uint[]> GetOrExtractFingerprintAsync(
+        MediaFileItem file,
+        string windowKey,
+        double startSeconds,
+        double durationSeconds,
+        CancellationToken ct)
+    {
+        if (durationSeconds <= 1.0)
+        {
+            return [];
+        }
+
+        if (dataStore is not null)
+        {
+            var cached = await dataStore.Segments.GetAudioFingerprintAsync(
+                file.MediaFileId,
+                windowKey,
+                file.FileSizeBytes,
+                file.LastWriteUtc.UtcTicks,
+                startSeconds,
+                durationSeconds,
+                ct);
+            if (cached is not null && cached.Points.Length > 0)
+            {
+                return cached.Points;
+            }
+        }
+
+        var extracted = fingerprintExtractorOverride is not null
+            ? await fingerprintExtractorOverride(file, windowKey, startSeconds, durationSeconds, ct)
+            : await ffmpeg.ExtractChromaprintAsync(file.CanonicalPath, startSeconds, durationSeconds, ct);
+
+        if (extracted.Length > 0 && dataStore is not null)
+        {
+            await dataStore.Segments.UpsertAudioFingerprintAsync(new CachedAudioFingerprint
+            {
+                MediaFileId = file.MediaFileId,
+                WindowKey = windowKey,
+                FileSizeBytes = file.FileSizeBytes,
+                LastWriteUtcTicks = file.LastWriteUtc.UtcTicks,
+                WindowStartSeconds = startSeconds,
+                WindowDurationSeconds = durationSeconds,
+                Points = extracted
+            }, ct);
+        }
+
+        return extracted;
     }
 
     public static (double IntroWindowEnd, double CreditsWindowStart) ComputeSearchWindows(double durationSeconds)
@@ -1643,9 +1747,13 @@ public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : IS
 
 public sealed partial class SubtitleCueAnalyzer(FFmpegMediaProbeService ffmpeg) : ISegmentAnalyzer
 {
-    public const string Version = "1.0.0";
+    public const string Version = "1.1.0";
     public const double MinimumRecapSeconds = 15.0;
     public const double MaximumRecapSeconds = 120.0;
+    public const double MaximumSeriesRecapSeconds = 180.0;
+    public const double MinimumRecapEndingBlackSeconds = 1.5;
+    public const double RecapBlackScanExtensionSeconds = 2.0;
+    public const double DefaultFallbackRecapSpanSeconds = 45.0;
     public const double MinimumPreviewSeconds = 3.0;
     public const double MaximumPreviewSeconds = 90.0;
 
@@ -1673,16 +1781,176 @@ public sealed partial class SubtitleCueAnalyzer(FFmpegMediaProbeService ffmpeg) 
                 continue;
             }
 
-            results.AddRange(MatchCues(file.MediaFileId, file.DurationMs, cues));
+            double? existingIntroStart = null;
+            if (context.ExistingSegmentsByFile.TryGetValue(file.MediaFileId, out var existingSegs))
+            {
+                var intro = existingSegs
+                    .Where(s => s.Kind == SegmentKind.Intro)
+                    .OrderBy(s => s.StartSeconds)
+                    .FirstOrDefault();
+                existingIntroStart = intro?.StartSeconds;
+            }
+
+            IReadOnlyList<EmbeddedChapterInfo>? chapters = null;
+            IReadOnlyList<BlackIntervalInfo>? recapBlacks = null;
+
+            var durSec = file.DurationMs / 1000.0;
+            var recapWindowEnd = Math.Min(durSec * 0.25, 600.0);
+            var recapCue = cues
+                .Where(c => c.StartSeconds >= 0 && c.StartSeconds < recapWindowEnd)
+                .FirstOrDefault(c => SubtitleRecapRegex().IsMatch(c.CleanText));
+
+            if (recapCue is not null && File.Exists(file.CanonicalPath))
+            {
+                var probe = await ffmpeg.ProbeDurationAndChaptersAsync(file.CanonicalPath, ct);
+                chapters = probe?.Chapters;
+
+                var (_, earliestEnd, latestEnd) = ComputeRecapSearchBounds(recapCue.StartSeconds, durSec, existingIntroStart);
+                if (latestEnd >= earliestEnd &&
+                    (chapters is null || !chapters.Any(ch => ch.StartSeconds >= earliestEnd && ch.StartSeconds <= latestEnd)))
+                {
+                    // Upstream PR #1199: scan from cue range and extend RecapBlackScanExtensionSeconds (2.0s)
+                    // past latestEnd (capped at file duration) so a black fade into an Intro counts whole.
+                    var scanStart = Math.Max(0.0, earliestEnd - 1.0);
+                    var scanEnd = Math.Min(durSec, latestEnd + RecapBlackScanExtensionSeconds);
+                    if (scanEnd - scanStart >= 1.0)
+                    {
+                        try
+                        {
+                            recapBlacks = await ffmpeg.DetectBlackIntervalsAsync(
+                                file.CanonicalPath,
+                                scanStart,
+                                scanEnd - scanStart,
+                                minDurationSeconds: 0.4,
+                                accurateFrames: true,
+                                ct: ct);
+                        }
+                        catch
+                        {
+                            // Non-fatal: fall back to Intro boundary / conservative span
+                        }
+                    }
+                }
+            }
+
+            results.AddRange(MatchCues(
+                file.MediaFileId,
+                file.DurationMs,
+                cues,
+                chapters,
+                recapBlacks,
+                existingIntroStart));
         }
 
         return results;
     }
 
+    public static (double RecapStart, double EarliestEnd, double LatestEnd) ComputeRecapSearchBounds(
+        double cueStartSeconds,
+        double fileDurationSeconds,
+        double? existingIntroStartSeconds = null)
+    {
+        var recapStart = cueStartSeconds <= 5.0 ? 0.0 : cueStartSeconds;
+        var earliestEnd = cueStartSeconds + MinimumRecapSeconds;
+        var maxRecapSpan = fileDurationSeconds >= 2200.0 ? MaximumSeriesRecapSeconds : MaximumRecapSeconds;
+
+        // Upstream PR #1199: measure maximum recap duration relative to cueStart (not 0:00), and ignore any
+        // opening title sequence (Intro) that started at or before the recap cue.
+        var latestEnd = Math.Min(fileDurationSeconds, cueStartSeconds + maxRecapSpan);
+        if (existingIntroStartSeconds.HasValue && existingIntroStartSeconds.Value > cueStartSeconds + 1.0)
+        {
+            latestEnd = Math.Min(latestEnd, existingIntroStartSeconds.Value);
+        }
+
+        return (recapStart, earliestEnd, latestEnd);
+    }
+
+    public static double? ResolveRecapEndSeconds(
+        double cueStartSeconds,
+        double fileDurationSeconds,
+        IReadOnlyList<EmbeddedChapterInfo>? chapters = null,
+        IReadOnlyList<BlackIntervalInfo>? blackIntervals = null,
+        double? existingIntroStartSeconds = null)
+    {
+        var (recapStart, earliestEnd, latestEnd) = ComputeRecapSearchBounds(
+            cueStartSeconds,
+            fileDurationSeconds,
+            existingIntroStartSeconds);
+
+        if (latestEnd < earliestEnd)
+        {
+            return null;
+        }
+
+        // 1. Prefer exact embedded chapter boundary after the cue
+        if (chapters is { Count: > 0 })
+        {
+            var chapterMark = chapters
+                .Select(c => c.StartSeconds)
+                .Where(t => t >= earliestEnd && t <= latestEnd)
+                .OrderBy(t => t)
+                .FirstOrDefault();
+            if (chapterMark >= earliestEnd)
+            {
+                return Math.Round(chapterMark, 3);
+            }
+        }
+
+        var introFollowsCue = existingIntroStartSeconds.HasValue &&
+                              existingIntroStartSeconds.Value >= earliestEnd &&
+                              existingIntroStartSeconds.Value <= latestEnd + 0.5;
+
+        // 2. First qualifying ending black run starting at or before latestEnd (including runs that fade into Intro)
+        if (blackIntervals is not null)
+        {
+            foreach (var b in blackIntervals.OrderBy(x => x.StartSeconds))
+            {
+                if (b.StartSeconds < earliestEnd || b.StartSeconds > latestEnd)
+                {
+                    continue;
+                }
+
+                if (b.DurationSeconds >= MinimumRecapEndingBlackSeconds)
+                {
+                    return Math.Round(b.StartSeconds, 3);
+                }
+
+                // Short fade (>= 0.5s) landing right at the start of an ensuing Intro
+                if (introFollowsCue &&
+                    b.DurationSeconds >= 0.5 &&
+                    b.EndSeconds >= existingIntroStartSeconds!.Value - 0.5)
+                {
+                    return Math.Round(b.StartSeconds, 3);
+                }
+            }
+
+            if (introFollowsCue)
+            {
+                return Math.Round(existingIntroStartSeconds!.Value, 3);
+            }
+
+            // Black scan completed with no qualifying transition and no adjacent Intro -> fall back only if conservative window fits
+            var scannedFallback = Math.Min(latestEnd, cueStartSeconds + DefaultFallbackRecapSpanSeconds);
+            return scannedFallback - recapStart >= MinimumRecapSeconds ? Math.Round(scannedFallback, 3) : null;
+        }
+
+        // 3. Offline / pure unit-test fallback (no black-interval scan executed)
+        if (introFollowsCue)
+        {
+            return Math.Round(existingIntroStartSeconds!.Value, 3);
+        }
+
+        var estEnd = Math.Min(latestEnd, cueStartSeconds + DefaultFallbackRecapSpanSeconds);
+        return estEnd - recapStart >= MinimumRecapSeconds ? Math.Round(estEnd, 3) : null;
+    }
+
     public static IReadOnlyList<SegmentCandidate> MatchCues(
         Guid mediaFileId,
         long durationMs,
-        IReadOnlyList<SubtitleCueInfo> cues)
+        IReadOnlyList<SubtitleCueInfo> cues,
+        IReadOnlyList<EmbeddedChapterInfo>? chapters = null,
+        IReadOnlyList<BlackIntervalInfo>? blackIntervals = null,
+        double? existingIntroStartSeconds = null)
     {
         var output = new List<SegmentCandidate>();
         var durSec = durationMs / 1000.0;
@@ -1695,15 +1963,22 @@ public sealed partial class SubtitleCueAnalyzer(FFmpegMediaProbeService ffmpeg) 
 
         if (recapCue is not null)
         {
-            var estEnd = Math.Min(durSec, recapCue.StartSeconds + 45.0);
-            if (estEnd - recapCue.StartSeconds >= MinimumRecapSeconds)
+            var recapStart = recapCue.StartSeconds <= 5.0 ? 0.0 : recapCue.StartSeconds;
+            var resolvedEnd = ResolveRecapEndSeconds(
+                recapCue.StartSeconds,
+                durSec,
+                chapters,
+                blackIntervals,
+                existingIntroStartSeconds);
+
+            if (resolvedEnd.HasValue && resolvedEnd.Value - recapStart >= MinimumRecapSeconds)
             {
                 output.Add(new SegmentCandidate
                 {
                     MediaFileId = mediaFileId,
                     Kind = SegmentKind.Recap,
-                    StartSeconds = recapCue.StartSeconds <= 5.0 ? 0.0 : recapCue.StartSeconds,
-                    EndSeconds = estEnd,
+                    StartSeconds = recapStart,
+                    EndSeconds = resolvedEnd.Value,
                     DurationMs = durationMs,
                     Provenance = new SegmentProvenance
                     {

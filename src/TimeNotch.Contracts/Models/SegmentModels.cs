@@ -145,3 +145,59 @@ public static class DurationVariantMatcher
         return Math.Abs(fileDurationMs - candidateDurationMs) <= Math.Max(0, toleranceMs);
     }
 }
+
+public sealed record CachedAudioFingerprint
+{
+    public required Guid MediaFileId { get; init; }
+    public required string WindowKey { get; init; }
+    public required long FileSizeBytes { get; init; }
+    public required long LastWriteUtcTicks { get; init; }
+    public required double WindowStartSeconds { get; init; }
+    public required double WindowDurationSeconds { get; init; }
+    public required uint[] Points { get; init; }
+    public DateTimeOffset UpdatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+
+    public bool MatchesFileAndWindow(
+        long expectedFileSizeBytes,
+        long expectedLastWriteUtcTicks,
+        double expectedWindowStartSeconds,
+        double expectedWindowDurationSeconds) =>
+        Points.Length > 0 &&
+        FileSizeBytes == expectedFileSizeBytes &&
+        LastWriteUtcTicks == expectedLastWriteUtcTicks &&
+        Math.Abs(WindowStartSeconds - expectedWindowStartSeconds) <= 0.5 &&
+        Math.Abs(WindowDurationSeconds - expectedWindowDurationSeconds) <= 1.0;
+
+    public static byte[] EncodePoints(ReadOnlySpan<uint> points)
+    {
+        if (points.IsEmpty)
+        {
+            return [];
+        }
+
+        var bytes = new byte[points.Length * sizeof(uint)];
+        for (var i = 0; i < points.Length; i++)
+        {
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * sizeof(uint), sizeof(uint)), points[i]);
+        }
+
+        return bytes;
+    }
+
+    public static uint[] DecodePoints(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length < sizeof(uint))
+        {
+            return [];
+        }
+
+        var count = bytes.Length / sizeof(uint);
+        var points = new uint[count];
+        for (var i = 0; i < count; i++)
+        {
+            points[i] = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(i * sizeof(uint), sizeof(uint)));
+        }
+
+        return points;
+    }
+}

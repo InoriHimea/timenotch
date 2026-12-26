@@ -629,34 +629,8 @@ public sealed partial class TimeNotchEngine(
         var savedCanonical = 0;
         var projectedOps = 0;
         var targetIdSet = targetFiles.Select(f => f.MediaFileId).ToHashSet();
-
-        // Pre-clean segments in Rebuild modes before running analyzers
-        if (request.Mode is ScanExecutionMode.RebuildAuto or ScanExecutionMode.RebuildAll)
-        {
-            foreach (var f in targetFiles)
-            {
-                var prior = await dataStore.Segments.GetSegmentsForFileAsync(f.MediaFileId, ct);
-                foreach (var seg in prior)
-                {
-                    var isManual = seg.Provenance.OriginKind == SegmentOriginKind.ManualUser;
-                    if (isManual && (request.Mode == ScanExecutionMode.RebuildAuto || request.PreserveManualSegments))
-                    {
-                        continue;
-                    }
-
-                    await dataStore.Segments.DeleteCanonicalSegmentAsync(f.MediaFileId, seg.Kind, ct);
-                }
-
-                if (request.Mode == ScanExecutionMode.RebuildAll && !request.PreserveManualSegments)
-                {
-                    var tombstones = await dataStore.Tombstones.ListTombstonesAsync(f.MediaFileId, ct);
-                    foreach (var tb in tombstones)
-                    {
-                        await dataStore.Tombstones.RemoveTombstoneAsync(f.MediaFileId, tb.Kind, ct);
-                    }
-                }
-            }
-        }
+        var isRebuildMode = request.Mode is ScanExecutionMode.RebuildAuto or ScanExecutionMode.RebuildAll;
+        var clearManualAndTombstones = request.Mode == ScanExecutionMode.RebuildAll && !request.PreserveManualSegments;
 
         var registryConfig = RegistryConfigResolver.Resolve(
             await dataStore.Settings.GetRegistryConfigAsync(ct)).Config;
@@ -699,12 +673,34 @@ public sealed partial class TimeNotchEngine(
                 : $"分析批次 ({groupTargets.Count} 集)";
             onProgress?.Invoke(groupLabel, processedFiles, Math.Max(1, totalTargetFiles));
 
+            var dbExistingByFile = new Dictionary<Guid, IReadOnlyList<CanonicalSegment>>();
             var existingByFile = new Dictionary<Guid, IReadOnlyList<CanonicalSegment>>();
             var candidatesByFile = seasonContextFiles.ToDictionary(f => f.MediaFileId, _ => new List<SegmentCandidate>());
+            var backfilledSiblingIds = new HashSet<Guid>();
+            var backfilledSiblings = new List<MediaFileItem>();
 
             foreach (var f in seasonContextFiles)
             {
-                existingByFile[f.MediaFileId] = await dataStore.Segments.GetSegmentsForFileAsync(f.MediaFileId, ct);
+                var persisted = await dataStore.Segments.GetSegmentsForFileAsync(f.MediaFileId, ct);
+                dbExistingByFile[f.MediaFileId] = persisted;
+
+                // Upstream #1208 safety: never erase standing segments in the database before probing/arbitration
+                // completes. In Rebuild modes, filter the in-memory baseline passed to analyzers & arbiter instead,
+                // and atomically replace DB rows per file only after a valid analysis pass finishes.
+                if (isRebuildMode && targetIdSet.Contains(f.MediaFileId))
+                {
+                    existingByFile[f.MediaFileId] = clearManualAndTombstones
+                        ? []
+                        : persisted
+                            .Where(s => s.Provenance.OriginKind == SegmentOriginKind.ManualUser ||
+                                        (request.Mode == ScanExecutionMode.RebuildAuto &&
+                                         s.Provenance.VerificationState == SegmentVerificationState.UserVerified))
+                            .ToList();
+                }
+                else
+                {
+                    existingByFile[f.MediaFileId] = persisted;
+                }
             }
 
             // 1. Central Registry Pull (target files only)
@@ -822,15 +818,42 @@ public sealed partial class TimeNotchEngine(
                         group.Key.Season,
                         analyzerFiles,
                         effectiveExistingByFile,
-                        sharedOptions);
+                        sharedOptions,
+                        targetIdSet);
 
                     var found = await analyzer.AnalyzeBatchAsync(batchCtx, ct);
                     foreach (var c in found)
                     {
-                        if (targetIdSet.Contains(c.MediaFileId) && candidatesByFile.TryGetValue(c.MediaFileId, out var list))
+                        if (!candidatesByFile.TryGetValue(c.MediaFileId, out var list))
+                        {
+                            continue;
+                        }
+
+                        if (targetIdSet.Contains(c.MediaFileId))
                         {
                             list.Add(c);
                             totalCandidates++;
+                        }
+                        else if (request.Mode == ScanExecutionMode.Incremental &&
+                                 c.Kind is SegmentKind.Intro or SegmentKind.Credits or SegmentKind.Preview &&
+                                 existingByFile.TryGetValue(c.MediaFileId, out var sibExisting) &&
+                                 sibExisting.All(s => s.Kind != c.Kind) &&
+                                 !await dataStore.Tombstones.HasTombstoneAsync(c.MediaFileId, c.Kind, ct))
+                        {
+                            // Weekly airing / cour-transition backfill: a previously ingested sibling that lacked
+                            // Intro/Credits (e.g. S01E01 before S01E02 arrived, or E13 before E14 arrived) just
+                            // matched against the newly arrived episode -> promote for backfill arbitration & projection!
+                            list.Add(c);
+                            totalCandidates++;
+                            if (backfilledSiblingIds.Add(c.MediaFileId))
+                            {
+                                var sibFile = seasonContextFiles.FirstOrDefault(x => x.MediaFileId == c.MediaFileId);
+                                if (sibFile is not null)
+                                {
+                                    backfilledSiblings.Add(sibFile);
+                                    totalTargetFiles++;
+                                }
+                            }
                         }
                     }
                 }
@@ -873,19 +896,62 @@ public sealed partial class TimeNotchEngine(
                 }
             }
 
-            // 5. Build season-level consensus profile & run Provenance Arbitration + Projection (target files only!)
+            // 5. Build season-level consensus profile & run Provenance Arbitration + Projection (target & backfilled files!)
             var seasonConsensus = BuildSeasonConsensusProfile(seasonContextFiles, existingByFile, candidatesByFile);
+            var filesToCommit = groupTargets
+                .Concat(backfilledSiblings)
+                .OrderBy(x => x.EpisodeNumber ?? int.MaxValue)
+                .ToList();
 
-            foreach (var f in groupTargets)
+            foreach (var f in filesToCommit)
             {
                 var latestFile = await dataStore.MediaCatalog.GetMediaFileAsync(f.MediaFileId, ct) ?? f;
                 var fileCandidates = candidatesByFile[f.MediaFileId];
+                var dbPriorSegments = dbExistingByFile.TryGetValue(latestFile.MediaFileId, out var dbPrior) ? dbPrior : [];
+                var isBackfilledSibling = backfilledSiblingIds.Contains(latestFile.MediaFileId);
+
+                // Upstream #1208 inconclusive probe guard: never erase standing DB segments during a rebuild when
+                // the media file is currently unreachable/offline on the mount and produced zero replacement candidates.
+                if (isRebuildMode &&
+                    dbPriorSegments.Count > 0 &&
+                    fileCandidates.Count == 0 &&
+                    !File.Exists(latestFile.CanonicalPath))
+                {
+                    warnings.Add($"跳过重建 {latestFile.Title}：媒体文件暂不可访问（{latestFile.CanonicalPath}），已保留原有 {dbPriorSegments.Count} 条片段。");
+                    processedFiles++;
+                    onProgress?.Invoke(groupLabel, processedFiles, Math.Max(1, totalTargetFiles));
+                    continue;
+                }
+
                 if (fileCandidates.Count > 0)
                 {
-                    await dataStore.Segments.SaveCandidatesAsync(latestFile.MediaFileId, fileCandidates, ct);
+                    if (isBackfilledSibling)
+                    {
+                        var priorCands = await dataStore.Segments.GetCandidatesForFileAsync(latestFile.MediaFileId, ct);
+                        var backfilledKinds = fileCandidates.Select(c => c.Kind).ToHashSet();
+                        var mergedCands = priorCands
+                            .Where(c => !(backfilledKinds.Contains(c.Kind) &&
+                                          c.Provenance.ProviderId.StartsWith("analyzer.chromaprint", StringComparison.OrdinalIgnoreCase)))
+                            .Concat(fileCandidates)
+                            .ToList();
+                        await dataStore.Segments.SaveCandidatesAsync(latestFile.MediaFileId, mergedCands, ct);
+                    }
+                    else
+                    {
+                        await dataStore.Segments.SaveCandidatesAsync(latestFile.MediaFileId, fileCandidates, ct);
+                    }
                 }
 
                 var tombstones = await dataStore.Tombstones.ListTombstonesAsync(latestFile.MediaFileId, ct);
+                if (clearManualAndTombstones && tombstones.Count > 0)
+                {
+                    foreach (var tb in tombstones)
+                    {
+                        await dataStore.Tombstones.RemoveTombstoneAsync(latestFile.MediaFileId, tb.Kind, ct);
+                    }
+                    tombstones = [];
+                }
+
                 var tombstonedKinds = tombstones.Select(t => t.Kind).ToHashSet();
 
                 var outcome = ProvenanceArbiter.ArbitrateForFile(
@@ -897,10 +963,10 @@ public sealed partial class TimeNotchEngine(
                     seasonConsensus);
 
                 var winningKinds = outcome.WinningSegments.Select(w => w.Kind).ToHashSet();
-                foreach (var priorSeg in existingByFile[latestFile.MediaFileId])
+                foreach (var priorSeg in dbPriorSegments)
                 {
-                    if (priorSeg.Provenance.OriginKind != SegmentOriginKind.ManualUser &&
-                        !winningKinds.Contains(priorSeg.Kind))
+                    var protectManual = priorSeg.Provenance.OriginKind == SegmentOriginKind.ManualUser && !clearManualAndTombstones;
+                    if (!protectManual && !winningKinds.Contains(priorSeg.Kind))
                     {
                         await dataStore.Segments.DeleteCanonicalSegmentAsync(latestFile.MediaFileId, priorSeg.Kind, ct);
                     }

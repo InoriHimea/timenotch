@@ -56,6 +56,18 @@ public sealed class JellyfinSegmentConnector(
     Func<HttpClient> httpClientFactory) : ISegmentConnector
 {
     private const long TicksPerSecond = 10_000_000L;
+    private static readonly TimeSpan SeriesCacheTtl = TimeSpan.FromMinutes(2);
+    private readonly ConcurrentDictionary<string, (DateTimeOffset LoadedAtUtc, string? JellyfinSeriesId)> _seriesIdCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (DateTimeOffset LoadedAtUtc, List<JellyfinEpisodeEntry> Episodes)> _seriesEpisodesCache = new(StringComparer.Ordinal);
+
+    private sealed record JellyfinEpisodeEntry(
+        string Id,
+        string? Path,
+        string? Name,
+        string? SeriesName,
+        int? SeasonNumber,
+        int? EpisodeNumber);
+
     public string PluginId => "connector.jellyfin";
     public string DisplayName => "Jellyfin Media Server";
 
@@ -96,24 +108,368 @@ public sealed class JellyfinSegmentConnector(
         var targetPath = mount is not null
             ? pathRemapper.MapHubToTarget(file.CanonicalPath, mount, config.ConnectorId)
             : file.CanonicalPath;
+        var normTargetPath = NormalizePath(targetPath);
+        var fileName = Path.GetFileName(normTargetPath);
 
+        // 1. Series-scoped resolution (prevents cross-series S01E01 collisions on generic titles like "第1话"
+        //    and succeeds even when file.Title is an unscraped release filename without .nfo).
+        if (file.MediaKind != MediaKind.Movie && series is not null)
+        {
+            var jfSeriesId = await TryResolveJellyfinSeriesIdAsync(client, config, series, mount, pathRemapper, ct);
+            if (!string.IsNullOrWhiteSpace(jfSeriesId))
+            {
+                var episodes = await GetOrLoadSeriesEpisodesAsync(client, config, jfSeriesId, ct);
+                var matchedInSeries = MatchWithinVerifiedSeries(episodes, file, normTargetPath, fileName);
+                if (matchedInSeries is not null)
+                {
+                    return matchedInSeries;
+                }
+            }
+        }
+
+        // 2. Direct /Items query (Movies, standalone files, or minimal/mock Jellyfin servers) with strict
+        //    two-phase matching: Phase A checks exact Path across ALL items first; Phase B enforces SeriesName guard.
         var includeType = file.MediaKind == MediaKind.Movie ? "Movie" : "Episode";
-        var searchTerm = Uri.EscapeDataString(file.Title);
-        var url = $"/Items?Recursive=true&IncludeItemTypes={includeType}&Fields=ProviderIds,Path&Limit=50&SearchTerm={searchTerm}";
+        var searchTerms = new List<string>();
+        if (!string.IsNullOrWhiteSpace(file.Title))
+        {
+            searchTerms.Add(file.Title);
+        }
 
-        var resp = await client.GetAsync(url, ct);
-        if (!resp.IsSuccessStatusCode)
+        var fallbackSeriesTitle = series?.Title ?? file.SeriesTitle;
+        if (file.MediaKind != MediaKind.Movie &&
+            !string.IsNullOrWhiteSpace(fallbackSeriesTitle) &&
+            !searchTerms.Contains(fallbackSeriesTitle, StringComparer.OrdinalIgnoreCase))
+        {
+            searchTerms.Add(fallbackSeriesTitle);
+        }
+
+        var expectedSeriesTitles = new[] { series?.Title, series?.OriginalTitle, series?.EnglishTitle, file.SeriesTitle }
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Select(NormalizeTitleKey)
+            .Where(t => t.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var rawTerm in searchTerms)
+        {
+            var url = $"/Items?Recursive=true&IncludeItemTypes={includeType}&Fields=ProviderIds,Path,SeriesName,OriginalTitle&Limit=50&SearchTerm={Uri.EscapeDataString(rawTerm)}";
+            using var resp = await client.GetAsync(url, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                continue;
+            }
+
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("Items", out var items) || items.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+
+            var binding = MatchDirectSearchItems(items, series, file, normTargetPath, expectedSeriesTitles);
+            if (binding is not null)
+            {
+                return binding;
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<string?> TryResolveJellyfinSeriesIdAsync(
+        HttpClient client,
+        ConnectorInstanceConfig config,
+        MediaSeries series,
+        StorageMountConfig? mount,
+        IPathRemapper pathRemapper,
+        CancellationToken ct)
+    {
+        var cacheKey = $"{config.ConnectorId}|{config.BaseUrl}|{series.SeriesId:N}";
+        if (_seriesIdCache.TryGetValue(cacheKey, out var cached) &&
+            DateTimeOffset.UtcNow - cached.LoadedAtUtc < SeriesCacheTtl)
+        {
+            return cached.JellyfinSeriesId;
+        }
+
+        var mappedSeriesRoot = !string.IsNullOrWhiteSpace(series.RootPath)
+            ? NormalizePath(mount is not null
+                ? pathRemapper.MapHubToTarget(series.RootPath, mount, config.ConnectorId)
+                : series.RootPath)
+            : null;
+
+        var wantedTitles = new[] { series.Title, series.OriginalTitle, series.EnglishTitle }
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Select(NormalizeTitleKey)
+            .Where(t => t.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var queries = new List<string>();
+        var providerFilters = new List<string>();
+        if (!string.IsNullOrWhiteSpace(series.ProviderIds.TmdbId)) providerFilters.Add($"tmdb.{series.ProviderIds.TmdbId.Trim()}");
+        if (!string.IsNullOrWhiteSpace(series.ProviderIds.TvdbId)) providerFilters.Add($"tvdb.{series.ProviderIds.TvdbId.Trim()}");
+        if (!string.IsNullOrWhiteSpace(series.ProviderIds.ImdbId)) providerFilters.Add($"imdb.{series.ProviderIds.ImdbId.Trim()}");
+        if (providerFilters.Count > 0)
+        {
+            queries.Add($"/Items?Recursive=true&IncludeItemTypes=Series&Fields=ProviderIds,Path,OriginalTitle&Limit=25&AnyProviderIdEquals={Uri.EscapeDataString(string.Join(',', providerFilters))}");
+        }
+
+        foreach (var title in new[] { series.Title, series.OriginalTitle }.Where(t => !string.IsNullOrWhiteSpace(t)).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            queries.Add($"/Items?Recursive=true&IncludeItemTypes=Series&Fields=ProviderIds,Path,OriginalTitle&Limit=25&SearchTerm={Uri.EscapeDataString(title!)}");
+        }
+
+        string? resolvedId = null;
+        foreach (var url in queries)
+        {
+            using var resp = await client.GetAsync(url, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                continue;
+            }
+
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+            if (!doc.RootElement.TryGetProperty("Items", out var arr) || arr.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+
+            string? byProviderId = null;
+            string? byPath = null;
+            var byTitle = new List<string>();
+
+            foreach (var item in arr.EnumerateArray())
+            {
+                // Only treat actual Series containers as series matches (mock servers may return Episode rows for all /Items requests)
+                var itemType = item.TryGetProperty("Type", out var typeEl) ? typeEl.GetString() : null;
+                if (!string.Equals(itemType, "Series", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var id = item.TryGetProperty("Id", out var idEl) ? idEl.GetString() : null;
+                if (string.IsNullOrWhiteSpace(id))
+                {
+                    continue;
+                }
+
+                if (ProviderIdsMatch(item, series.ProviderIds))
+                {
+                    byProviderId ??= id;
+                }
+
+                var itemPath = item.TryGetProperty("Path", out var pEl) ? pEl.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(mappedSeriesRoot) &&
+                    !string.IsNullOrWhiteSpace(itemPath) &&
+                    string.Equals(NormalizePath(itemPath), mappedSeriesRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    byPath ??= id;
+                }
+
+                var name = item.TryGetProperty("Name", out var nEl) ? nEl.GetString() : null;
+                var orig = item.TryGetProperty("OriginalTitle", out var oEl) ? oEl.GetString() : null;
+                if ((!string.IsNullOrWhiteSpace(name) && wantedTitles.Contains(NormalizeTitleKey(name))) ||
+                    (!string.IsNullOrWhiteSpace(orig) && wantedTitles.Contains(NormalizeTitleKey(orig))))
+                {
+                    byTitle.Add(id);
+                }
+            }
+
+            resolvedId = byProviderId ?? byPath ?? (byTitle.Count == 1 ? byTitle[0] : null);
+            if (!string.IsNullOrWhiteSpace(resolvedId))
+            {
+                break;
+            }
+        }
+
+        _seriesIdCache[cacheKey] = (DateTimeOffset.UtcNow, resolvedId);
+        return resolvedId;
+    }
+
+    private async Task<List<JellyfinEpisodeEntry>> GetOrLoadSeriesEpisodesAsync(
+        HttpClient client,
+        ConnectorInstanceConfig config,
+        string jellyfinSeriesId,
+        CancellationToken ct)
+    {
+        var cacheKey = $"{config.ConnectorId}|{config.BaseUrl}|{jellyfinSeriesId}";
+        if (_seriesEpisodesCache.TryGetValue(cacheKey, out var cached) &&
+            DateTimeOffset.UtcNow - cached.LoadedAtUtc < SeriesCacheTtl)
+        {
+            return cached.Episodes;
+        }
+
+        var list = new List<JellyfinEpisodeEntry>();
+        var url = $"/Items?ParentId={Uri.EscapeDataString(jellyfinSeriesId)}&Recursive=true&IncludeItemTypes=Episode&Fields=ProviderIds,Path,SeriesName&Limit=500";
+        using var resp = await client.GetAsync(url, ct);
+        if (resp.IsSuccessStatusCode)
+        {
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+            if (doc.RootElement.TryGetProperty("Items", out var items) && items.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var el in items.EnumerateArray())
+                {
+                    var id = el.TryGetProperty("Id", out var idEl) ? idEl.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(id))
+                    {
+                        continue;
+                    }
+
+                    list.Add(new JellyfinEpisodeEntry(
+                        Id: id,
+                        Path: el.TryGetProperty("Path", out var pEl) ? pEl.GetString() : null,
+                        Name: el.TryGetProperty("Name", out var nEl) ? nEl.GetString() : null,
+                        SeriesName: el.TryGetProperty("SeriesName", out var snEl) ? snEl.GetString() : null,
+                        SeasonNumber: el.TryGetProperty("ParentIndexNumber", out var sEl) && sEl.ValueKind == JsonValueKind.Number ? sEl.GetInt32() : null,
+                        EpisodeNumber: el.TryGetProperty("IndexNumber", out var eEl) && eEl.ValueKind == JsonValueKind.Number ? eEl.GetInt32() : null));
+                }
+            }
+        }
+
+        if (list.Count > 0)
+        {
+            _seriesEpisodesCache[cacheKey] = (DateTimeOffset.UtcNow, list);
+        }
+
+        return list;
+    }
+
+    private static TargetMediaBinding? MatchWithinVerifiedSeries(
+        List<JellyfinEpisodeEntry> episodes,
+        MediaFileItem file,
+        string normTargetPath,
+        string fileName)
+    {
+        if (episodes.Count == 0)
         {
             return null;
         }
 
-        using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
-        if (!doc.RootElement.TryGetProperty("Items", out var items) || items.ValueKind != JsonValueKind.Array)
+        // 1. Exact mapped path or relative suffix match
+        var byPath = episodes.FirstOrDefault(e =>
+            !string.IsNullOrWhiteSpace(e.Path) && PathsMatch(e.Path!, normTargetPath, file.RelativePath));
+        if (byPath is not null)
+        {
+            return new TargetMediaBinding(byPath.Id, null, "path");
+        }
+
+        // 2. Unique filename match within this series
+        if (!string.IsNullOrWhiteSpace(fileName))
+        {
+            var byFile = episodes
+                .Where(e => !string.IsNullOrWhiteSpace(e.Path) &&
+                            string.Equals(Path.GetFileName(NormalizePath(e.Path!)), fileName, StringComparison.OrdinalIgnoreCase))
+                .Take(2)
+                .ToList();
+            if (byFile.Count == 1)
+            {
+                return new TargetMediaBinding(byFile[0].Id, null, "jellyfin_series_filename");
+            }
+        }
+
+        // 3. Unique (Season, Episode) match within this verified series
+        if (file.SeasonNumber.HasValue && file.EpisodeNumber.HasValue)
+        {
+            var bySe = episodes
+                .Where(e => e.SeasonNumber == file.SeasonNumber && e.EpisodeNumber == file.EpisodeNumber)
+                .Take(2)
+                .ToList();
+            if (bySe.Count == 1)
+            {
+                return new TargetMediaBinding(bySe[0].Id, null, "season_episode");
+            }
+        }
+
+        return null;
+    }
+
+    private static TargetMediaBinding? MatchDirectSearchItems(
+        JsonElement items,
+        MediaSeries? series,
+        MediaFileItem file,
+        string normTargetPath,
+        HashSet<string> expectedSeriesTitles)
+    {
+        var parsed = items.EnumerateArray().ToList();
+        if (parsed.Count == 0)
         {
             return null;
         }
 
-        foreach (var item in items.EnumerateArray())
+        // Phase A: Check exact mapped path (and qualified relative path suffix) across ALL returned items FIRST
+        foreach (var item in parsed)
+        {
+            var id = item.TryGetProperty("Id", out var idEl) ? idEl.GetString() : null;
+            var jfPath = item.TryGetProperty("Path", out var pEl) ? pEl.GetString() : null;
+            if (!string.IsNullOrWhiteSpace(id) &&
+                !string.IsNullOrWhiteSpace(jfPath) &&
+                string.Equals(NormalizePath(jfPath), normTargetPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return new TargetMediaBinding(id, null, "path");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(file.RelativePath) &&
+            (file.RelativePath.Contains('/') || file.RelativePath.Contains('\\')))
+        {
+            var relMatches = new List<string>();
+            foreach (var item in parsed)
+            {
+                var id = item.TryGetProperty("Id", out var idEl) ? idEl.GetString() : null;
+                var jfPath = item.TryGetProperty("Path", out var pEl) ? pEl.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(id) &&
+                    !string.IsNullOrWhiteSpace(jfPath) &&
+                    PathsMatch(jfPath, normTargetPath, file.RelativePath))
+                {
+                    relMatches.Add(id);
+                }
+            }
+
+            if (relMatches.Count == 1)
+            {
+                return new TargetMediaBinding(relMatches[0], null, "path");
+            }
+        }
+
+        // Phase B: Movie provider/title match OR Series-guarded (Season, Episode) match
+        if (file.MediaKind == MediaKind.Movie)
+        {
+            var targetIds = series?.ProviderIds.HasAny == true ? series.ProviderIds : file.EpisodeProviderIds;
+            foreach (var item in parsed)
+            {
+                var id = item.TryGetProperty("Id", out var idEl) ? idEl.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(id) && ProviderIdsMatch(item, targetIds))
+                {
+                    return new TargetMediaBinding(id, null, "provider_id");
+                }
+            }
+
+            var wantedMovieKey = NormalizeTitleKey(file.Title);
+            if (wantedMovieKey.Length > 0)
+            {
+                var movieMatches = parsed
+                    .Select(el => (
+                        Id: el.TryGetProperty("Id", out var idEl) ? idEl.GetString() : null,
+                        Name: el.TryGetProperty("Name", out var nEl) ? nEl.GetString() : null))
+                    .Where(x => !string.IsNullOrWhiteSpace(x.Id) &&
+                                !string.IsNullOrWhiteSpace(x.Name) &&
+                                NormalizeTitleKey(x.Name) == wantedMovieKey)
+                    .Take(2)
+                    .ToList();
+                if (movieMatches.Count == 1)
+                {
+                    return new TargetMediaBinding(movieMatches[0].Id!, null, "movie_title");
+                }
+            }
+
+            return null;
+        }
+
+        if (!file.SeasonNumber.HasValue || !file.EpisodeNumber.HasValue)
+        {
+            return null;
+        }
+
+        var seCandidates = new List<string>();
+        foreach (var item in parsed)
         {
             var id = item.TryGetProperty("Id", out var idEl) ? idEl.GetString() : null;
             if (string.IsNullOrWhiteSpace(id))
@@ -121,22 +477,102 @@ public sealed class JellyfinSegmentConnector(
                 continue;
             }
 
-            var jfPath = item.TryGetProperty("Path", out var pEl) ? pEl.GetString() : null;
-            if (!string.IsNullOrWhiteSpace(jfPath) &&
-                string.Equals(NormalizePath(jfPath), NormalizePath(targetPath), StringComparison.OrdinalIgnoreCase))
-            {
-                return new TargetMediaBinding(id, null, "path");
-            }
-
             var season = item.TryGetProperty("ParentIndexNumber", out var sEl) && sEl.ValueKind == JsonValueKind.Number ? sEl.GetInt32() : (int?)null;
             var episode = item.TryGetProperty("IndexNumber", out var eEl) && eEl.ValueKind == JsonValueKind.Number ? eEl.GetInt32() : (int?)null;
-            if (season == file.SeasonNumber && episode == file.EpisodeNumber)
+            if (season != file.SeasonNumber || episode != file.EpisodeNumber)
             {
-                return new TargetMediaBinding(id, null, "season_episode");
+                continue;
+            }
+
+            // Anti-cross-series guard: if Jellyfin specifies SeriesName and we know our series title(s),
+            // reject items belonging to a different series!
+            var itemSeriesName = item.TryGetProperty("SeriesName", out var snEl) ? snEl.GetString() : null;
+            if (!string.IsNullOrWhiteSpace(itemSeriesName) &&
+                expectedSeriesTitles.Count > 0 &&
+                !expectedSeriesTitles.Contains(NormalizeTitleKey(itemSeriesName)))
+            {
+                continue;
+            }
+
+            seCandidates.Add(id);
+        }
+
+        return seCandidates.Count == 1
+            ? new TargetMediaBinding(seCandidates[0], null, "season_episode")
+            : null;
+    }
+
+    private static bool ProviderIdsMatch(JsonElement item, ExternalProviderIds expected)
+    {
+        if (!expected.HasAny ||
+            !item.TryGetProperty("ProviderIds", out var pids) ||
+            pids.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        foreach (var prop in pids.EnumerateObject())
+        {
+            var val = prop.Value.ValueKind == JsonValueKind.String ? prop.Value.GetString() : prop.Value.ToString();
+            if (string.IsNullOrWhiteSpace(val))
+            {
+                continue;
+            }
+
+            if (prop.Name.Equals("Tmdb", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(expected.TmdbId) &&
+                string.Equals(val.Trim(), expected.TmdbId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (prop.Name.Equals("Tvdb", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(expected.TvdbId) &&
+                string.Equals(val.Trim(), expected.TvdbId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (prop.Name.Equals("Imdb", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(expected.ImdbId) &&
+                string.Equals(val.Trim(), expected.ImdbId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
             }
         }
 
-        return null;
+        return false;
+    }
+
+    private static bool PathsMatch(string remotePath, string normTargetPath, string relativePath)
+    {
+        var normRemote = NormalizePath(remotePath);
+        if (string.Equals(normRemote, normTargetPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(relativePath))
+        {
+            var normRel = "/" + relativePath.Replace('\\', '/').TrimStart('/');
+            if (normRemote.EndsWith(normRel, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string NormalizeTitleKey(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        var sb = new StringBuilder(raw.Length);
+        foreach (var ch in raw)
+        {
+            if (char.IsLetterOrDigit(ch)) sb.Append(char.ToLowerInvariant(ch));
+        }
+        return sb.ToString();
     }
 
     public async Task<IReadOnlyList<SegmentCandidate>> PullExistingSegmentsAsync(

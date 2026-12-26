@@ -137,6 +137,18 @@ internal sealed class PgKeyValueSettingEntity
     public DateTimeOffset UpdatedAtUtc { get; set; }
 }
 
+internal sealed class PgAudioFingerprintCacheEntity
+{
+    public Guid MediaFileId { get; set; }
+    public string WindowKey { get; set; } = "";
+    public long FileSizeBytes { get; set; }
+    public long LastWriteUtcTicks { get; set; }
+    public double WindowStartSeconds { get; set; }
+    public double WindowDurationSeconds { get; set; }
+    public byte[] PointsBlob { get; set; } = [];
+    public DateTimeOffset UpdatedAtUtc { get; set; }
+}
+
 internal sealed class TimeNotchPostgresDbContext(
     DbContextOptions<TimeNotchPostgresDbContext> options,
     string schema) : DbContext(options)
@@ -148,6 +160,7 @@ internal sealed class TimeNotchPostgresDbContext(
     public DbSet<PgTombstoneEntity> Tombstones => Set<PgTombstoneEntity>();
     public DbSet<PgProjectionJournalEntity> ProjectionJournals => Set<PgProjectionJournalEntity>();
     public DbSet<PgKeyValueSettingEntity> Settings => Set<PgKeyValueSettingEntity>();
+    public DbSet<PgAudioFingerprintCacheEntity> AudioFingerprints => Set<PgAudioFingerprintCacheEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -209,6 +222,13 @@ internal sealed class TimeNotchPostgresDbContext(
             e.ToTable("tn_settings");
             e.HasKey(x => x.Key);
             e.Property(x => x.ValueJson).HasColumnType("jsonb");
+        });
+
+        modelBuilder.Entity<PgAudioFingerprintCacheEntity>(e =>
+        {
+            e.ToTable("tn_audio_fingerprints");
+            e.HasKey(x => new { x.MediaFileId, x.WindowKey });
+            e.HasIndex(x => x.MediaFileId);
         });
     }
 }
@@ -613,6 +633,88 @@ public sealed class PostgresDataStoreProvider :
             db.CanonicalSegments.RemoveRange(rows);
             await db.SaveChangesAsync(ct);
         }
+    }
+
+    public async Task<CachedAudioFingerprint?> GetAudioFingerprintAsync(
+        Guid mediaFileId,
+        string windowKey,
+        long expectedFileSizeBytes,
+        long expectedLastWriteUtcTicks,
+        double expectedWindowStartSeconds,
+        double expectedWindowDurationSeconds,
+        CancellationToken ct = default)
+    {
+        await using var db = CreateDb();
+        var normKey = windowKey.Trim().ToLowerInvariant();
+        var row = await db.AudioFingerprints.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.MediaFileId == mediaFileId && x.WindowKey == normKey, ct);
+        if (row is null || row.PointsBlob.Length < sizeof(uint))
+        {
+            return null;
+        }
+
+        var entry = new CachedAudioFingerprint
+        {
+            MediaFileId = row.MediaFileId,
+            WindowKey = row.WindowKey,
+            FileSizeBytes = row.FileSizeBytes,
+            LastWriteUtcTicks = row.LastWriteUtcTicks,
+            WindowStartSeconds = row.WindowStartSeconds,
+            WindowDurationSeconds = row.WindowDurationSeconds,
+            Points = CachedAudioFingerprint.DecodePoints(row.PointsBlob),
+            UpdatedAtUtc = row.UpdatedAtUtc
+        };
+
+        return entry.MatchesFileAndWindow(
+            expectedFileSizeBytes,
+            expectedLastWriteUtcTicks,
+            expectedWindowStartSeconds,
+            expectedWindowDurationSeconds)
+            ? entry
+            : null;
+    }
+
+    public async Task UpsertAudioFingerprintAsync(
+        CachedAudioFingerprint entry,
+        CancellationToken ct = default)
+    {
+        if (entry.Points.Length == 0)
+        {
+            return;
+        }
+
+        await using var db = CreateDb();
+        var normKey = entry.WindowKey.Trim().ToLowerInvariant();
+        var blob = CachedAudioFingerprint.EncodePoints(entry.Points);
+        var now = DateTimeOffset.UtcNow;
+
+        var existing = await db.AudioFingerprints
+            .FirstOrDefaultAsync(x => x.MediaFileId == entry.MediaFileId && x.WindowKey == normKey, ct);
+        if (existing is null)
+        {
+            db.AudioFingerprints.Add(new PgAudioFingerprintCacheEntity
+            {
+                MediaFileId = entry.MediaFileId,
+                WindowKey = normKey,
+                FileSizeBytes = entry.FileSizeBytes,
+                LastWriteUtcTicks = entry.LastWriteUtcTicks,
+                WindowStartSeconds = entry.WindowStartSeconds,
+                WindowDurationSeconds = entry.WindowDurationSeconds,
+                PointsBlob = blob,
+                UpdatedAtUtc = now
+            });
+        }
+        else
+        {
+            existing.FileSizeBytes = entry.FileSizeBytes;
+            existing.LastWriteUtcTicks = entry.LastWriteUtcTicks;
+            existing.WindowStartSeconds = entry.WindowStartSeconds;
+            existing.WindowDurationSeconds = entry.WindowDurationSeconds;
+            existing.PointsBlob = blob;
+            existing.UpdatedAtUtc = now;
+        }
+
+        await db.SaveChangesAsync(ct);
     }
 
     // ------------------------------------------------------------------------

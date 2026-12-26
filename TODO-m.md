@@ -185,3 +185,9 @@
 - 根因排查：针对现网真实番剧《冰劍的魔術師將要統一世界》S02（6/9 对手集 OP 前段压台词导致 `SelectConsensusMatch` 中心点拆簇 + 中位数单向截断，干净集 S02E10 丢失前 39s OP）与《和沒有信徒的女神大人一起攻略異世界》/《偵探已經，死了。 S02》（90s ED + 1.5–2.35s 静音谷 + 5s 固定音效下集预告卡被 Chromaprint 桥接吞入 94.6s Credits，且 `PreviewMinSpanSec=5.0s` 与 `eofSnapWindowSec` 拦截 3–5s 短预告）完成逐帧/逐点指纹实证定位。
 - 算法与护栏修复：升级 `ChromaprintSeasonAnalyzer` 至 `v1.3.0`（重叠连通聚类 + 严格多数紧密带宽/双集背书外包络边界解析；`ShouldSnapCreditsToEof` 校验指纹尾部截止距离；新增 `TrySplitSwallowedTailPreview` + 全季一致性背书 `ConfirmSeasonTailPreviews` 输出 `analyzer.chromaprint_tail_preview`）；统一 `Preview` 最小时长护栏与字幕/派生下限至 `3.0s`，并在 `ProvenanceArbiter` 明确其优先级位于章节与字幕预告之下。
 - 验证与发版：新增 6 组真实场景回归单测，`.NET 10` 全套 **101/101 通过**；版本号升至 `1.2.4` 并打 tag `v1.2.4` 推送发版（Unraid 现网待用户明确许可后升级重分析验收）。
+
+## [已完成／全套单测与发版流水线已验证] T-033 — v1.2.5 追番缺口自动回填、Chromaprint 指纹缓存、Jellyfin 防串台与上游核心修复移植（2026-12-26）
+
+- 追番回填与阵列降载：在 SQLite / PostgreSQL 双存储插件新增幂等建表的 `AudioFingerprints` / `tn_audio_fingerprints` 二进制指纹缓存（按文件大小、修改时间与窗口自动失效），在 `AnalysisBatchContext` 引入 `TargetFileIds` 跳过已完备旧集的冗余 FFmpeg 切点精修（零唤醒 Unraid 休眠旧盘），并在新集入库解锁同季缺口集（如 `E01→E02` 或换曲 `E13→E14`）时自动提权回填仲裁与多端投射。
+- 连接器与上游 `intro-skipper` 同步：重构 `JellyfinSegmentConnector` 为「剧集 ProviderId/标题定界 → `ParentId` 分集匹配 + 全列表路径优先与 `SeriesName` 防串台」两阶段解析；修复 `SignalStatLineRegex` 漏写 `YAVG` 缺陷，并完整移植上游 `#1175/#1176`（滤镜 token 日志隔离与黑场区间裁剪防标签伪造）、`#1210`（HEVC Dolby Vision RPU `-bsf:v filter_units=remove_types=62` 容错重试）、`#1208`（挂载离线/仲裁完成前禁止提前抹除旧片段）及 PR `#1199`（字幕前情提要按章节与 `+2s` 黑场转场定位终点替代 `+45s` 硬编码），同步补齐 Linux 分析扫描 VAAPI 渲染节点识别。
+- 验证与发版：新增 `Batch1UpstreamSyncAndBackfillTests`（覆盖旧库平滑升级、追番回填与零重复提取、离线保护、日志防伪与 DV 重试、PR `#1199` 双场景与 Jellyfin 防串台），`.NET 10` 全套 **107/107 通过**，前端 Vitest **6/6** 与中央库校验 **4/4** 全绿；发布 `v1.2.5`。

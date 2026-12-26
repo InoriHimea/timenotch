@@ -2,6 +2,36 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.2.5] - 2026-12-26
+
+Weekly airing season-gap auto-backfill, persistent SQLite/PostgreSQL Chromaprint fingerprint caching (eliminating spun-down Unraid array disk wakeups), Jellyfin anti-cross-series target matching, and upstream `intro-skipper` core analyzer & FFmpeg hardening (`#1175`, `#1176`, `#1199`, `#1208`, `#1210`).
+
+### Added
+
+- **Persistent Chromaprint Audio Fingerprint Cache & Target-Scoped Refinement (`ISegmentStore`, `SqliteDataStoreProvider`, `PostgresDataStoreProvider`, `ChromaprintSeasonAnalyzer` v1.4.0)**:
+  - Added compact binary little-endian `uint[]` fingerprint caching (`AudioFingerprints` / `tn_audio_fingerprints`, keyed by `(MediaFileId, WindowKey)` and validated against `FileSizeBytes`, `LastWriteUtc`, and search window bounds) with automatic idempotent `CREATE TABLE IF NOT EXISTS` schema upgrades on existing v1.2.4 SQLite and PostgreSQL databases.
+  - Added `TargetFileIds` to `AnalysisBatchContext` so reference sibling episodes that already hold `Intro`/`Credits` skip redundant outer-loop matching and FFmpeg `blackdetect`/`silencedetect` runs (while preserving their persisted tail-preview durations as read-only season corroboration), preventing spun-down Unraid array drives from waking up on every single incoming episode.
+- **Weekly Airing & Cour-Transition Gap Auto-Backfill (`TimeNotchEngine`, `ChromaprintSeasonAnalyzer`)**:
+  - When a newly landed episode (e.g. `S01E02` after lone `S01E01`, `S01E03` after a cold-open premiere, or cour-2 `E14` after `E13`) unlocks Chromaprint consensus for a previously ingested sibling still lacking `Intro` or `Credits` (and without a tombstone), `TimeNotchEngine` automatically promotes that sibling into backfill arbitration and multi-player projection without requiring a manual season rebuild.
+- **Linux Intel/AMD VAAPI Hardware Decode Support for Video Analysis Scans (`FFmpegMediaProbeService`)**:
+  - Extended `GetBestHwAccelArgsAsync` on Linux to detect non-NVIDIA Intel (`i915`/`xe`) and AMD (`amdgpu`) DRI render nodes for `blackdetect` and keyframe visual scans (alongside `TIMENOTCH_HWACCEL=vaapi`) with automatic software retry fallback.
+- **Delivery Policy Offset Live Preview & Positive End-Offset Guard (`web/src/app/connections/page.tsx`)**:
+  - Added `PolicyOffsetPreviewAndGuard` to both global and per-connector policy editors, rendering a real-time 23:40 OP/ED offset projection preview and a one-click sign-flip warning when a positive `EndOffsetSeconds` would cut into resumed episode content.
+
+### Fixed
+
+- **Jellyfin Anti-Cross-Series & Unscraped Filename Target Resolution (`JellyfinSegmentConnector`)**:
+  - Added cached two-stage series resolution (matching `Series` by `TMDB/TVDB/IMDb` provider IDs, mapped root path, or normalized title, then resolving episodes under `ParentId={seriesId}`) so raw unscraped release filenames without `.nfo` still match reliably.
+  - Hardened direct `/Items` fallback search to evaluate exact normalized `Path` / `RelativePath` across all returned items before considering `(Season, Episode)`, and added a `SeriesName` guard to prevent generic episode titles (e.g. `"第1话"` / `"Episode 1"`) from cross-matching an unrelated series' `S01E01`.
+- **Cue-Relative Black-Run & Chapter End Detection for Subtitle Recaps (`SubtitleCueAnalyzer` v1.1.0, ported from upstream `intro-skipper` PR `#1199`)**:
+  - Replaced hardcoded `StartSeconds + 45.0s` recap endings with embedded chapter marks and cue-relative black-transition scanning (ignoring opening title sequences at or before the recap cue and scanning `+2.0s` past the boundary so fades into an ensuing `Intro` count at their full duration).
+- **FFmpeg Filter Log Isolation, `YAVG` Parsing & Dolby Vision RPU Retry (`FFmpegMediaProbeService`, ported from upstream `#1175` / `#1176` / `#1210`)**:
+  - Fixed `SignalStatLineRegex` omitting `YAVG` (which previously kept `yAvg` permanently `null` during dark-roll classification).
+  - Scoped `ParseSignalStatsOutput` strictly to the per-scan `[metadata@{token} @ ...]` filter instance (rejecting `key=value` frame metadata headers) and added `ParseBlackDetectOutput` context validation + `[0, durationSeconds]` range clipping so container `title` tags can no longer forge keyframes or black intervals.
+  - Added automatic HEVC `-bsf:v filter_units=remove_types=62` retry when Dolby Vision RPU decoder warnings (`Unexpected RPU format`) corrupt adjacent FFmpeg filter log headers.
+- **Non-Destructive Atomic Rebuild Guard (`TimeNotchEngine`, ported from upstream `#1208`)**:
+  - Removed upfront DB segment erasure prior to analysis in `RebuildAuto` / `RebuildAll`; standing segments are now preserved in the database when a media file is offline/unreachable on a NAS mount or until per-file arbitration completes.
+
 ## [1.2.4] - 2026-12-14
 
 Fix Chromaprint asymmetric OP/ED truncation on dialogue-overlaid seasons, add season-corroborated silence-separated short post-ED preview splitting, and unify short preview duration guardrails (`>= 3.0s`).

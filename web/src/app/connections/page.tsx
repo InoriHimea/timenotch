@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Bell,
   ChevronDown,
   Download,
@@ -167,6 +168,169 @@ function cleanOffsetMap(map?: Partial<Record<SegmentKind, number>>): Partial<Rec
     }
   }
   return out;
+}
+
+function formatPreviewClock(seconds: number): string {
+  const totalTenths = Math.max(0, Math.round(seconds * 10));
+  const mins = Math.floor(totalTenths / 600);
+  const secs = (totalTenths % 600) / 10;
+  return `${String(mins).padStart(2, "0")}:${secs.toFixed(1).padStart(4, "0")}`;
+}
+
+function formatSignedSec(value: number): string {
+  const rounded = Math.round(value * 10) / 10;
+  return `${rounded >= 0 ? "+" : ""}${rounded}s`;
+}
+
+function getPositiveEndOffsetKinds(policy: Policy): { kind: SegmentKind; netEnd: number }[] {
+  const result: { kind: SegmentKind; netEnd: number }[] = [];
+  for (const k of policy.enabledKinds) {
+    const netEnd = (policy.endOffsetSeconds || 0) + (policy.perKindEndOffset?.[k] ?? 0);
+    if (netEnd > 1e-6) {
+      result.push({ kind: k, netEnd: Math.round(netEnd * 100) / 100 });
+    }
+  }
+  return result;
+}
+
+function PolicyOffsetPreviewAndGuard({
+  policy,
+  onFlipGlobalEndOffset
+}: {
+  policy: Policy;
+  onFlipGlobalEndOffset?: () => void;
+}) {
+  const sampleDuration = 1420; // 23:40.0
+  const introRawStart = 30;
+  const introRawEnd = 120;
+  const creditsRawStart = 1330;
+  const creditsRawEnd = 1420;
+
+  const introStartOff = (policy.startOffsetSeconds || 0) + (policy.perKindStartOffset?.Intro ?? 0);
+  const introEndOff = (policy.endOffsetSeconds || 0) + (policy.perKindEndOffset?.Intro ?? 0);
+  const introStart = Math.max(0, Math.min(sampleDuration, introRawStart + introStartOff));
+  const introEnd = Math.max(0, Math.min(sampleDuration, introRawEnd + introEndOff));
+  const introDur = introEnd - introStart;
+  const introDropped = introDur <= 1e-6 || introDur < (policy.minDurationSeconds || 0);
+
+  const creditsStartOff = (policy.startOffsetSeconds || 0) + (policy.perKindStartOffset?.Credits ?? 0);
+  const creditsEndOff = (policy.endOffsetSeconds || 0) + (policy.perKindEndOffset?.Credits ?? 0);
+  const tailBuffer = Math.max(0, policy.outroTailBufferSeconds || 0);
+  const tailCap = tailBuffer > 0 ? sampleDuration - tailBuffer : sampleDuration;
+  const creditsStart = Math.max(0, Math.min(sampleDuration, creditsRawStart + creditsStartOff));
+  const creditsUnclampedEnd = creditsRawEnd + creditsEndOff;
+  const creditsEnd = Math.max(0, Math.min(sampleDuration, creditsUnclampedEnd, tailCap));
+  const creditsClampedByTail = tailBuffer > 0 && creditsUnclampedEnd > tailCap + 1e-6;
+  const creditsDur = creditsEnd - creditsStart;
+  const creditsDropped = creditsDur <= 1e-6 || creditsDur < (policy.minDurationSeconds || 0);
+
+  const positiveEndKinds = getPositiveEndOffsetKinds(policy);
+  const hasPositiveEnd =
+    positiveEndKinds.length > 0 || (policy.enabledKinds.length === 0 && (policy.endOffsetSeconds || 0) > 1e-6);
+
+  return (
+    <div className="md:col-span-2 flex flex-col gap-2.5">
+      {hasPositiveEnd && (
+        <Notice tone="warn">
+          <div className="flex flex-wrap items-start justify-between gap-2.5">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="text-[12.5px] leading-relaxed">
+                <div className="font-semibold">
+                  检测到正数结束偏移（
+                  {positiveEndKinds.length > 0
+                    ? positiveEndKinds.map((x) => `${x.kind} ${formatSignedSec(x.netEnd)}`).join("、")
+                    : `全局 ${formatSignedSec(policy.endOffsetSeconds)}`}
+                  ）
+                </div>
+                <div className="mt-0.5 opacity-90">
+                  结束偏移为<strong>正数</strong>会把结束点往后推，跳过区间会<strong>多切掉正片开头</strong>。若希望提前结束跳过（例如常见「前 2 后 5」），结束偏移请填<strong>负数</strong>（如{" "}
+                  <code className="font-mono-tech">-5</code>）。片尾护栏仅对触底片尾生效，不会作用于 OP。
+                </div>
+              </div>
+            </div>
+            {onFlipGlobalEndOffset && (policy.endOffsetSeconds || 0) > 1e-6 && (
+              <button
+                type="button"
+                onClick={onFlipGlobalEndOffset}
+                className="btn btn--secondary btn-ghost py-1 px-2.5 text-[12px] shrink-0"
+              >
+                改为 −{Math.abs(policy.endOffsetSeconds)}s
+              </button>
+            )}
+          </div>
+        </Notice>
+      )}
+
+      <div className="cw-card-subtle p-3 flex flex-col gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Eyebrow>OFFSET PREVIEW · 实时投递算例（以 23:40 动画为例）</Eyebrow>
+          <span className="font-mono-tech text-[11px]" style={{ color: "var(--ink-3)" }}>
+            原始零偏移 → 实际下发至播放器 / .edl
+          </span>
+        </div>
+        <div className="grid sm:grid-cols-2 gap-2 font-mono-tech text-[11.5px] tabular-nums">
+          <div
+            className="rounded-[8px] px-2.5 py-2 flex flex-col gap-1"
+            style={{ backgroundColor: "var(--surface-1)", border: "1px solid var(--line)" }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <KindChip kind="Intro" size="xs" active={policy.enabledKinds.includes("Intro")} />
+              <span style={{ color: "var(--ink-3)" }}>90.0s OP 样例</span>
+            </div>
+            <div style={{ color: "var(--ink-2)" }}>
+              {formatPreviewClock(introRawStart)}→{formatPreviewClock(introRawEnd)}
+              <span className="mx-1.5" style={{ color: "var(--ink-3)" }}>⇒</span>
+              {introDropped ? (
+                <span style={{ color: "var(--warn-fg)" }}>短于 {policy.minDurationSeconds}s（不下发）</span>
+              ) : (
+                <strong style={{ color: introEndOff > 1e-6 ? "var(--warn-fg)" : "var(--ink)" }}>
+                  {formatPreviewClock(introStart)}→{formatPreviewClock(introEnd)}
+                </strong>
+              )}
+            </div>
+            <div className="text-[11px]" style={{ color: introEndOff > 1e-6 ? "var(--warn-fg)" : "var(--ink-3)" }}>
+              {introStartOff >= 0 ? `前留 ${introStartOff.toFixed(1)}s` : `提前 ${Math.abs(introStartOff).toFixed(1)}s 起跳`}
+              {" · "}
+              {introEndOff <= 0
+                ? `后留 ${Math.abs(introEndOff).toFixed(1)}s`
+                : `⚠ 结束延后 +${introEndOff.toFixed(1)}s（侵入正片）`}
+              {!introDropped ? ` · 净跳 ${introDur.toFixed(1)}s` : ""}
+            </div>
+          </div>
+
+          <div
+            className="rounded-[8px] px-2.5 py-2 flex flex-col gap-1"
+            style={{ backgroundColor: "var(--surface-1)", border: "1px solid var(--line)" }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <KindChip kind="Credits" size="xs" active={policy.enabledKinds.includes("Credits")} />
+              <span style={{ color: "var(--ink-3)" }}>90.0s 触底 ED 样例</span>
+            </div>
+            <div style={{ color: "var(--ink-2)" }}>
+              {formatPreviewClock(creditsRawStart)}→{formatPreviewClock(creditsRawEnd)}
+              <span className="mx-1.5" style={{ color: "var(--ink-3)" }}>⇒</span>
+              {creditsDropped ? (
+                <span style={{ color: "var(--warn-fg)" }}>短于 {policy.minDurationSeconds}s（不下发）</span>
+              ) : (
+                <strong style={{ color: "var(--ink)" }}>
+                  {formatPreviewClock(creditsStart)}→{formatPreviewClock(creditsEnd)}
+                </strong>
+              )}
+            </div>
+            <div className="text-[11px]" style={{ color: "var(--ink-3)" }}>
+              {creditsStartOff >= 0 ? `前留 ${creditsStartOff.toFixed(1)}s` : `提前 ${Math.abs(creditsStartOff).toFixed(1)}s 起跳`}
+              {" · "}
+              {creditsClampedByTail
+                ? `尾端护栏 −${tailBuffer.toFixed(1)}s 截断`
+                : `尾端留 ${(sampleDuration - creditsEnd).toFixed(1)}s`}
+              {!creditsDropped ? ` · 净跳 ${creditsDur.toFixed(1)}s` : ""}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 const emptyMount = (): Mount => ({
@@ -1112,10 +1276,22 @@ export default function ConnectionsPage() {
                   <KindChip key={`gp-${k}`} kind={k} size="xs" active />
                 ))}
                 <Tooltip content={`全局默认偏移：开始 ${globalPolicy.startOffsetSeconds >= 0 ? "+" : ""}${globalPolicy.startOffsetSeconds}s / 结束 ${globalPolicy.endOffsetSeconds >= 0 ? "+" : ""}${globalPolicy.endOffsetSeconds}s`}>
-                  <span className="chip-accent tabular-nums cursor-help">
+                  <span
+                    className="chip-accent tabular-nums cursor-help"
+                    style={
+                      getPositiveEndOffsetKinds(globalPolicy).length > 0 || globalPolicy.endOffsetSeconds > 1e-6
+                        ? {
+                            backgroundColor: "var(--warn-soft)",
+                            borderColor: "var(--warn-line)",
+                            color: "var(--warn-fg)"
+                          }
+                        : undefined
+                    }
+                  >
                     GLOBAL OFFSET {globalPolicy.startOffsetSeconds >= 0 ? "+" : ""}
                     {globalPolicy.startOffsetSeconds}s / {globalPolicy.endOffsetSeconds >= 0 ? "+" : ""}
                     {globalPolicy.endOffsetSeconds}s
+                    {(getPositiveEndOffsetKinds(globalPolicy).length > 0 || globalPolicy.endOffsetSeconds > 1e-6) && " ⚠"}
                   </span>
                 </Tooltip>
                 <Tooltip content={`全局片尾护栏：触底时截止于总时长 − ${globalPolicy.outroTailBufferSeconds}s`}>
@@ -1182,7 +1358,7 @@ export default function ConnectionsPage() {
                       }
                     />
                   </Field>
-                  <Field label="全局结束偏移（秒）" hint="负数 = 提前结束跳过，保留衔接画面">
+                  <Field label="全局结束偏移（秒）" hint="负数 = 提前结束跳过（如 -5 保留最后 5s）；正数会延后并切入正片">
                     <input
                       type="number"
                       step="0.1"
@@ -1283,6 +1459,16 @@ export default function ConnectionsPage() {
                       ))}
                     </div>
                   </div>
+
+                  <PolicyOffsetPreviewAndGuard
+                    policy={globalPolicyDraft}
+                    onFlipGlobalEndOffset={() =>
+                      setGlobalPolicyDraft({
+                        ...globalPolicyDraft,
+                        endOffsetSeconds: -Math.abs(globalPolicyDraft.endOffsetSeconds)
+                      })
+                    }
+                  />
 
                   <div className="md:col-span-2 flex flex-wrap gap-2.5 pt-2">
                     <button
@@ -1721,7 +1907,7 @@ export default function ConnectionsPage() {
                         }
                       />
                     </Field>
-                    <Field label="结束偏移（秒）" hint="负数 = 提前结束跳过，保留衔接画面">
+                    <Field label="结束偏移（秒）" hint="负数 = 提前结束跳过（如 -5 保留最后 5s）；正数会延后并切入正片">
                       <input
                         type="number"
                         step="0.1"
@@ -1827,6 +2013,18 @@ export default function ConnectionsPage() {
                         ))}
                       </div>
                     </div>
+                    <PolicyOffsetPreviewAndGuard
+                      policy={connDraft.policy}
+                      onFlipGlobalEndOffset={() =>
+                        setConnDraft({
+                          ...connDraft,
+                          policy: {
+                            ...connDraft.policy,
+                            endOffsetSeconds: -Math.abs(connDraft.policy.endOffsetSeconds)
+                          }
+                        })
+                      }
+                    />
                   </>
                 )}
                 {connDraft.pluginId === "connector.silo" && (

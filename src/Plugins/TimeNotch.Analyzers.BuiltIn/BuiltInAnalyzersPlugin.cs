@@ -39,7 +39,7 @@ public sealed class BuiltInAnalyzersPlugin(
         var factory = httpClientFactory ?? (() => new HttpClient());
 
         registrar.RegisterSegmentAnalyzer(new EmbeddedChapterAnalyzer(ffmpeg, dataStore));
-        registrar.RegisterSegmentAnalyzer(new ChromaprintSeasonAnalyzer(ffmpeg));
+        registrar.RegisterSegmentAnalyzer(new ChromaprintSeasonAnalyzer(ffmpeg, dataStore));
         registrar.RegisterSegmentAnalyzer(new KeyframeCreditsAnalyzer(ffmpeg));
         registrar.RegisterSegmentAnalyzer(new SubtitleCueAnalyzer(ffmpeg));
         registrar.RegisterSegmentAnalyzer(new AnimePreviewDeriverAnalyzer());

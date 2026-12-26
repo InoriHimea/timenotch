@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 InoriHimea and contributors
 
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using TimeNotch.Contracts.Models;
 using TimeNotch.Contracts.Spi;
@@ -132,6 +133,18 @@ internal sealed class KeyValueSettingEntity
     public DateTimeOffset UpdatedAtUtc { get; set; }
 }
 
+internal sealed class AudioFingerprintCacheEntity
+{
+    public Guid MediaFileId { get; set; }
+    public string WindowKey { get; set; } = "";
+    public long FileSizeBytes { get; set; }
+    public long LastWriteUtcTicks { get; set; }
+    public double WindowStartSeconds { get; set; }
+    public double WindowDurationSeconds { get; set; }
+    public byte[] PointsBlob { get; set; } = [];
+    public DateTimeOffset UpdatedAtUtc { get; set; }
+}
+
 internal sealed class TimeNotchDbContext(DbContextOptions<TimeNotchDbContext> options) : DbContext(options)
 {
     public DbSet<SeriesEntity> Series => Set<SeriesEntity>();
@@ -141,6 +154,7 @@ internal sealed class TimeNotchDbContext(DbContextOptions<TimeNotchDbContext> op
     public DbSet<TombstoneEntity> Tombstones => Set<TombstoneEntity>();
     public DbSet<ProjectionJournalEntity> ProjectionJournals => Set<ProjectionJournalEntity>();
     public DbSet<KeyValueSettingEntity> Settings => Set<KeyValueSettingEntity>();
+    public DbSet<AudioFingerprintCacheEntity> AudioFingerprints => Set<AudioFingerprintCacheEntity>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -186,6 +200,12 @@ internal sealed class TimeNotchDbContext(DbContextOptions<TimeNotchDbContext> op
         {
             e.HasKey(x => x.Key);
         });
+
+        modelBuilder.Entity<AudioFingerprintCacheEntity>(e =>
+        {
+            e.HasKey(x => new { x.MediaFileId, x.WindowKey });
+            e.HasIndex(x => x.MediaFileId);
+        });
     }
 }
 
@@ -198,6 +218,9 @@ public sealed class SqliteDataStoreProvider :
     ISettingsStore
 {
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
+    private static readonly Regex CreateTableRegex = new(@"\bCREATE\s+TABLE\s+(?!IF\s+NOT\s+EXISTS\b)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex CreateUniqueIndexRegex = new(@"\bCREATE\s+UNIQUE\s+INDEX\s+(?!IF\s+NOT\s+EXISTS\b)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex CreateIndexRegex = new(@"\bCREATE\s+INDEX\s+(?!IF\s+NOT\s+EXISTS\b)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private readonly DbContextOptions<TimeNotchDbContext> _dbOptions;
     private readonly string _connectionString;
 
@@ -237,7 +260,20 @@ public sealed class SqliteDataStoreProvider :
 
         await using var db = CreateDb();
         await db.Database.EnsureCreatedAsync(ct);
+        // Ensure newly introduced tables (e.g. AudioFingerprints on v1.2.5+) are created idempotently
+        // when upgrading an existing SQLite database where EnsureCreatedAsync returns early.
+        var idempotentSql = GenerateIdempotentSchemaSql(db);
+        await db.Database.ExecuteSqlRawAsync(idempotentSql, ct);
         await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", ct);
+    }
+
+    private static string GenerateIdempotentSchemaSql(TimeNotchDbContext db)
+    {
+        var raw = db.Database.GenerateCreateScript();
+        var sql = CreateTableRegex.Replace(raw, "CREATE TABLE IF NOT EXISTS ");
+        sql = CreateUniqueIndexRegex.Replace(sql, "CREATE UNIQUE INDEX IF NOT EXISTS ");
+        sql = CreateIndexRegex.Replace(sql, "CREATE INDEX IF NOT EXISTS ");
+        return sql;
     }
 
     // ------------------------------------------------------------------------
@@ -552,6 +588,88 @@ public sealed class SqliteDataStoreProvider :
             db.CanonicalSegments.RemoveRange(rows);
             await db.SaveChangesAsync(ct);
         }
+    }
+
+    public async Task<CachedAudioFingerprint?> GetAudioFingerprintAsync(
+        Guid mediaFileId,
+        string windowKey,
+        long expectedFileSizeBytes,
+        long expectedLastWriteUtcTicks,
+        double expectedWindowStartSeconds,
+        double expectedWindowDurationSeconds,
+        CancellationToken ct = default)
+    {
+        await using var db = CreateDb();
+        var normKey = windowKey.Trim().ToLowerInvariant();
+        var row = await db.AudioFingerprints.AsNoTracking()
+            .FirstOrDefaultAsync(x => x.MediaFileId == mediaFileId && x.WindowKey == normKey, ct);
+        if (row is null || row.PointsBlob.Length < sizeof(uint))
+        {
+            return null;
+        }
+
+        var entry = new CachedAudioFingerprint
+        {
+            MediaFileId = row.MediaFileId,
+            WindowKey = row.WindowKey,
+            FileSizeBytes = row.FileSizeBytes,
+            LastWriteUtcTicks = row.LastWriteUtcTicks,
+            WindowStartSeconds = row.WindowStartSeconds,
+            WindowDurationSeconds = row.WindowDurationSeconds,
+            Points = CachedAudioFingerprint.DecodePoints(row.PointsBlob),
+            UpdatedAtUtc = row.UpdatedAtUtc
+        };
+
+        return entry.MatchesFileAndWindow(
+            expectedFileSizeBytes,
+            expectedLastWriteUtcTicks,
+            expectedWindowStartSeconds,
+            expectedWindowDurationSeconds)
+            ? entry
+            : null;
+    }
+
+    public async Task UpsertAudioFingerprintAsync(
+        CachedAudioFingerprint entry,
+        CancellationToken ct = default)
+    {
+        if (entry.Points.Length == 0)
+        {
+            return;
+        }
+
+        await using var db = CreateDb();
+        var normKey = entry.WindowKey.Trim().ToLowerInvariant();
+        var blob = CachedAudioFingerprint.EncodePoints(entry.Points);
+        var now = DateTimeOffset.UtcNow;
+
+        var existing = await db.AudioFingerprints
+            .FirstOrDefaultAsync(x => x.MediaFileId == entry.MediaFileId && x.WindowKey == normKey, ct);
+        if (existing is null)
+        {
+            db.AudioFingerprints.Add(new AudioFingerprintCacheEntity
+            {
+                MediaFileId = entry.MediaFileId,
+                WindowKey = normKey,
+                FileSizeBytes = entry.FileSizeBytes,
+                LastWriteUtcTicks = entry.LastWriteUtcTicks,
+                WindowStartSeconds = entry.WindowStartSeconds,
+                WindowDurationSeconds = entry.WindowDurationSeconds,
+                PointsBlob = blob,
+                UpdatedAtUtc = now
+            });
+        }
+        else
+        {
+            existing.FileSizeBytes = entry.FileSizeBytes;
+            existing.LastWriteUtcTicks = entry.LastWriteUtcTicks;
+            existing.WindowStartSeconds = entry.WindowStartSeconds;
+            existing.WindowDurationSeconds = entry.WindowDurationSeconds;
+            existing.PointsBlob = blob;
+            existing.UpdatedAtUtc = now;
+        }
+
+        await db.SaveChangesAsync(ct);
     }
 
     // ------------------------------------------------------------------------

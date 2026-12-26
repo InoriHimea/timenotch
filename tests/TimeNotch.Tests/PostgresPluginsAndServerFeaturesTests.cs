@@ -37,7 +37,8 @@ public sealed class PostgresPluginsAndServerFeaturesTests
             "tn_segment_candidates",
             "tn_tombstones",
             "tn_projection_journals",
-            "tn_settings"
+            "tn_settings",
+            "tn_audio_fingerprints"
         })
         {
             Assert.Contains(table, rawDdl, StringComparison.Ordinal);

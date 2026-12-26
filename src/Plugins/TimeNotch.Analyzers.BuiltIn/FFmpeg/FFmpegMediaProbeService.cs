@@ -66,6 +66,7 @@ public sealed partial class FFmpegMediaProbeService
     /// </summary>
     public const double ChromaprintSampleDuration = 1365.0 / 11025.0;
     private bool? _cudaSupported;
+    private bool? _vaapiSupported;
 
     public string FFmpegExecutable { get; set; } = Environment.GetEnvironmentVariable("TIMENOTCH_FFMPEG_PATH") ?? "ffmpeg";
     public string FFprobeExecutable { get; set; } = Environment.GetEnvironmentVariable("TIMENOTCH_FFPROBE_PATH") ?? "ffprobe";
@@ -460,14 +461,50 @@ public sealed partial class FFmpegMediaProbeService
             TimeSpan.FromSeconds(accurateFrames ? 30 : 180),
             ct);
 
-        var list = new List<BlackIntervalInfo>();
-        foreach (Match m in BlackDetectRegex().Matches(stderr))
+        return ParseBlackDetectOutput(stderr, startSeconds, durationSeconds);
+    }
+
+    /// <summary>
+    /// Parses FFmpeg <c>blackdetect</c> log output while guarding against forged container metadata lines
+    /// and clipping every interval strictly to the scanned <c>[startSeconds, startSeconds + durationSeconds]</c> range
+    /// (ported from upstream intro-skipper #1175 / #1176).
+    /// </summary>
+    public static IReadOnlyList<BlackIntervalInfo> ParseBlackDetectOutput(
+        string stderr,
+        double startSeconds,
+        double durationSeconds)
+    {
+        if (string.IsNullOrWhiteSpace(stderr) || durationSeconds <= 0)
         {
-            if (double.TryParse(m.Groups["start"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var s) &&
-                double.TryParse(m.Groups["end"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var e) &&
-                double.TryParse(m.Groups["duration"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+            return [];
+        }
+
+        var list = new List<BlackIntervalInfo>();
+        foreach (var rawLine in stderr.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            // Reject container/stream tag dumps that do not originate from FFmpeg's blackdetect filter context
+            if (!line.StartsWith("[blackdetect", StringComparison.OrdinalIgnoreCase) &&
+                !line.StartsWith("[Parsed_blackdetect", StringComparison.OrdinalIgnoreCase))
             {
-                list.Add(new BlackIntervalInfo(startSeconds + s, startSeconds + e, d));
+                continue;
+            }
+
+            foreach (Match m in BlackDetectRegex().Matches(line))
+            {
+                if (double.TryParse(m.Groups["start"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var s) &&
+                    double.TryParse(m.Groups["end"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var e))
+                {
+                    var clampedStart = Math.Max(0.0, s);
+                    var clampedEnd = Math.Min(durationSeconds, e);
+                    if (clampedEnd > clampedStart)
+                    {
+                        list.Add(new BlackIntervalInfo(
+                            Math.Round(startSeconds + clampedStart, 4),
+                            Math.Round(startSeconds + clampedEnd, 4),
+                            Math.Round(clampedEnd - clampedStart, 4)));
+                    }
+                }
             }
         }
 
@@ -569,32 +606,98 @@ public sealed partial class FFmpegMediaProbeService
             return [];
         }
 
-        var token = $"shub{ Random.Shared.Next(100000, 999999) }";
+        var token = $"shub{Random.Shared.Next(100000, 999999)}";
         var hwArgs = await GetBestHwAccelArgsAsync(ct);
         var (code, _, stderr) = await RunWithHwFallbackAsync(
             hwArgs,
-            extraHw =>
-            [
-                "-hide_banner",
-                "-loglevel", "info",
-                ..extraHw,
-                "-skip_frame", "nokey",
-                "-ss", startSeconds.ToString("0.###", CultureInfo.InvariantCulture),
-                "-i", filePath,
-                "-t", durationSeconds.ToString("0.###", CultureInfo.InvariantCulture),
-                "-an", "-dn", "-sn",
-                "-vf", $"format=yuv420p,signalstats,metadata@{token}=print",
-                "-f", "null", "-"
-            ],
+            extraHw => BuildSignalStatsScanArgs(filePath, startSeconds, durationSeconds, token, extraHw, stripDolbyVisionRpu: false),
             TimeSpan.FromSeconds(240),
             ct);
 
-        if (code != 0 && string.IsNullOrWhiteSpace(stderr))
+        var pages = (code != 0 && string.IsNullOrWhiteSpace(stderr))
+            ? []
+            : ParseSignalStatsOutput(stderr, startSeconds, blackThreshold, token);
+
+        // Upstream #1210: FFmpeg's HEVC decoder logs unfinished lines without '\n' on unparseable
+        // Dolby Vision RPU metadata ("[hevc @ ...] Unexpected RPU format"), corrupting filter headers.
+        // Retry once with HEVC NAL type 62 (Dolby Vision RPU) stripped; never replace valid results with an empty rerun.
+        if (ShouldRetryWithoutDolbyVisionRpu(stderr, code, pages.Count))
         {
-            return [];
+            var retryToken = $"shub{Random.Shared.Next(100000, 999999)}";
+            var (retryCode, _, retryStderr) = await RunWithHwFallbackAsync(
+                hwArgs,
+                extraHw => BuildSignalStatsScanArgs(filePath, startSeconds, durationSeconds, retryToken, extraHw, stripDolbyVisionRpu: true),
+                TimeSpan.FromSeconds(240),
+                ct);
+
+            if (retryCode == 0 || !string.IsNullOrWhiteSpace(retryStderr))
+            {
+                var retryPages = ParseSignalStatsOutput(retryStderr, startSeconds, blackThreshold, retryToken);
+                if (retryPages.Count > pages.Count)
+                {
+                    return retryPages;
+                }
+            }
         }
 
-        return ParseSignalStatsOutput(stderr, startSeconds, blackThreshold);
+        return pages;
+    }
+
+    public static IReadOnlyList<string> BuildSignalStatsScanArgs(
+        string filePath,
+        double startSeconds,
+        double durationSeconds,
+        string filterToken,
+        IReadOnlyList<string> extraHwArgs,
+        bool stripDolbyVisionRpu)
+    {
+        List<string> args =
+        [
+            "-hide_banner",
+            "-loglevel", "info",
+            ..extraHwArgs,
+            "-skip_frame", "nokey",
+            "-ss", startSeconds.ToString("0.###", CultureInfo.InvariantCulture),
+            "-i", filePath,
+            "-t", durationSeconds.ToString("0.###", CultureInfo.InvariantCulture)
+        ];
+
+        if (stripDolbyVisionRpu)
+        {
+            args.AddRange(["-bsf:v", "filter_units=remove_types=62"]);
+        }
+
+        args.AddRange([
+            "-an", "-dn", "-sn",
+            "-vf", $"format=yuv420p,signalstats,metadata@{filterToken}=print",
+            "-f", "null", "-"
+        ]);
+        return args;
+    }
+
+    public static bool ShouldRetryWithoutDolbyVisionRpu(string stderr, int exitCode, int parsedPageCount)
+    {
+        if (string.IsNullOrWhiteSpace(stderr))
+        {
+            return false;
+        }
+
+        var isHevcStream = stderr.Contains("[hevc @", StringComparison.OrdinalIgnoreCase) ||
+                           stderr.Contains("Video: hevc", StringComparison.OrdinalIgnoreCase);
+        if (!isHevcStream)
+        {
+            return false;
+        }
+
+        if (stderr.Contains("Unexpected RPU format", StringComparison.OrdinalIgnoreCase) ||
+            stderr.Contains("dovi_rpu", StringComparison.OrdinalIgnoreCase) ||
+            stderr.Contains("Dolby Vision RPU", StringComparison.OrdinalIgnoreCase) ||
+            stderr.Contains("RPU", StringComparison.Ordinal) && stderr.Contains("[metadata@shub", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return exitCode != 0 && parsedPageCount == 0;
     }
 
     public async Task<byte[]?> ExtractThumbnailJpegAsync(
@@ -812,9 +915,26 @@ public sealed partial class FFmpegMediaProbeService
         return false;
     }
 
-    public static List<KeyframeVisualPage> ParseSignalStatsOutput(string stderr, double windowStart, int blackThreshold)
+    /// <summary>
+    /// Parses FFmpeg <c>signalstats,metadata@{filterToken}=print</c> output while rejecting lines from other
+    /// log contexts (container title tags) and decoder-attached key=value frame metadata (upstream #1176).
+    /// </summary>
+    public static List<KeyframeVisualPage> ParseSignalStatsOutput(
+        string stderr,
+        double windowStart,
+        int blackThreshold,
+        string? filterToken = null)
     {
         var pages = new List<KeyframeVisualPage>();
+        if (string.IsNullOrWhiteSpace(stderr))
+        {
+            return pages;
+        }
+
+        var requiredPrefix = !string.IsNullOrWhiteSpace(filterToken)
+            ? $"[metadata@{filterToken} @ "
+            : null;
+
         double? currentPts = null;
         int yMin = 16, yLow = 16, yHigh = 16, yMax = 16;
         double? yAvg = null;
@@ -848,21 +968,79 @@ public sealed partial class FFmpegMediaProbeService
                 yDif));
         }
 
-        foreach (var line in stderr.Split('\n'))
+        foreach (var rawLine in stderr.Split('\n'))
         {
-            var ptsMatch = MetadataPtsRegex().Match(line);
-            if (ptsMatch.Success &&
-                double.TryParse(ptsMatch.Groups["time"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var t))
+            var line = rawLine.Trim();
+            string messagePart;
+
+            if (requiredPrefix is not null)
             {
-                FlushCurrent();
-                currentPts = t;
-                yMin = yLow = yHigh = yMax = 16;
-                yAvg = null;
-                satAvg = yDif = 0;
+                var prefixIdx = line.IndexOf(requiredPrefix, StringComparison.Ordinal);
+                if (prefixIdx < 0)
+                {
+                    continue;
+                }
+
+                // Only accept when the filter context begins at line start (ignoring CR/progress residue, never mid-tag)
+                if (prefixIdx > 0 && line[..prefixIdx].Contains(':', StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var closeBracket = line.IndexOf(']', prefixIdx + requiredPrefix.Length);
+                if (closeBracket < 0)
+                {
+                    continue;
+                }
+
+                messagePart = line[(closeBracket + 1)..].Trim();
+            }
+            else
+            {
+                if (line.StartsWith('['))
+                {
+                    var closeBracket = line.IndexOf(']');
+                    if (closeBracket < 0 ||
+                        (!line.StartsWith("[metadata", StringComparison.OrdinalIgnoreCase) &&
+                         !line.StartsWith("[Parsed_metadata", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue;
+                    }
+
+                    messagePart = line[(closeBracket + 1)..].Trim();
+                }
+                else
+                {
+                    messagePart = line;
+                }
+            }
+
+            // Upstream #1176: decoder-attached frame metadata (e.g. PNG text chunks) prints as key=value;
+            // a real metadata=print frame header ("frame:N pts:M pts_time:T") never contains '='.
+            if (!messagePart.Contains('=', StringComparison.Ordinal))
+            {
+                var ptsMatch = MetadataPtsRegex().Match(messagePart);
+                if (ptsMatch.Success &&
+                    double.TryParse(ptsMatch.Groups["time"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var t))
+                {
+                    if (t >= 0)
+                    {
+                        FlushCurrent();
+                        currentPts = t;
+                        yMin = yLow = yHigh = yMax = 16;
+                        yAvg = null;
+                        satAvg = yDif = 0;
+                    }
+                    continue;
+                }
+            }
+
+            if (currentPts is null)
+            {
                 continue;
             }
 
-            var statMatch = SignalStatLineRegex().Match(line);
+            var statMatch = SignalStatLineRegex().Match(messagePart);
             if (statMatch.Success &&
                 double.TryParse(statMatch.Groups["val"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var v))
             {
@@ -898,26 +1076,84 @@ public sealed partial class FFmpegMediaProbeService
 
         if (OperatingSystem.IsLinux())
         {
-            if (_cudaSupported is null)
+            if (_cudaSupported is null || _vaapiSupported is null)
             {
                 try
                 {
                     var (code, stdout, _) = await RunTextProcessAsync(FFmpegExecutable, ["-hwaccels"], TimeSpan.FromSeconds(5), ct);
                     _cudaSupported = code == 0 && stdout.Contains("cuda", StringComparison.OrdinalIgnoreCase);
+                    _vaapiSupported = code == 0 && stdout.Contains("vaapi", StringComparison.OrdinalIgnoreCase);
                 }
                 catch
                 {
                     _cudaSupported = false;
+                    _vaapiSupported = false;
                 }
             }
 
-            if (_cudaSupported == true)
+            if (mode == "vaapi" && _vaapiSupported == true)
+            {
+                var vaapiNode = ResolveLinuxVaapiRenderNode();
+                if (vaapiNode is not null)
+                {
+                    return ["-hwaccel", "vaapi", "-hwaccel_device", vaapiNode];
+                }
+            }
+
+            if (mode != "vaapi" && _cudaSupported == true && (File.Exists("/dev/nvidia0") || File.Exists("/dev/nvidiactl") || mode == "cuda"))
             {
                 return ["-hwaccel", "cuda"];
+            }
+
+            if (_vaapiSupported == true)
+            {
+                var vaapiNode = ResolveLinuxVaapiRenderNode();
+                if (vaapiNode is not null)
+                {
+                    return ["-hwaccel", "vaapi", "-hwaccel_device", vaapiNode];
+                }
             }
         }
 
         return [];
+    }
+
+    private static string? ResolveLinuxVaapiRenderNode()
+    {
+        if (!Directory.Exists("/dev/dri"))
+        {
+            return null;
+        }
+
+        var nodes = Directory.EnumerateFiles("/dev/dri", "renderD*")
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToList();
+        if (nodes.Count == 0)
+        {
+            return null;
+        }
+
+        foreach (var node in nodes)
+        {
+            var name = Path.GetFileName(node);
+            try
+            {
+                var driver = File.ResolveLinkTarget($"/sys/class/drm/{name}/device/driver", returnFinalTarget: true)?.Name;
+                if (!string.IsNullOrWhiteSpace(driver) &&
+                    (driver.Equals("i915", StringComparison.OrdinalIgnoreCase) ||
+                     driver.Equals("xe", StringComparison.OrdinalIgnoreCase) ||
+                     driver.Equals("amdgpu", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return node;
+                }
+            }
+            catch
+            {
+                // ignore sysfs lookup errors
+            }
+        }
+
+        return null;
     }
 
     private async Task<(int ExitCode, string Stdout, string Stderr)> RunWithHwFallbackAsync(
@@ -1023,10 +1259,10 @@ public sealed partial class FFmpegMediaProbeService
     [GeneratedRegex(@"silence_end:\s*(?<end>[-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*\|\s*silence_duration:\s*(?<duration>[-+]?(?:\d+(?:\.\d*)?|\.\d+))", RegexOptions.Compiled)]
     private static partial Regex SilenceEndRegex();
 
-    [GeneratedRegex(@"pts_time:(?<time>-?[0-9]+(?:\.[0-9]+)?)", RegexOptions.Compiled)]
+    [GeneratedRegex(@"^frame:\s*\d+\s+pts:\s*-?\d+\s+pts_time:(?<time>-?[0-9]+(?:\.[0-9]+)?)$", RegexOptions.Compiled)]
     private static partial Regex MetadataPtsRegex();
 
-    [GeneratedRegex(@"lavfi\.signalstats\.(?<name>YMIN|YLOW|YHIGH|YMAX|SATAVG|YDIF)=(?<val>[-+]?[0-9]+(?:\.[0-9]+)?)", RegexOptions.Compiled)]
+    [GeneratedRegex(@"^lavfi\.signalstats\.(?<name>YMIN|YLOW|YAVG|YHIGH|YMAX|SATAVG|YDIF)=(?<val>[-+]?[0-9]+(?:\.[0-9]+)?)$", RegexOptions.Compiled)]
     private static partial Regex SignalStatLineRegex();
 
     [GeneratedRegex(@"<[^>]*>|\{[^}]*\}", RegexOptions.Compiled)]

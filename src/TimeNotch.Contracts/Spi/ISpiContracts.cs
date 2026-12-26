@@ -121,6 +121,19 @@ public interface ISegmentStore
         Guid? seriesId = null,
         CancellationToken ct = default);
     Task DeleteCanonicalSegmentAsync(Guid mediaFileId, SegmentKind kind, CancellationToken ct = default);
+
+    Task<CachedAudioFingerprint?> GetAudioFingerprintAsync(
+        Guid mediaFileId,
+        string windowKey,
+        long expectedFileSizeBytes,
+        long expectedLastWriteUtcTicks,
+        double expectedWindowStartSeconds,
+        double expectedWindowDurationSeconds,
+        CancellationToken ct = default) => Task.FromResult<CachedAudioFingerprint?>(null);
+
+    Task UpsertAudioFingerprintAsync(
+        CachedAudioFingerprint entry,
+        CancellationToken ct = default) => Task.CompletedTask;
 }
 
 public interface IProjectionStore
@@ -179,7 +192,8 @@ public sealed record AnalysisBatchContext(
     int? SeasonNumber,
     IReadOnlyList<MediaFileItem> Files,
     IReadOnlyDictionary<Guid, IReadOnlyList<CanonicalSegment>> ExistingSegmentsByFile,
-    Dictionary<string, string> Options);
+    Dictionary<string, string> Options,
+    IReadOnlySet<Guid>? TargetFileIds = null);
 
 public interface ISegmentAnalyzer
 {

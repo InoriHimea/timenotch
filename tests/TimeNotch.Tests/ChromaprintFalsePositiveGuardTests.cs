@@ -287,6 +287,10 @@ public sealed class ChromaprintFalsePositiveGuardTests : IDisposable
         await File.WriteAllBytesAsync(existingFilePath, new byte[4096]);
         var existingReal = MakeEpisode(12, canonicalPath: existingFilePath);
 
+        var (introEnd, creditsStart) = ChromaprintSeasonAnalyzer.ComputeSearchWindows(existingReal.DurationMs / 1000.0);
+        var creditsDur = existingReal.DurationMs / 1000.0 - creditsStart;
+        var sharedCreditsTrack = BuildUniqueNoise(ToPoints(creditsDur), 0x8888u);
+
         await store.Segments.UpsertAudioFingerprintAsync(new CachedAudioFingerprint
         {
             MediaFileId = missingGhost.MediaFileId,
@@ -294,8 +298,18 @@ public sealed class ChromaprintFalsePositiveGuardTests : IDisposable
             FileSizeBytes = missingGhost.FileSizeBytes,
             LastWriteUtcTicks = missingGhost.LastWriteUtc.UtcTicks,
             WindowStartSeconds = 0,
-            WindowDurationSeconds = 356.25,
+            WindowDurationSeconds = introEnd,
             Points = sharedFullTrack
+        });
+        await store.Segments.UpsertAudioFingerprintAsync(new CachedAudioFingerprint
+        {
+            MediaFileId = missingGhost.MediaFileId,
+            WindowKey = "credits",
+            FileSizeBytes = missingGhost.FileSizeBytes,
+            LastWriteUtcTicks = missingGhost.LastWriteUtc.UtcTicks,
+            WindowStartSeconds = creditsStart,
+            WindowDurationSeconds = creditsDur,
+            Points = sharedCreditsTrack
         });
         await store.Segments.UpsertAudioFingerprintAsync(new CachedAudioFingerprint
         {
@@ -304,12 +318,25 @@ public sealed class ChromaprintFalsePositiveGuardTests : IDisposable
             FileSizeBytes = existingReal.FileSizeBytes,
             LastWriteUtcTicks = existingReal.LastWriteUtc.UtcTicks,
             WindowStartSeconds = 0,
-            WindowDurationSeconds = 356.25,
+            WindowDurationSeconds = introEnd,
             Points = sharedFullTrack
         });
+        await store.Segments.UpsertAudioFingerprintAsync(new CachedAudioFingerprint
+        {
+            MediaFileId = existingReal.MediaFileId,
+            WindowKey = "credits",
+            FileSizeBytes = existingReal.FileSizeBytes,
+            LastWriteUtcTicks = existingReal.LastWriteUtc.UtcTicks,
+            WindowStartSeconds = creditsStart,
+            WindowDurationSeconds = creditsDur,
+            Points = sharedCreditsTrack
+        });
 
-        // Production mode (fingerprintExtractorOverride == null)
-        var prodAnalyzer = new ChromaprintSeasonAnalyzer(new FFmpegMediaProbeService(), store);
+        // Production mode (fingerprintExtractorOverride == null) with a nonexistent ffmpeg path to prove
+        // neither the missing ghost row nor the cache-backed existing file shells out to ffmpeg.
+        var prodAnalyzer = new ChromaprintSeasonAnalyzer(
+            new FFmpegMediaProbeService { FFmpegExecutable = "/nonexistent/ffmpeg" },
+            store);
         var ghostRes = await prodAnalyzer.AnalyzeBatchAsync(new AnalysisBatchContext(
             MakeSeries("GhostCacheShow"),
             2,

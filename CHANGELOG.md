@@ -2,6 +2,17 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.2.6] - 2026-12-27
+
+Eliminates Chromaprint false-positive Intro/Credits hits on OP-less or ED-less episodes caused by publisher bumpers + incidental BGM matches, stale renamed ghost fingerprint cache rows, or multi-version duplicate audio tracks.
+
+### Fixed
+
+- **Chromaprint Reciprocal Partner Corroboration & Multi-Episode Isolated Outlier Guard (`ChromaprintSeasonAnalyzer` v1.5.0)**:
+  - Split Intro and Credits consensus selection into a two-pass in-memory verification step before FFmpeg boundary snapping: `FilterNonReciprocalPartnerMatches` drops any pairwise match whose partner interval (`RhsStartSeconds..RhsEndSeconds`) fails to substantively overlap that partner's own persisted or consensus OP/ED region (preventing an OP-less episode from matching a sibling's non-OP publisher bumper + opening BGM when that sibling's actual OP sits elsewhere).
+  - Added `IsIsolatedShortSeasonOutlier` to reject single-partner short matches (`< 45s` and `< 55%` of the season's established `>= 3`-episode median OP/ED duration), blocking two OP-less/ED-less episodes from mutually validating an incidental bumper/BGM clip while preserving 2-episode newly airing starts, 2-cour full-length OP2/ED2 switches, whole-season short OPs, and multi-partner dialogue-overlaid OP matches.
+  - Hardened `GetOrExtractFingerprintAsync` to refuse serving cached `AudioFingerprints` rows whose `CanonicalPath` no longer exists on disk (preventing renamed/deleted ghost rows from self-matching their renamed file bit-for-bit), and added `IsSameLogicalEpisode` + `IsFullWindowDuplicateAudio` guards to skip cross-comparing multi-version or identical-track duplicates of the same episode.
+
 ## [1.2.5] - 2026-12-26
 
 Weekly airing season-gap auto-backfill, persistent SQLite/PostgreSQL Chromaprint fingerprint caching (eliminating spun-down Unraid array disk wakeups), Jellyfin anti-cross-series target matching, and upstream `intro-skipper` core analyzer & FFmpeg hardening (`#1175`, `#1176`, `#1199`, `#1208`, `#1210`).

@@ -191,3 +191,9 @@
 - 追番回填与阵列降载：在 SQLite / PostgreSQL 双存储插件新增幂等建表的 `AudioFingerprints` / `tn_audio_fingerprints` 二进制指纹缓存（按文件大小、修改时间与窗口自动失效），在 `AnalysisBatchContext` 引入 `TargetFileIds` 跳过已完备旧集的冗余 FFmpeg 切点精修（零唤醒 Unraid 休眠旧盘），并在新集入库解锁同季缺口集（如 `E01→E02` 或换曲 `E13→E14`）时自动提权回填仲裁与多端投射。
 - 连接器与上游 `intro-skipper` 同步：重构 `JellyfinSegmentConnector` 为「剧集 ProviderId/标题定界 → `ParentId` 分集匹配 + 全列表路径优先与 `SeriesName` 防串台」两阶段解析；修复 `SignalStatLineRegex` 漏写 `YAVG` 缺陷，并完整移植上游 `#1175/#1176`（滤镜 token 日志隔离与黑场区间裁剪防标签伪造）、`#1210`（HEVC Dolby Vision RPU `-bsf:v filter_units=remove_types=62` 容错重试）、`#1208`（挂载离线/仲裁完成前禁止提前抹除旧片段）及 PR `#1199`（字幕前情提要按章节与 `+2s` 黑场转场定位终点替代 `+45s` 硬编码），同步补齐 Linux 分析扫描 VAAPI 渲染节点识别。
 - 验证与发版：新增 `Batch1UpstreamSyncAndBackfillTests`（覆盖旧库平滑升级、追番回填与零重复提取、离线保护、日志防伪与 DV 重试、PR `#1199` 双场景与 Jellyfin 防串台），`.NET 10` 全套 **107/107 通过**，前端 Vitest **6/6** 与中央库校验 **4/4** 全绿；发布 `v1.2.5`。
+
+## [已完成／全套单测与发版流水线已验证] T-034 — v1.2.6 Chromaprint 搭档 OP/ED 互认过滤、多集季孤立短离群拦截与失效缓存防自匹配（2026-12-27）
+
+- 根因定位：现网排查无 OP 单集（如《重生者的魔法一定要特别》S02E12 等）误产出 `0.00–23.03s` 假片头，确认为全季共通 4s 片源版权头叠加与单集搭档开场 BGM 的偶发连续命中；原逻辑未校验搭档命中区间是否落在搭档自身 OP/ED 内，且多集季对孤立单对短匹配无离群拦截。
+- 算法与防自匹配修复：升级 `ChromaprintSeasonAnalyzer` 至 `v1.5.0`，将 Intro 与 Credits 均升级为「两阶段搭档区间互认过滤（`FilterNonReciprocalPartnerMatches`）+ 多集季孤立短离群拦截（`IsIsolatedShortSeasonOutlier`）」，保留 2 集新番首播、半季换 OP/ED 及全季短 OP 零回归；同步增加缺失文件路径禁读 `AudioFingerprints` 缓存、同集多版本跳过（`IsSameLogicalEpisode`）与全窗口重复音轨跳过（`IsFullWindowDuplicateAudio`）。
+- 验证与发版：新增 `ChromaprintFalsePositiveGuardTests` 覆盖 7 类正反场景，`.NET 10` 全套 **112/112 通过**，前端 typecheck/test/build 全绿；发布 `v1.2.6`。

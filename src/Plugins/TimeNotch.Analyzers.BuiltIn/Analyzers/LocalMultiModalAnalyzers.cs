@@ -212,7 +212,7 @@ public sealed class ChromaprintSeasonAnalyzer(
     IDataStoreProvider? dataStore = null,
     Func<MediaFileItem, string, double, double, CancellationToken, Task<uint[]>>? fingerprintExtractorOverride = null) : ISegmentAnalyzer
 {
-    public const string Version = "1.4.0";
+    public const string Version = "1.5.0";
     public const int MaxPointBitDifferences = 6;
     public const int InvertedIndexShift = 2;
     public const double MaximumTimeSkipSeconds = 3.5;
@@ -225,6 +225,12 @@ public sealed class ChromaprintSeasonAnalyzer(
     public const double CreditsEofSnapToleranceSeconds = 4.0;
     public const double CreditsEofFingerprintMarginSeconds = 1.25;
     public const double IntroStartSnapToleranceSeconds = 3.5;
+    public const double ReciprocalPartnerMinOverlapSeconds = 10.0;
+    public const double IsolatedOutlierMaxDurationSeconds = 45.0;
+    public const double IsolatedOutlierMinSeasonDurationRatio = 0.55;
+    public const int IsolatedOutlierMinEstablishedSeasonEpisodes = 3;
+    public const int DuplicateAudioMinWindowPoints = 1200;
+    public const double DuplicateAudioMinMatchRatio = 0.85;
     public const double DefaultSnapSearchRadiusSeconds = 3.5;
     public const double DefaultSilenceNoiseDb = -40.0;
     public const double DefaultSilenceMinDurationSeconds = 0.25;
@@ -306,9 +312,16 @@ public sealed class ChromaprintSeasonAnalyzer(
         var orderedFiles = context.Files.Where(f => f.DurationMs > 0).ToList();
         var targetFilter = context.TargetFileIds;
 
-        // Compare across all season neighbors for Intro consensus.
-        // Non-target reference siblings that ALREADY have an Intro skip outer matching & FFmpeg snap-to-cut completely;
-        // non-target siblings still lacking an Intro run fast in-memory matching to support airing/cour backfill.
+        // Compare across all season neighbors for Intro consensus using a two-pass reciprocal filter:
+        // Pass 1 computes raw pairwise matches and records each partner's own Intro region (either persisted
+        // or raw consensus). Pass 2 drops non-reciprocal matches that landed outside a partner's actual OP
+        // (e.g. a shared 4s publisher bumper + 19s ambient BGM when the partner's real OP is at 88-178s)
+        // and rejects single-partner short outliers in seasons with an established >=3-episode OP duration.
+        // Non-target reference siblings that ALREADY have an Intro skip outer matching & FFmpeg snap-to-cut.
+        var partnerIntroRegions = new Dictionary<Guid, (double StartSeconds, double EndSeconds)>();
+        var establishedIntroDurations = new List<double>();
+        var rawIntroPairMatches = new Dictionary<Guid, List<PartnerRegionMatch>>();
+
         for (var i = 0; i < orderedFiles.Count; i++)
         {
             var lhsFile = orderedFiles[i];
@@ -319,6 +332,12 @@ public sealed class ChromaprintSeasonAnalyzer(
             if (!isTarget && existingIntro is not null)
             {
                 detectedIntroEnds[lhsFile.MediaFileId] = existingIntro.EndSeconds;
+                partnerIntroRegions[lhsFile.MediaFileId] = (existingIntro.StartSeconds, existingIntro.EndSeconds);
+                var existingDur = existingIntro.EndSeconds - existingIntro.StartSeconds;
+                if (existingDur >= MinimumIntroSeconds)
+                {
+                    establishedIntroDurations.Add(existingDur);
+                }
                 continue;
             }
 
@@ -327,10 +346,18 @@ public sealed class ChromaprintSeasonAnalyzer(
                 continue;
             }
 
-            var pairMatches = new List<SharedRegionMatch>();
+            var pairMatches = new List<PartnerRegionMatch>();
             for (var j = 0; j < orderedFiles.Count; j++)
             {
-                if (i == j || !introFingerprints.TryGetValue(orderedFiles[j].MediaFileId, out var rhsFp))
+                if (i == j)
+                {
+                    continue;
+                }
+
+                var rhsFile = orderedFiles[j];
+                if (IsSameLogicalEpisode(lhsFile, rhsFile) ||
+                    !introFingerprints.TryGetValue(rhsFile.MediaFileId, out var rhsFp) ||
+                    IsFullWindowDuplicateAudio(lhsFp, rhsFp))
                 {
                     continue;
                 }
@@ -338,52 +365,95 @@ public sealed class ChromaprintSeasonAnalyzer(
                 var match = FindSharedRegion(lhsFp, rhsFp, MinimumIntroSeconds, MaximumIntroSeconds);
                 if (match is not null)
                 {
-                    pairMatches.Add(match.Value);
+                    pairMatches.Add(new PartnerRegionMatch(rhsFile.MediaFileId, match.Value));
                 }
             }
 
-            var consensus = SelectConsensusMatch(pairMatches, clusterToleranceSec);
-            if (consensus is not null)
+            rawIntroPairMatches[lhsFile.MediaFileId] = pairMatches;
+            var rawConsensus = SelectConsensusMatchWithSupport(pairMatches.Select(p => p.Match).ToList(), clusterToleranceSec);
+            if (rawConsensus is not null)
             {
-                var durSec = lhsFile.DurationMs / 1000.0;
-                var rawStart = consensus.Value.LhsStartSeconds <= IntroStartSnapToleranceSeconds ? 0.0 : consensus.Value.LhsStartSeconds;
-                var rawEnd = consensus.Value.LhsEndSeconds;
-
-                var (finalStart, finalEnd, snapNote) = enableSnapToCut
-                    ? await RefineSegmentBoundariesAsync(
-                        lhsFile.CanonicalPath,
-                        durSec,
-                        SegmentKind.Intro,
-                        rawStart,
-                        rawEnd,
-                        snapRadiusSec,
-                        silenceNoiseDb,
-                        silenceMinDurSec,
-                        blackMinDurSec,
-                        ct)
-                    : (rawStart, rawEnd, null);
-
-                candidates.Add(new SegmentCandidate
-                {
-                    MediaFileId = lhsFile.MediaFileId,
-                    Kind = SegmentKind.Intro,
-                    StartSeconds = Math.Round(finalStart, 3),
-                    EndSeconds = Math.Round(finalEnd, 3),
-                    DurationMs = lhsFile.DurationMs,
-                    Provenance = new SegmentProvenance
-                    {
-                        OriginKind = SegmentOriginKind.LocalAnalysis,
-                        ProviderId = "analyzer.chromaprint",
-                        Confidence = consensus.Value.Confidence,
-                        AnalyzerVersion = Version,
-                        UpstreamReference = snapNote
-                    }
-                });
-                detectedIntroEnds[lhsFile.MediaFileId] = finalEnd;
+                partnerIntroRegions[lhsFile.MediaFileId] = (
+                    rawConsensus.Value.Match.LhsStartSeconds,
+                    rawConsensus.Value.Match.LhsEndSeconds);
             }
         }
 
-        // Compare across all season neighbors for Credits consensus + EOF FFT-tail snap.
+        var verifiedIntroConsensus = new Dictionary<Guid, ConsensusMatchResult>();
+        foreach (var (fileId, pairMatches) in rawIntroPairMatches)
+        {
+            var reciprocalMatches = FilterNonReciprocalPartnerMatches(pairMatches, partnerIntroRegions);
+            var verified = SelectConsensusMatchWithSupport(reciprocalMatches, clusterToleranceSec);
+            if (verified is null)
+            {
+                continue;
+            }
+
+            verifiedIntroConsensus[fileId] = verified.Value;
+            if (verified.Value.SupportingPartnerCount >= 2)
+            {
+                var dur = verified.Value.Match.LhsEndSeconds - verified.Value.Match.LhsStartSeconds;
+                if (dur >= MinimumIntroSeconds)
+                {
+                    establishedIntroDurations.Add(dur);
+                }
+            }
+        }
+
+        for (var i = 0; i < orderedFiles.Count; i++)
+        {
+            var lhsFile = orderedFiles[i];
+            if (!verifiedIntroConsensus.TryGetValue(lhsFile.MediaFileId, out var consensusResult))
+            {
+                continue;
+            }
+
+            var consensus = consensusResult.Match;
+            var candDur = consensus.LhsEndSeconds - consensus.LhsStartSeconds;
+            if (IsIsolatedShortSeasonOutlier(candDur, consensusResult.SupportingPartnerCount, establishedIntroDurations))
+            {
+                continue;
+            }
+
+            var durSec = lhsFile.DurationMs / 1000.0;
+            var rawStart = consensus.LhsStartSeconds <= IntroStartSnapToleranceSeconds ? 0.0 : consensus.LhsStartSeconds;
+            var rawEnd = consensus.LhsEndSeconds;
+
+            var (finalStart, finalEnd, snapNote) = enableSnapToCut
+                ? await RefineSegmentBoundariesAsync(
+                    lhsFile.CanonicalPath,
+                    durSec,
+                    SegmentKind.Intro,
+                    rawStart,
+                    rawEnd,
+                    snapRadiusSec,
+                    silenceNoiseDb,
+                    silenceMinDurSec,
+                    blackMinDurSec,
+                    ct)
+                : (rawStart, rawEnd, null);
+
+            candidates.Add(new SegmentCandidate
+            {
+                MediaFileId = lhsFile.MediaFileId,
+                Kind = SegmentKind.Intro,
+                StartSeconds = Math.Round(finalStart, 3),
+                EndSeconds = Math.Round(finalEnd, 3),
+                DurationMs = lhsFile.DurationMs,
+                Provenance = new SegmentProvenance
+                {
+                    OriginKind = SegmentOriginKind.LocalAnalysis,
+                    ProviderId = "analyzer.chromaprint",
+                    Confidence = consensus.Confidence,
+                    AnalyzerVersion = Version,
+                    UpstreamReference = snapNote
+                }
+            });
+            detectedIntroEnds[lhsFile.MediaFileId] = finalEnd;
+        }
+
+        // Compare across all season neighbors for Credits consensus + EOF FFT-tail snap using the same
+        // two-pass reciprocal partner corroboration and multi-episode isolated outlier guard.
         // Non-target reference siblings that ALREADY have Credits skip FFmpeg snap/silence calls while contributing
         // their persisted tail-preview duration as read-only season corroboration evidence.
         var creditsEntries = new List<(
@@ -399,6 +469,9 @@ public sealed class ChromaprintSeasonAnalyzer(
         var priorSiblingsEofCreditsCount = 0;
 
         var isAnimeSeason = context.Series?.IsAnime != false;
+        var partnerCreditsRegions = new Dictionary<Guid, (double StartSeconds, double EndSeconds)>();
+        var establishedCreditsDurations = new List<double>();
+        var rawCreditsPairMatches = new Dictionary<Guid, List<PartnerRegionMatch>>();
 
         for (var i = 0; i < orderedFiles.Count; i++)
         {
@@ -410,6 +483,13 @@ public sealed class ChromaprintSeasonAnalyzer(
 
             if (!isTarget && existingCredits is not null)
             {
+                partnerCreditsRegions[lhsFile.MediaFileId] = (existingCredits.StartSeconds, existingCredits.EndSeconds);
+                var existingDur = existingCredits.EndSeconds - existingCredits.StartSeconds;
+                if (existingDur >= MinimumCreditsSeconds)
+                {
+                    establishedCreditsDurations.Add(existingDur);
+                }
+
                 var existingPreview = lhsExisting?.FirstOrDefault(s => s.Kind == SegmentKind.Preview);
                 if (existingPreview is not null &&
                     durSec - existingPreview.EndSeconds <= 1.5 &&
@@ -440,10 +520,18 @@ public sealed class ChromaprintSeasonAnalyzer(
             }
 
             var maxDur = Math.Max(MinimumCreditsSeconds + 1, durSec - lhsCred.WindowStart - 1.0);
-            var pairMatches = new List<SharedRegionMatch>();
+            var pairMatches = new List<PartnerRegionMatch>();
             for (var j = 0; j < orderedFiles.Count; j++)
             {
-                if (i == j || !creditsFingerprints.TryGetValue(orderedFiles[j].MediaFileId, out var rhsCred))
+                if (i == j)
+                {
+                    continue;
+                }
+
+                var rhsFile = orderedFiles[j];
+                if (IsSameLogicalEpisode(lhsFile, rhsFile) ||
+                    !creditsFingerprints.TryGetValue(rhsFile.MediaFileId, out var rhsCred) ||
+                    IsFullWindowDuplicateAudio(lhsCred.Points, rhsCred.Points))
                 {
                     continue;
                 }
@@ -457,86 +545,133 @@ public sealed class ChromaprintSeasonAnalyzer(
                         continue;
                     }
 
-                    pairMatches.Add(match.Value);
+                    pairMatches.Add(new PartnerRegionMatch(rhsFile.MediaFileId, match.Value));
                 }
             }
 
-            var consensus = SelectConsensusMatch(pairMatches, clusterToleranceSec);
-            if (consensus is not null)
+            rawCreditsPairMatches[lhsFile.MediaFileId] = pairMatches;
+            var rawConsensus = SelectConsensusMatchWithSupport(pairMatches.Select(p => p.Match).ToList(), clusterToleranceSec);
+            if (rawConsensus is not null)
             {
-                var credStart = lhsCred.WindowStart + consensus.Value.LhsStartSeconds;
-                var credEnd = lhsCred.WindowStart + consensus.Value.LhsEndSeconds;
-                var fpEndSec = lhsCred.WindowStart + Math.Max(0, lhsCred.Points.Length - 1) * FFmpegMediaProbeService.ChromaprintSampleDuration;
+                partnerCreditsRegions[lhsFile.MediaFileId] = (
+                    lhsCred.WindowStart + rawConsensus.Value.Match.LhsStartSeconds,
+                    lhsCred.WindowStart + rawConsensus.Value.Match.LhsEndSeconds);
+            }
+        }
 
-                // Chromaprint's FFT window stops emitting fingerprints ~2.75s before stream EOF.
-                // Only snap Credits to EOF when the matched region actually reached the end of the
-                // extracted fingerprint (avoid swallowing unique-audio 3-4s post-ED previews).
-                if (ShouldSnapCreditsToEof(durSec, credEnd, fpEndSec, eofSnapWindowSec))
+        var verifiedCreditsConsensus = new Dictionary<Guid, ConsensusMatchResult>();
+        foreach (var (fileId, pairMatches) in rawCreditsPairMatches)
+        {
+            var reciprocalMatches = FilterNonReciprocalPartnerMatches(
+                pairMatches,
+                partnerCreditsRegions,
+                partnerWindowOffsetResolver: pid => creditsFingerprints.TryGetValue(pid, out var rc) ? rc.WindowStart : 0.0);
+            var verified = SelectConsensusMatchWithSupport(reciprocalMatches, clusterToleranceSec);
+            if (verified is null)
+            {
+                continue;
+            }
+
+            verifiedCreditsConsensus[fileId] = verified.Value;
+            if (verified.Value.SupportingPartnerCount >= 2)
+            {
+                var dur = verified.Value.Match.LhsEndSeconds - verified.Value.Match.LhsStartSeconds;
+                if (dur >= MinimumCreditsSeconds)
                 {
-                    credEnd = durSec;
+                    establishedCreditsDurations.Add(dur);
                 }
+            }
+        }
 
-                var (finalStart, finalEnd, snapNote) = enableSnapToCut
-                    ? await RefineSegmentBoundariesAsync(
-                        lhsFile.CanonicalPath,
-                        durSec,
-                        SegmentKind.Credits,
-                        credStart,
-                        credEnd,
-                        snapRadiusSec,
-                        silenceNoiseDb,
-                        silenceMinDurSec,
-                        blackMinDurSec,
-                        ct)
-                    : (credStart, credEnd, null);
+        for (var i = 0; i < orderedFiles.Count; i++)
+        {
+            var lhsFile = orderedFiles[i];
+            if (!verifiedCreditsConsensus.TryGetValue(lhsFile.MediaFileId, out var consensusResult) ||
+                !creditsFingerprints.TryGetValue(lhsFile.MediaFileId, out var lhsCred))
+            {
+                continue;
+            }
 
-                var pinnedToEof = durSec - finalEnd <= 0.5;
-                TailPreviewSplitCandidate? tailSplit = null;
+            var consensus = consensusResult.Match;
+            var candDur = consensus.LhsEndSeconds - consensus.LhsStartSeconds;
+            if (IsIsolatedShortSeasonOutlier(candDur, consensusResult.SupportingPartnerCount, establishedCreditsDurations))
+            {
+                continue;
+            }
 
-                // Detect silence-separated recurring short preview cards (e.g. ~90s ED + 1.5-2.5s silence + ~5s preview sting)
-                // that Chromaprint bridged into one EOF Credits block.
-                var totalCreditsSpan = finalEnd - finalStart;
-                if (enableSnapToCut &&
-                    isAnimeSeason &&
-                    lhsFile.MediaKind == MediaKind.Episode &&
-                    durSec < 2200.0 &&
-                    pinnedToEof &&
-                    totalCreditsSpan >= TailPreviewMinCombinedCreditsSeconds &&
-                    totalCreditsSpan <= TailPreviewMaxCombinedCreditsSeconds &&
-                    File.Exists(lhsFile.CanonicalPath))
+            var durSec = lhsFile.DurationMs / 1000.0;
+            var credStart = lhsCred.WindowStart + consensus.LhsStartSeconds;
+            var credEnd = lhsCred.WindowStart + consensus.LhsEndSeconds;
+            var fpEndSec = lhsCred.WindowStart + Math.Max(0, lhsCred.Points.Length - 1) * FFmpegMediaProbeService.ChromaprintSampleDuration;
+
+            // Chromaprint's FFT window stops emitting fingerprints ~2.75s before stream EOF.
+            // Only snap Credits to EOF when the matched region actually reached the end of the
+            // extracted fingerprint (avoid swallowing unique-audio 3-4s post-ED previews).
+            if (ShouldSnapCreditsToEof(durSec, credEnd, fpEndSec, eofSnapWindowSec))
+            {
+                credEnd = durSec;
+            }
+
+            var (finalStart, finalEnd, snapNote) = enableSnapToCut
+                ? await RefineSegmentBoundariesAsync(
+                    lhsFile.CanonicalPath,
+                    durSec,
+                    SegmentKind.Credits,
+                    credStart,
+                    credEnd,
+                    snapRadiusSec,
+                    silenceNoiseDb,
+                    silenceMinDurSec,
+                    blackMinDurSec,
+                    ct)
+                : (credStart, credEnd, null);
+
+            var pinnedToEof = durSec - finalEnd <= 0.5;
+            TailPreviewSplitCandidate? tailSplit = null;
+
+            // Detect silence-separated recurring short preview cards (e.g. ~90s ED + 1.5-2.5s silence + ~5s preview sting)
+            // that Chromaprint bridged into one EOF Credits block.
+            var totalCreditsSpan = finalEnd - finalStart;
+            if (enableSnapToCut &&
+                isAnimeSeason &&
+                lhsFile.MediaKind == MediaKind.Episode &&
+                durSec < 2200.0 &&
+                pinnedToEof &&
+                totalCreditsSpan >= TailPreviewMinCombinedCreditsSeconds &&
+                totalCreditsSpan <= TailPreviewMaxCombinedCreditsSeconds &&
+                File.Exists(lhsFile.CanonicalPath))
+            {
+                var tailWindowStart = Math.Max(finalStart + 70.0, durSec - 22.0);
+                var tailWindowDur = durSec - tailWindowStart;
+                if (tailWindowDur >= 6.0)
                 {
-                    var tailWindowStart = Math.Max(finalStart + 70.0, durSec - 22.0);
-                    var tailWindowDur = durSec - tailWindowStart;
-                    if (tailWindowDur >= 6.0)
+                    try
                     {
-                        try
-                        {
-                            var tailSilences = await ffmpeg.DetectSilenceIntervalsAsync(
-                                lhsFile.CanonicalPath,
-                                tailWindowStart,
-                                tailWindowDur,
-                                noiseDb: silenceNoiseDb,
-                                minDurationSeconds: TailPreviewMinSilenceGapSeconds,
-                                ct: ct);
-                            tailSplit = TrySplitSwallowedTailPreview(finalStart, durSec, tailSilences);
-                        }
-                        catch
-                        {
-                            // Non-fatal: keep unsplit Credits
-                        }
+                        var tailSilences = await ffmpeg.DetectSilenceIntervalsAsync(
+                            lhsFile.CanonicalPath,
+                            tailWindowStart,
+                            tailWindowDur,
+                            noiseDb: silenceNoiseDb,
+                            minDurationSeconds: TailPreviewMinSilenceGapSeconds,
+                            ct: ct);
+                        tailSplit = TrySplitSwallowedTailPreview(finalStart, durSec, tailSilences);
+                    }
+                    catch
+                    {
+                        // Non-fatal: keep unsplit Credits
                     }
                 }
-
-                creditsEntries.Add((
-                    lhsFile,
-                    durSec,
-                    finalStart,
-                    finalEnd,
-                    consensus.Value.Confidence,
-                    snapNote,
-                    pinnedToEof,
-                    tailSplit));
             }
+
+            creditsEntries.Add((
+                lhsFile,
+                durSec,
+                finalStart,
+                finalEnd,
+                consensus.Confidence,
+                snapNote,
+                pinnedToEof,
+                tailSplit));
         }
 
         // Require season-level corroboration before committing silence-separated tail preview splits
@@ -617,6 +752,13 @@ public sealed class ChromaprintSeasonAnalyzer(
             return [];
         }
 
+        // Never serve cached fingerprints for stale/renamed ghost rows whose media file no longer exists on disk,
+        // otherwise a newly renamed episode could self-match its own stale ghost row bit-for-bit.
+        if (fingerprintExtractorOverride is null && !File.Exists(file.CanonicalPath))
+        {
+            return [];
+        }
+
         if (dataStore is not null)
         {
             var cached = await dataStore.Segments.GetAudioFingerprintAsync(
@@ -674,6 +816,106 @@ public sealed class ChromaprintSeasonAnalyzer(
         double RhsEndSeconds,
         double Confidence);
 
+    public readonly record struct PartnerRegionMatch(
+        Guid PartnerId,
+        SharedRegionMatch Match);
+
+    public readonly record struct ConsensusMatchResult(
+        SharedRegionMatch Match,
+        int SupportingPartnerCount);
+
+    public static bool IsSameLogicalEpisode(MediaFileItem lhs, MediaFileItem rhs) =>
+        lhs.EpisodeNumber.HasValue &&
+        rhs.EpisodeNumber.HasValue &&
+        lhs.EpisodeNumber.Value == rhs.EpisodeNumber.Value &&
+        lhs.EffectiveSeasonNumber == rhs.EffectiveSeasonNumber;
+
+    public static bool IsFullWindowDuplicateAudio(ReadOnlySpan<uint> lhs, ReadOnlySpan<uint> rhs)
+    {
+        var count = Math.Min(lhs.Length, rhs.Length);
+        if (count < DuplicateAudioMinWindowPoints)
+        {
+            return false;
+        }
+
+        var matched = 0;
+        for (var i = 0; i < count; i++)
+        {
+            if (BitOperations.PopCount(lhs[i] ^ rhs[i]) <= MaxPointBitDifferences)
+            {
+                matched++;
+            }
+        }
+
+        return (double)matched / count >= DuplicateAudioMinMatchRatio;
+    }
+
+    /// <summary>
+    /// Drops pairwise matches whose matched partner interval does not substantively overlap that partner's own
+    /// known/consensus OP or ED region (preventing an OP-less episode from matching a partner's non-OP bumper or BGM).
+    /// </summary>
+    public static List<SharedRegionMatch> FilterNonReciprocalPartnerMatches(
+        IReadOnlyList<PartnerRegionMatch> matches,
+        IReadOnlyDictionary<Guid, (double StartSeconds, double EndSeconds)> partnerRegions,
+        double rhsWindowOffsetSeconds = 0.0,
+        Func<Guid, double>? partnerWindowOffsetResolver = null)
+    {
+        if (matches.Count == 0)
+        {
+            return [];
+        }
+
+        var kept = new List<SharedRegionMatch>(matches.Count);
+        foreach (var pm in matches)
+        {
+            if (!partnerRegions.TryGetValue(pm.PartnerId, out var partnerRegion))
+            {
+                kept.Add(pm.Match);
+                continue;
+            }
+
+            var offset = partnerWindowOffsetResolver?.Invoke(pm.PartnerId) ?? rhsWindowOffsetSeconds;
+            var rhsStart = offset + pm.Match.RhsStartSeconds;
+            var rhsEnd = offset + pm.Match.RhsEndSeconds;
+            var matchLen = rhsEnd - rhsStart;
+            if (matchLen <= 0)
+            {
+                continue;
+            }
+
+            var overlap = Math.Min(rhsEnd, partnerRegion.EndSeconds) - Math.Max(rhsStart, partnerRegion.StartSeconds);
+            var minRequired = Math.Min(ReciprocalPartnerMinOverlapSeconds, matchLen * 0.5);
+            if (overlap >= minRequired)
+            {
+                kept.Add(pm.Match);
+            }
+        }
+
+        return kept;
+    }
+
+    /// <summary>
+    /// Rejects single-partner short outliers (e.g. two OP-less episodes sharing a 23s publisher bumper + BGM)
+    /// when the season already has an established consensus OP/ED duration from at least 3 episodes.
+    /// Legitimate 2-episode airing starts, 2-cour full-length OP2/ED2 switches, whole-season short OPs,
+    /// and multi-partner truncated dialogue-overlay matches are all preserved.
+    /// </summary>
+    public static bool IsIsolatedShortSeasonOutlier(
+        double candidateDurationSeconds,
+        int supportingPartnerCount,
+        IReadOnlyList<double> establishedSeasonDurations)
+    {
+        if (supportingPartnerCount > 1 ||
+            establishedSeasonDurations.Count < IsolatedOutlierMinEstablishedSeasonEpisodes)
+        {
+            return false;
+        }
+
+        var seasonMedian = ComputeMedian(establishedSeasonDurations);
+        return candidateDurationSeconds < IsolatedOutlierMaxDurationSeconds &&
+               candidateDurationSeconds < seasonMedian * IsolatedOutlierMinSeasonDurationRatio;
+    }
+
     /// <summary>
     /// Aggregates matches across multiple sibling episodes into a single consensus region.
     /// Uses overlap-aware connected-component clustering so nested truncated matches of the same OP/ED
@@ -682,6 +924,11 @@ public sealed class ChromaprintSeasonAnalyzer(
     /// envelope when partner dialogue overlays cause asymmetric one-sided truncation.
     /// </summary>
     public static SharedRegionMatch? SelectConsensusMatch(
+        IReadOnlyList<SharedRegionMatch> matches,
+        double clusterToleranceSeconds = 15.0) =>
+        SelectConsensusMatchWithSupport(matches, clusterToleranceSeconds)?.Match;
+
+    public static ConsensusMatchResult? SelectConsensusMatchWithSupport(
         IReadOnlyList<SharedRegionMatch> matches,
         double clusterToleranceSeconds = 15.0)
     {
@@ -692,7 +939,7 @@ public sealed class ChromaprintSeasonAnalyzer(
 
         if (matches.Count == 1)
         {
-            return matches[0];
+            return new ConsensusMatchResult(matches[0], 1);
         }
 
         var clusters = BuildOverlapClusters(matches, clusterToleranceSeconds);
@@ -721,18 +968,19 @@ public sealed class ChromaprintSeasonAnalyzer(
             if (resolvedEnd > resolvedStart)
             {
                 var boostedConf = Math.Clamp(Math.Round(bestCluster.Average(m => m.Confidence) + 0.015, 3), 0.75, 0.98);
-                return new SharedRegionMatch(resolvedStart, resolvedEnd, 0, 0, boostedConf);
+                return new ConsensusMatchResult(new SharedRegionMatch(resolvedStart, resolvedEnd, 0, 0, boostedConf), bestCluster.Count);
             }
         }
 
         // For 2-match clusters, prefer the longer match when confidences are comparable (within 0.02)
         // so one partner-truncated match does not override a full-length match.
         var maxConf = bestCluster.Max(m => m.Confidence);
-        return bestCluster
+        var chosen = bestCluster
             .Where(m => maxConf - m.Confidence <= 0.02)
             .OrderByDescending(m => m.LhsEndSeconds - m.LhsStartSeconds)
             .ThenByDescending(m => m.Confidence)
             .First();
+        return new ConsensusMatchResult(chosen, bestCluster.Count);
     }
 
     private static List<List<SharedRegionMatch>> BuildOverlapClusters(

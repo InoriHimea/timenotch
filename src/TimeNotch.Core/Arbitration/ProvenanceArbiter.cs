@@ -29,7 +29,9 @@ public static class ProvenanceArbiter
         ISet<SegmentKind> tombstonedKinds,
         long durationToleranceMs = DurationVariantMatcher.DefaultToleranceMs,
         SeasonConsensusProfile? seasonConsensus = null,
-        SegmentGuardrailProfile? guardrailProfile = null)
+        SegmentGuardrailProfile? guardrailProfile = null,
+        DoubleCreditsSkipStrategy doubleCreditsStrategy = DoubleCreditsSkipStrategy.PromptManual,
+        DoubleCreditsPlan? doubleCreditsPlan = null)
     {
         var existingByKind = existingSegments.ToDictionary(s => s.Kind);
         var winners = new List<CanonicalSegment>();
@@ -126,6 +128,76 @@ public static class ProvenanceArbiter
 
             var top = ranked[0];
             var verification = DetermineVerificationState(top, ranked, profile);
+            var resolvedStart = top.StartSeconds;
+            var resolvedEnd = top.EndSeconds;
+            var resolvedProvenance = top.Provenance with
+            {
+                VerificationState = verification
+            };
+
+            if (kind == SegmentKind.Credits && !hasManualCandidate)
+            {
+                var effectiveDoublePlan = doubleCreditsPlan ??
+                    ArbitrationAdvisoryBuilder.DetectDoubleCreditsPlan(validCandidates, fileDurSec);
+
+                if (effectiveDoublePlan is not null)
+                {
+                    var splitTag = effectiveDoublePlan.SplitEvidence is not ("candidate:boundary" or "candidate:adjacent")
+                        ? ArbitrationAdvisoryBuilder.FormatSplitTag(
+                            effectiveDoublePlan.Part1EndSeconds,
+                            effectiveDoublePlan.Part2StartSeconds,
+                            effectiveDoublePlan.SplitEvidence)
+                        : null;
+
+                    var combinedRef = string.IsNullOrWhiteSpace(splitTag)
+                        ? resolvedProvenance.UpstreamReference
+                        : string.IsNullOrWhiteSpace(resolvedProvenance.UpstreamReference)
+                            ? splitTag
+                            : $"{resolvedProvenance.UpstreamReference}|{splitTag}";
+
+                    switch (doubleCreditsStrategy)
+                    {
+                        case DoubleCreditsSkipStrategy.SkipBoth:
+                            resolvedStart = effectiveDoublePlan.FullStartSeconds;
+                            resolvedEnd = effectiveDoublePlan.FullEndSeconds;
+                            resolvedProvenance = resolvedProvenance with
+                            {
+                                ProviderId = "arbiter.double_credits.both",
+                                VerificationState = SegmentVerificationState.Conflicted,
+                                UpstreamReference = combinedRef
+                            };
+                            break;
+                        case DoubleCreditsSkipStrategy.SkipFirstOnly:
+                            resolvedStart = effectiveDoublePlan.Part1StartSeconds;
+                            resolvedEnd = effectiveDoublePlan.Part1EndSeconds;
+                            resolvedProvenance = resolvedProvenance with
+                            {
+                                ProviderId = "arbiter.double_credits.part1",
+                                VerificationState = SegmentVerificationState.Conflicted,
+                                UpstreamReference = combinedRef
+                            };
+                            break;
+                        case DoubleCreditsSkipStrategy.SkipSecondOnly:
+                            resolvedStart = effectiveDoublePlan.Part2StartSeconds;
+                            resolvedEnd = effectiveDoublePlan.Part2EndSeconds;
+                            resolvedProvenance = resolvedProvenance with
+                            {
+                                ProviderId = "arbiter.double_credits.part2",
+                                VerificationState = SegmentVerificationState.Conflicted,
+                                UpstreamReference = combinedRef
+                            };
+                            break;
+                        case DoubleCreditsSkipStrategy.PromptManual:
+                        default:
+                            resolvedProvenance = resolvedProvenance with
+                            {
+                                VerificationState = SegmentVerificationState.Conflicted,
+                                UpstreamReference = combinedRef
+                            };
+                            break;
+                    }
+                }
+            }
 
             // Preserve existing SegmentId if updating the same file+kind
             var segmentId = existingByKind.TryGetValue(kind, out var prev) ? prev.SegmentId : Guid.NewGuid();
@@ -136,13 +208,10 @@ public static class ProvenanceArbiter
                 MediaFileId = file.MediaFileId,
                 SeriesId = file.SeriesId,
                 Kind = kind,
-                StartSeconds = Math.Round(top.StartSeconds, 3),
-                EndSeconds = Math.Round(top.EndSeconds, 3),
+                StartSeconds = Math.Round(resolvedStart, 3),
+                EndSeconds = Math.Round(resolvedEnd, 3),
                 DurationMs = file.DurationMs > 0 ? file.DurationMs : top.DurationMs,
-                Provenance = top.Provenance with
-                {
-                    VerificationState = verification
-                },
+                Provenance = resolvedProvenance,
                 UpdatedAtUtc = DateTimeOffset.UtcNow
             });
         }
@@ -520,6 +589,18 @@ public static class ProvenanceArbiter
                 p.Provenance.Confidence >= 0.75 &&
                 (Math.Abs(p.StartSeconds - top.StartSeconds) >= profile.ConflictThresholdSec ||
                  Math.Abs(p.EndSeconds - top.EndSeconds) >= profile.ConflictThresholdSec)))
+        {
+            return SegmentVerificationState.Conflicted;
+        }
+
+        // Cross-tier credible disagreement (e.g. LocalAnalysis Chromaprint vs ThirdPartyPlatform TheIntroDB
+        // or CentralRegistry differing by >= 12s): flag as Conflicted so the user is prompted to arbitrate.
+        if (ArbitrationAdvisoryBuilder.IsCrossTierConflictEligiblePeer(top) &&
+            peers.Any(p =>
+                p.Provenance.OriginKind != top.Provenance.OriginKind &&
+                ArbitrationAdvisoryBuilder.IsCrossTierConflictEligiblePeer(p) &&
+                (Math.Abs(p.StartSeconds - top.StartSeconds) >= profile.CrossTierConflictThresholdSec ||
+                 Math.Abs(p.EndSeconds - top.EndSeconds) >= profile.CrossTierConflictThresholdSec)))
         {
             return SegmentVerificationState.Conflicted;
         }

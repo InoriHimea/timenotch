@@ -8,6 +8,7 @@ using TimeNotch.Analyzers.BuiltIn.FFmpeg;
 using TimeNotch.Connectors.BuiltIn;
 using TimeNotch.Contracts.Models;
 using TimeNotch.Contracts.Spi;
+using TimeNotch.Core.Arbitration;
 using TimeNotch.Core.Benchmark;
 using TimeNotch.Core.Delivery;
 using TimeNotch.Core.Orchestration;
@@ -383,7 +384,7 @@ api.MapGet("/system/overview", async (CancellationToken ct) =>
 
     return Results.Ok(new
     {
-        version = "1.2.6",
+        version = "1.2.7",
         license = "GNU AGPL-3.0",
         ffmpegAvailable = ffmpegReady,
         dataStorePlugin = dataStore.DisplayName,
@@ -798,6 +799,8 @@ api.MapGet("/files/{mediaFileId:guid}", async (Guid mediaFileId, CancellationTok
     var tombstones = await dataStore.Tombstones.ListTombstonesAsync(mediaFileId, ct);
     var connectors = await dataStore.Settings.ListConnectorsAsync(ct);
     var globalPolicy = await engine.GetGlobalDeliveryPolicyAsync(ct);
+    var analyzerSettings = await engine.GetGlobalAnalyzerSettingsAsync(ct);
+    var arbitrationAdvisories = ArbitrationAdvisoryBuilder.BuildForFile(file, segments, candidates);
 
     var policyPreviews = connectors.Select(conn =>
     {
@@ -838,7 +841,9 @@ api.MapGet("/files/{mediaFileId:guid}", async (Guid mediaFileId, CancellationTok
             badge = c.Provenance.ToBadgeLabel()
         }),
         tombstones,
-        policyPreviews
+        policyPreviews,
+        arbitrationAdvisories,
+        doubleCreditsSkipStrategy = analyzerSettings.DoubleCreditsSkipStrategy
     });
 });
 

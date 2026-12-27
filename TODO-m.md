@@ -197,3 +197,9 @@
 - 根因定位：现网排查无 OP 单集（如《重生者的魔法一定要特别》S02E12 等）误产出 `0.00–23.03s` 假片头，确认为全季共通 4s 片源版权头叠加与单集搭档开场 BGM 的偶发连续命中；原逻辑未校验搭档命中区间是否落在搭档自身 OP/ED 内，且多集季对孤立单对短匹配无离群拦截。
 - 算法与防自匹配修复：升级 `ChromaprintSeasonAnalyzer` 至 `v1.5.0`，将 Intro 与 Credits 均升级为「两阶段搭档区间互认过滤（`FilterNonReciprocalPartnerMatches`）+ 多集季孤立短离群拦截（`IsIsolatedShortSeasonOutlier`）」，保留 2 集新番首播、半季换 OP/ED 及全季短 OP 零回归；同步增加缺失文件路径禁读 `AudioFingerprints` 缓存、同集多版本跳过（`IsSameLogicalEpisode`）与全窗口重复音轨跳过（`IsFullWindowDuplicateAudio`）。
 - 验证与发版：新增 `ChromaprintFalsePositiveGuardTests` 覆盖 7 类正反场景，`.NET 10` 全套 **112/112 通过**，前端 typecheck/test/build 全绿；发布 `v1.2.6`。
+
+## [已完成／全套单测与发版流水线已验证] T-035 — v1.2.7 跨源不匹配人工仲裁提示与双 ED 多策略跳过方案（2026-12-27）
+
+- 跨源冲突与多可信源仲裁：在 `ProvenanceArbiter` 引入跨层级可信源分歧阈值（`CrossTierConflictThresholdSec = 12s`，过滤旧 `.edl` 漂移噪声），并在 `TimeNotchEngine` 对疑似截断的本地片头/片尾自动补充社区源交叉核验；新增 `ArbitrationAdvisoryBuilder` 向 `GET /api/v1/files/{id}` 输出 `arbitrationAdvisories`（含多可信源首尾偏差与诊断摘要）。
+- 双 ED 识别与三档跳过方案：支持自动识别「宽组合源 + 窄常规 ED」及「两段相邻片尾」双 ED 结构并做窄窗口黑场+静音转场精确定界；在全局系统设置（`/settings`）新增 `DoubleCreditsSkipStrategy`（`PromptManual` / `SkipBoth` / `SkipFirstOnly` / `SkipSecondOnly`），并在精修台（`ArbitrationAndDoubleEdPanel`）提供多可信源一键预览/采纳锁定、双 ED 三档方案切换及播放头自定义分界点。
+- 验证与发版：新增 `DoubleCreditsAndArbitrationTests`，`.NET 10` 全套 **118/118 通过**，前端 typecheck/Vitest **6/6**/静态导出与中央库校验 **4/4** 全绿；发布 `v1.2.7`。

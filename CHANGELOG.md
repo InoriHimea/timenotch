@@ -2,6 +2,20 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.2.7] - 2026-12-27
+
+Cross-source mismatch detection with guided manual arbitration across credible sources, plus automatic double-ED (two-part finale credits) split detection and multi-mode skip strategies (`SkipBoth`, `SkipFirstOnly`, `SkipSecondOnly`, `PromptManual`).
+
+### Added
+
+- **Cross-Source Credible Mismatch Detection & Guided Manual Arbitration (`ProvenanceArbiter`, `ArbitrationAdvisoryBuilder`, `TimeNotchEngine`)**:
+  - Extended `ProvenanceArbiter` with `CrossTierConflictThresholdSec` (`12s`) so material divergence between credible sources across provenance tiers (e.g. local `Chromaprint` vs `TheIntroDB`/`IntroDB`/`AniSkip` or `CentralRegistry`, excluding legacy `.edl` noise) automatically flags `Conflicted` and queues the episode for manual review.
+  - Extended `TimeNotchEngine` to automatically cross-check community sources on normal-length episodes (`>= 15m`) whose local `Credits` (`< 70s`) or `Intro` (`< 65s`) appears truncated, surfacing alternative credible sources instead of silently hiding them.
+  - Added `arbitrationAdvisories` and `doubleCreditsSkipStrategy` to `GET /api/v1/files/{id}` with ranked credible source options, start/end deltas, and diagnostic summaries.
+- **Double-ED Detection & Multi-Mode Skip Strategies (`DoubleCreditsSkipStrategy`, `ArbitrationAndDoubleEdPanel`)**:
+  - Added `ArbitrationAdvisoryBuilder.DetectDoubleCreditsPlan` to recognize both composite+narrow and adjacent two-part finale credits, with targeted narrow-window FFmpeg black+silence transition probing (`ParseBestTransitionCutFromFfmpegStderr`) persisted via `double-ed-split=` metadata for zero-overhead UI reload.
+  - Added global `DoubleCreditsSkipStrategy` setting (`PromptManual` / `SkipBoth` / `SkipFirstOnly` / `SkipSecondOnly`) in `/settings` and an interactive **Manual Arbitration & Double-ED Skip Strategy** panel in `Workbench` (`全跳过` / `只跳过第一段` / `只跳过第二段`, playhead custom split point, plus one-click preview and adopt-and-lock for any credible source).
+
 ## [1.2.6] - 2026-12-27
 
 Eliminates Chromaprint false-positive Intro/Credits hits on OP-less or ED-less episodes caused by publisher bumpers + incidental BGM matches, stale renamed ghost fingerprint cache rows, or multi-version duplicate audio tracks.

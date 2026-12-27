@@ -75,6 +75,7 @@ public sealed record SegmentGuardrailProfile
     public double SeasonConsensusMaxSpanRatio { get; init; } = 1.45;
     public double AgreementToleranceSec { get; init; } = 1.5;
     public double ConflictThresholdSec { get; init; } = 4.0;
+    public double CrossTierConflictThresholdSec { get; init; } = 12.0;
     public double CommunityAgreementToleranceSec { get; init; } = 3.0;
     public double CommercialOverlapDropRatio { get; init; } = 0.50;
     public double ThirdPartyOverlapDropRatio { get; init; } = 0.60;

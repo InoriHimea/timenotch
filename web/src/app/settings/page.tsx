@@ -19,6 +19,7 @@ import {
   apiFetch,
   BenchmarkDatasetDto,
   BenchmarkEvaluationReportDto,
+  DoubleCreditsSkipStrategy,
   GlobalAnalyzerSettingsDto,
   HardwareTranscodeMode,
   KIND_LABELS
@@ -42,6 +43,7 @@ const DEFAULT_ANALYZER_SETTINGS: GlobalAnalyzerSettingsDto = {
   silenceNoiseThresholdDb: -40,
   silenceMinDurationSeconds: 0.25,
   blackDetectMinDurationSeconds: 0.15,
+  doubleCreditsSkipStrategy: "PromptManual",
   playbackTranscodeMode: "Auto",
   vaapiDevicePath: "/dev/dri/renderD128",
   defaultEdlImport: {
@@ -538,6 +540,26 @@ export default function SettingsPage() {
                     }
                     className="input-cw font-mono-tech text-[13px]"
                   />
+                </Field>
+                <Field
+                  label="双段式片尾（双 ED）默认跳过方案"
+                  hint="如最终话出现「黑底 Staff 表 + 常规 ED」双段片尾时的默认自动仲裁策略（均可在精修台单集覆盖）"
+                >
+                  <select
+                    value={settings.doubleCreditsSkipStrategy ?? "PromptManual"}
+                    onChange={(e) =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        doubleCreditsSkipStrategy: e.target.value as DoubleCreditsSkipStrategy
+                      }))
+                    }
+                    className="input-cw"
+                  >
+                    <option value="PromptManual">仅标冲突并提示人工仲裁（推荐默认）</option>
+                    <option value="SkipBoth">全跳过 · 合并跳过第一段 + 第二段</option>
+                    <option value="SkipFirstOnly">只跳过第一段 · 跳过前段，保留第二段</option>
+                    <option value="SkipSecondOnly">只跳过第二段 · 保留第一段，跳过后段</option>
+                  </select>
                 </Field>
               </div>
             </section>

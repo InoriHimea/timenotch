@@ -2,8 +2,11 @@
 // SPDX-FileCopyrightText: Copyright (C) 2026 InoriHimea and contributors
 
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using TimeNotch.Contracts.Models;
 using TimeNotch.Contracts.Spi;
@@ -864,18 +867,35 @@ public sealed partial class TimeNotchEngine(
                 }
             }
 
-            // 4. Community Sources Fallback (target files still missing Intro or Credits)
+            // 4. Community Sources Fallback & Cross-Check (target files missing Intro/Credits OR showing
+            //    suspiciously short/truncated local Intro/Credits that may signal a double-ED or dialogue-cut mismatch)
             if (request.QueryCommunity && analyzerSettings.EnableCommunitySources)
             {
                 foreach (var f in groupTargets)
                 {
                     var currentFileCandidates = candidatesByFile[f.MediaFileId];
+                    var existingForFile = existingByFile[f.MediaFileId];
                     var hasIntro = currentFileCandidates.Any(c => c.Kind == SegmentKind.Intro) ||
-                                   existingByFile[f.MediaFileId].Any(s => s.Kind == SegmentKind.Intro);
+                                   existingForFile.Any(s => s.Kind == SegmentKind.Intro);
                     var hasCredits = currentFileCandidates.Any(c => c.Kind == SegmentKind.Credits) ||
-                                     existingByFile[f.MediaFileId].Any(s => s.Kind == SegmentKind.Credits);
+                                     existingForFile.Any(s => s.Kind == SegmentKind.Credits);
 
-                    if (hasIntro && hasCredits)
+                    var fileDurSec = f.DurationMs / 1000.0;
+                    var localCreditsMaxSpan = currentFileCandidates
+                        .Where(c => c.Kind == SegmentKind.Credits && c.Provenance.OriginKind == SegmentOriginKind.LocalAnalysis)
+                        .Select(c => c.EndSeconds - c.StartSeconds)
+                        .DefaultIfEmpty(0)
+                        .Max();
+                    var localIntroMaxSpan = currentFileCandidates
+                        .Where(c => c.Kind == SegmentKind.Intro && c.Provenance.OriginKind == SegmentOriginKind.LocalAnalysis)
+                        .Select(c => c.EndSeconds - c.StartSeconds)
+                        .DefaultIfEmpty(0)
+                        .Max();
+                    var needsTruncatedCrossCheck = fileDurSec >= 900.0 &&
+                        ((localCreditsMaxSpan > 0 && localCreditsMaxSpan < 70.0) ||
+                         (localIntroMaxSpan > 0 && localIntroMaxSpan < 65.0));
+
+                    if (hasIntro && hasCredits && !needsTruncatedCrossCheck)
                     {
                         continue;
                     }
@@ -954,13 +974,44 @@ public sealed partial class TimeNotchEngine(
 
                 var tombstonedKinds = tombstones.Select(t => t.Kind).ToHashSet();
 
+                // Detect double-ED structure and optionally refine the Part 1 / Part 2 transition boundary
+                // via a single targeted black+silence probe on the narrow gap between Part 1 start and Part 2 start.
+                var latestFileDurSec = latestFile.DurationMs / 1000.0;
+                var doubleCreditsPlan = ArbitrationAdvisoryBuilder.DetectDoubleCreditsPlan(fileCandidates, latestFileDurSec);
+                if (doubleCreditsPlan is not null &&
+                    doubleCreditsPlan.SplitEvidence == "candidate:boundary" &&
+                    analyzerSettings.EnableBoundarySnapToCut &&
+                    File.Exists(latestFile.CanonicalPath))
+                {
+                    var winStart = doubleCreditsPlan.Part1StartSeconds + 15.0;
+                    var winEnd = Math.Min(latestFileDurSec - 15.0, doubleCreditsPlan.Part2StartSeconds + 5.0);
+                    if (winEnd - winStart >= 5.0)
+                    {
+                        var probedCut = await ProbeTransitionCutWithFfmpegAsync(
+                            latestFile.CanonicalPath,
+                            winStart,
+                            winEnd - winStart,
+                            doubleCreditsPlan.Part2StartSeconds,
+                            ct);
+                        if (probedCut.HasValue)
+                        {
+                            doubleCreditsPlan = ArbitrationAdvisoryBuilder.DetectDoubleCreditsPlan(
+                                fileCandidates,
+                                latestFileDurSec,
+                                probedCut) ?? doubleCreditsPlan;
+                        }
+                    }
+                }
+
                 var outcome = ProvenanceArbiter.ArbitrateForFile(
                     latestFile,
                     existingByFile[latestFile.MediaFileId],
                     fileCandidates,
                     tombstonedKinds,
                     registryConfig.DurationToleranceMs,
-                    seasonConsensus);
+                    seasonConsensus,
+                    doubleCreditsStrategy: analyzerSettings.DoubleCreditsSkipStrategy,
+                    doubleCreditsPlan: doubleCreditsPlan);
 
                 var winningKinds = outcome.WinningSegments.Select(w => w.Kind).ToHashSet();
                 foreach (var priorSeg in dbPriorSegments)
@@ -1388,5 +1439,155 @@ public sealed partial class TimeNotchEngine(
         }
 
         return Path.GetDirectoryName(fullFilePath);
+    }
+
+    private static readonly Regex BlackDetectLineRegex = new(
+        @"black_start:(?<start>\d+(?:\.\d+)?)\s+black_end:(?<end>\d+(?:\.\d+)?)\s+black_duration:(?<dur>\d+(?:\.\d+)?)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex SilenceStartLineRegex = new(
+        @"silence_start:\s*(?<start>-?\d+(?:\.\d+)?)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex SilenceEndLineRegex = new(
+        @"silence_end:\s*(?<end>-?\d+(?:\.\d+)?)\s*\|\s*silence_duration:\s*(?<dur>\d+(?:\.\d+)?)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    public static (double TransitionStartSeconds, double TransitionEndSeconds, string Evidence)? ParseBestTransitionCutFromFfmpegStderr(
+        string stderr,
+        double windowStartSeconds,
+        double preferredNearSeconds)
+    {
+        if (string.IsNullOrWhiteSpace(stderr))
+        {
+            return null;
+        }
+
+        var blacks = new List<(double Start, double End, double Dur)>();
+        var silences = new List<(double Start, double End, double Dur)>();
+        double? pendingSilenceStart = null;
+
+        foreach (var rawLine in stderr.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0) continue;
+
+            var bm = BlackDetectLineRegex.Match(line);
+            if (bm.Success &&
+                double.TryParse(bm.Groups["start"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var bs) &&
+                double.TryParse(bm.Groups["end"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var be) &&
+                double.TryParse(bm.Groups["dur"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var bd) &&
+                bd is >= 0.4 and <= 10.0)
+            {
+                blacks.Add((windowStartSeconds + bs, windowStartSeconds + be, bd));
+                continue;
+            }
+
+            var sm = SilenceStartLineRegex.Match(line);
+            if (sm.Success &&
+                double.TryParse(sm.Groups["start"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var ss))
+            {
+                pendingSilenceStart = Math.Max(0, ss);
+                continue;
+            }
+
+            var em = SilenceEndLineRegex.Match(line);
+            if (em.Success &&
+                double.TryParse(em.Groups["end"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var se) &&
+                double.TryParse(em.Groups["dur"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var sd) &&
+                sd is >= 0.4 and <= 10.0)
+            {
+                var startVal = pendingSilenceStart ?? Math.Max(0, se - sd);
+                silences.Add((windowStartSeconds + startVal, windowStartSeconds + se, sd));
+                pendingSilenceStart = null;
+            }
+        }
+
+        // Prefer a clean black+silence transition closest to preferredNearSeconds
+        var blackPlusSilence = blacks
+            .Where(b => silences.Any(s => s.Start <= b.End + 1.5 && s.End >= b.Start - 1.5))
+            .OrderBy(b => Math.Abs(b.End - preferredNearSeconds))
+            .FirstOrDefault();
+
+        if (blackPlusSilence.Dur > 0)
+        {
+            return (Math.Round(blackPlusSilence.Start, 3), Math.Round(blackPlusSilence.End, 3), "black+silence");
+        }
+
+        var blackOnly = blacks
+            .OrderBy(b => Math.Abs(b.End - preferredNearSeconds))
+            .FirstOrDefault();
+        if (blackOnly.Dur > 0)
+        {
+            return (Math.Round(blackOnly.Start, 3), Math.Round(blackOnly.End, 3), "black");
+        }
+
+        var silenceOnly = silences
+            .Where(s => s.Dur >= 0.8)
+            .OrderBy(s => Math.Abs(s.End - preferredNearSeconds))
+            .FirstOrDefault();
+        if (silenceOnly.Dur > 0)
+        {
+            return (Math.Round(silenceOnly.Start, 3), Math.Round(silenceOnly.End, 3), "silence");
+        }
+
+        return null;
+    }
+
+    private static async Task<(double TransitionStartSeconds, double TransitionEndSeconds, string Evidence)?> ProbeTransitionCutWithFfmpegAsync(
+        string filePath,
+        double windowStartSeconds,
+        double windowDurationSeconds,
+        double preferredNearSeconds,
+        CancellationToken ct)
+    {
+        try
+        {
+            var ffmpegExe = Environment.GetEnvironmentVariable("TIMENOTCH_FFMPEG_PATH") ?? "ffmpeg";
+            var psi = new ProcessStartInfo(ffmpegExe)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            psi.ArgumentList.Add("-hide_banner");
+            psi.ArgumentList.Add("-loglevel");
+            psi.ArgumentList.Add("info");
+            psi.ArgumentList.Add("-ss");
+            psi.ArgumentList.Add(windowStartSeconds.ToString("0.###", CultureInfo.InvariantCulture));
+            psi.ArgumentList.Add("-i");
+            psi.ArgumentList.Add(filePath);
+            psi.ArgumentList.Add("-t");
+            psi.ArgumentList.Add(windowDurationSeconds.ToString("0.###", CultureInfo.InvariantCulture));
+            psi.ArgumentList.Add("-vf");
+            psi.ArgumentList.Add("blackdetect=d=0.4:pix_th=0.10");
+            psi.ArgumentList.Add("-af");
+            psi.ArgumentList.Add("silencedetect=n=-38dB:d=0.4");
+            psi.ArgumentList.Add("-f");
+            psi.ArgumentList.Add("null");
+            psi.ArgumentList.Add("-");
+
+            using var proc = Process.Start(psi);
+            if (proc is null)
+            {
+                return null;
+            }
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(20));
+
+            var errTask = proc.StandardError.ReadToEndAsync(cts.Token);
+            var outTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
+            await proc.WaitForExitAsync(cts.Token);
+            var stderr = await errTask;
+            _ = await outTask;
+
+            return ParseBestTransitionCutFromFfmpegStderr(stderr, windowStartSeconds, preferredNearSeconds);
+        }
+        catch
+        {
+            return null;
+        }
     }
 }

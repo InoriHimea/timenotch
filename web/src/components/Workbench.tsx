@@ -44,6 +44,7 @@ import { SEGMENT_KIND_TOKENS } from "@/components/SegmentRibbon";
 import { useToast } from "@/components/ToastProvider";
 import { useEditHistory } from "@/components/workbench/useEditHistory";
 import { WorkbenchInspectorTabs } from "@/components/workbench/WorkbenchInspectorTabs";
+import { ArbitrationAndDoubleEdPanel } from "@/components/workbench/ArbitrationAndDoubleEdPanel";
 import { WorkbenchRuler } from "@/components/workbench/WorkbenchRuler";
 import type { CandidateDto, FileDetail } from "@/components/workbench/types";
 
@@ -199,12 +200,19 @@ export function Workbench({
         } else {
           setSelectedSubtitleTrack("off");
         }
+        const firstArbitrationKind =
+          d.arbitrationAdvisories?.find((a) => a.needsManualArbitration)?.kind ??
+          d.segments.find((s) => s.provenance.verificationState === "Conflicted")?.kind;
         const chosen =
           (initialKind && d.segments.find((s) => s.kind === initialKind)?.kind) ??
           initialKind ??
+          firstArbitrationKind ??
           d.segments[0]?.kind ??
           "Intro";
         selectKind(chosen, d);
+        if (firstArbitrationKind) {
+          setInspectorTab("candidates");
+        }
 
         const targetSeek =
           typeof initialSeekSeconds === "number" && initialSeekSeconds > 0 ? initialSeekSeconds : null;
@@ -776,6 +784,33 @@ export function Workbench({
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     setDraggingHandle(null);
+  }
+
+  async function saveRangeDirect(kind: SegmentKind, startSeconds: number, endSeconds: number, okLabel: string) {
+    if (endSeconds <= startSeconds || startSeconds < 0) {
+      setMessage({ tone: "error", text: "区间无效：结束时间必须晚于开始时间。" });
+      return;
+    }
+    setBusy(true);
+    try {
+      await apiFetch(`/files/${mediaFileId}/segments`, {
+        method: "PUT",
+        body: JSON.stringify({ kind, startSeconds, endSeconds })
+      });
+      setActiveKind(kind);
+      setStartText(formatTimecode(startSeconds));
+      setEndText(formatTimecode(endSeconds));
+      setThumbFailed({ start: false, end: false });
+      await load();
+      setAuditRefreshTick((n) => n + 1);
+      onChanged();
+      setMessage({ tone: "ok", text: okLabel });
+      pushToast(okLabel, "ok");
+    } catch (err) {
+      setMessage({ tone: "error", text: err instanceof Error ? err.message : "保存失败" });
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function save() {
@@ -1526,6 +1561,11 @@ export function Workbench({
                 <div className="flex flex-wrap gap-1.5 mt-2">
                   {ALL_KINDS.map((k) => {
                     const seg = detail.segments.find((s) => s.kind === k);
+                    const kindAdvisory = detail.arbitrationAdvisories?.find((a) => a.kind === k);
+                    const needsArbitration = Boolean(
+                      kindAdvisory?.needsManualArbitration ||
+                        seg?.provenance.verificationState === "Conflicted"
+                    );
                     const meta = SEGMENT_KIND_TOKENS[k] ?? SEGMENT_KIND_TOKENS.Intro;
                     const active = k === activeKind;
                     return (
@@ -1547,22 +1587,53 @@ export function Workbench({
                                   border: `1px solid ${meta.color}`,
                                   color: "#ffffff"
                                 }
-                              : {
-                                  backgroundColor: "rgba(255, 255, 255, 0.05)",
-                                  border: "1px solid rgba(255, 255, 255, 0.12)",
-                                  color: "#cbd5e1"
-                                }
+                              : needsArbitration
+                                ? {
+                                    backgroundColor: "rgba(245, 158, 11, 0.14)",
+                                    border: "1px solid rgba(245, 158, 11, 0.45)",
+                                    color: "#fde68a"
+                                  }
+                                : {
+                                    backgroundColor: "rgba(255, 255, 255, 0.05)",
+                                    border: "1px solid rgba(255, 255, 255, 0.12)",
+                                    color: "#cbd5e1"
+                                  }
                           }
                         >
                           <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: meta.color }} />
                           <span>{meta.zh}</span>
-                          {seg && <Check className="w-3 h-3" />}
+                          {needsArbitration ? (
+                            <span className="text-[10px] font-bold text-amber-300" title="待人工仲裁">!</span>
+                          ) : (
+                            seg && <Check className="w-3 h-3" />
+                          )}
                         </span>
                       </button>
                     );
                   })}
                 </div>
               </div>
+
+              {/* Manual Arbitration & Double-ED Skip Strategy Panel */}
+              <ArbitrationAndDoubleEdPanel
+                activeKind={activeKind}
+                advisory={detail.arbitrationAdvisories?.find((a) => a.kind === activeKind) ?? null}
+                globalDoubleCreditsStrategy={detail.doubleCreditsSkipStrategy}
+                currentStartSeconds={previewStart}
+                currentEndSeconds={previewEnd}
+                currentPlayheadSeconds={currentTimeSec}
+                busy={busy}
+                onPreviewRange={(kind, s, e, toastLabel) => {
+                  recordEditBeforeChange();
+                  setActiveKind(kind);
+                  setStartText(formatTimecode(s));
+                  setEndText(formatTimecode(e));
+                  setThumbFailed({ start: false, end: false });
+                  seekTo(s, false);
+                  pushToast(toastLabel, "info");
+                }}
+                onApplyAndLock={saveRangeDirect}
+              />
 
               {/* Dual Precision Timecode & Frame Verification Cards */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 gap-3">

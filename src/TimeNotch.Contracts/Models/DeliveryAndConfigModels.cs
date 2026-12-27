@@ -186,6 +186,14 @@ public enum HardwareTranscodeMode
     Nvenc
 }
 
+public enum DoubleCreditsSkipStrategy
+{
+    PromptManual,
+    SkipBoth,
+    SkipFirstOnly,
+    SkipSecondOnly
+}
+
 public sealed record GlobalAnalyzerSettings
 {
     public const string SettingsKey = "analyzer.global_config";
@@ -205,6 +213,8 @@ public sealed record GlobalAnalyzerSettings
     public double SilenceNoiseThresholdDb { get; init; } = -40.0;
     public double SilenceMinDurationSeconds { get; init; } = 0.25;
     public double BlackDetectMinDurationSeconds { get; init; } = 0.15;
+
+    public DoubleCreditsSkipStrategy DoubleCreditsSkipStrategy { get; init; } = DoubleCreditsSkipStrategy.PromptManual;
 
     public HardwareTranscodeMode PlaybackTranscodeMode { get; init; } = HardwareTranscodeMode.Auto;
     public string VaapiDevicePath { get; init; } = "/dev/dri/renderD128";

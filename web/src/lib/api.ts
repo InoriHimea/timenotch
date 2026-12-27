@@ -369,6 +369,7 @@ export interface EdlImportOptionsDto {
 }
 
 export type HardwareTranscodeMode = "Auto" | "Software" | "Vaapi" | "Qsv" | "Nvenc";
+export type DoubleCreditsSkipStrategy = "PromptManual" | "SkipBoth" | "SkipFirstOnly" | "SkipSecondOnly";
 
 export interface GlobalAnalyzerSettingsDto {
   enableChapterAnalyzer: boolean;
@@ -385,6 +386,7 @@ export interface GlobalAnalyzerSettingsDto {
   silenceNoiseThresholdDb: number;
   silenceMinDurationSeconds: number;
   blackDetectMinDurationSeconds: number;
+  doubleCreditsSkipStrategy?: DoubleCreditsSkipStrategy;
   playbackTranscodeMode?: HardwareTranscodeMode;
   vaapiDevicePath?: string;
   defaultEdlImport: EdlImportOptionsDto;

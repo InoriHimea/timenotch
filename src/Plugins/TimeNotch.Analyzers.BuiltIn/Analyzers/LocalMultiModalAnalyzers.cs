@@ -212,7 +212,7 @@ public sealed class ChromaprintSeasonAnalyzer(
     IDataStoreProvider? dataStore = null,
     Func<MediaFileItem, string, double, double, CancellationToken, Task<uint[]>>? fingerprintExtractorOverride = null) : ISegmentAnalyzer
 {
-    public const string Version = "1.5.0";
+    public const string Version = "1.6.0";
     public const int MaxPointBitDifferences = 6;
     public const int InvertedIndexShift = 2;
     public const double MaximumTimeSkipSeconds = 3.5;
@@ -221,6 +221,7 @@ public sealed class ChromaprintSeasonAnalyzer(
     public const double MinimumIntroSeconds = 15.0;
     public const double MaximumIntroSeconds = 120.0;
     public const double MinimumCreditsSeconds = 15.0;
+    public const double OpAsEdMinimumDurationSeconds = 45.0;
     public const double MaximumCreditsWindowSeconds = 450.0;
     public const double CreditsEofSnapToleranceSeconds = 4.0;
     public const double CreditsEofFingerprintMarginSeconds = 1.25;
@@ -583,21 +584,98 @@ public sealed class ChromaprintSeasonAnalyzer(
             }
         }
 
+        var acceptedCreditsConsensus = new Dictionary<Guid, ConsensusMatchResult>();
+        var opAsEdFileIds = new HashSet<Guid>();
+
+        foreach (var (fileId, cr) in verifiedCreditsConsensus)
+        {
+            var candDur = cr.Match.LhsEndSeconds - cr.Match.LhsStartSeconds;
+            if (!IsIsolatedShortSeasonOutlier(candDur, cr.SupportingPartnerCount, establishedCreditsDurations))
+            {
+                acceptedCreditsConsensus[fileId] = cr;
+            }
+        }
+
+        // OP-as-ED cross-window fallback (common in anime episode 1 & season finales, e.g. OP played over
+        // ending credits followed by a long epilogue). Reuses already-cached sibling intro fingerprints at
+        // zero extra FFmpeg cost, strictly gated by sibling verified OP reciprocal overlap & >= 45s duration.
+        if (partnerIntroRegions.Count > 0)
+        {
+            var requiredOpAsEdPartners = partnerIntroRegions.Count >= 3 ? 2 : 1;
+            for (var i = 0; i < orderedFiles.Count; i++)
+            {
+                var lhsFile = orderedFiles[i];
+                if (acceptedCreditsConsensus.ContainsKey(lhsFile.MediaFileId) ||
+                    !creditsFingerprints.TryGetValue(lhsFile.MediaFileId, out var lhsCred))
+                {
+                    continue;
+                }
+
+                var isTarget = targetFilter is null || targetFilter.Contains(lhsFile.MediaFileId);
+                context.ExistingSegmentsByFile.TryGetValue(lhsFile.MediaFileId, out var lhsExisting);
+                if (!isTarget && lhsExisting?.Any(s => s.Kind == SegmentKind.Credits) == true)
+                {
+                    continue;
+                }
+
+                var opAsEdPairMatches = new List<PartnerRegionMatch>();
+                for (var j = 0; j < orderedFiles.Count; j++)
+                {
+                    if (i == j)
+                    {
+                        continue;
+                    }
+
+                    var rhsFile = orderedFiles[j];
+                    if (IsSameLogicalEpisode(lhsFile, rhsFile) ||
+                        !partnerIntroRegions.ContainsKey(rhsFile.MediaFileId) ||
+                        !introFingerprints.TryGetValue(rhsFile.MediaFileId, out var rhsIntroFp) ||
+                        IsFullWindowDuplicateAudio(lhsCred.Points, rhsIntroFp))
+                    {
+                        continue;
+                    }
+
+                    var match = FindSharedRegion(lhsCred.Points, rhsIntroFp, OpAsEdMinimumDurationSeconds, MaximumIntroSeconds);
+                    if (match is not null)
+                    {
+                        var credStart = lhsCred.WindowStart + match.Value.LhsStartSeconds;
+                        if (detectedIntroEnds.TryGetValue(lhsFile.MediaFileId, out var introEnd) && credStart < introEnd)
+                        {
+                            continue;
+                        }
+
+                        opAsEdPairMatches.Add(new PartnerRegionMatch(rhsFile.MediaFileId, match.Value));
+                    }
+                }
+
+                if (opAsEdPairMatches.Count == 0)
+                {
+                    continue;
+                }
+
+                var reciprocalOpAsEd = FilterNonReciprocalPartnerMatches(opAsEdPairMatches, partnerIntroRegions);
+                var opAsEdConsensus = SelectConsensusMatchWithSupport(reciprocalOpAsEd, clusterToleranceSec);
+                if (opAsEdConsensus is not null &&
+                    opAsEdConsensus.Value.SupportingPartnerCount >= requiredOpAsEdPartners &&
+                    (opAsEdConsensus.Value.Match.LhsEndSeconds - opAsEdConsensus.Value.Match.LhsStartSeconds) >= OpAsEdMinimumDurationSeconds)
+                {
+                    acceptedCreditsConsensus[lhsFile.MediaFileId] = opAsEdConsensus.Value;
+                    opAsEdFileIds.Add(lhsFile.MediaFileId);
+                }
+            }
+        }
+
         for (var i = 0; i < orderedFiles.Count; i++)
         {
             var lhsFile = orderedFiles[i];
-            if (!verifiedCreditsConsensus.TryGetValue(lhsFile.MediaFileId, out var consensusResult) ||
+            if (!acceptedCreditsConsensus.TryGetValue(lhsFile.MediaFileId, out var consensusResult) ||
                 !creditsFingerprints.TryGetValue(lhsFile.MediaFileId, out var lhsCred))
             {
                 continue;
             }
 
             var consensus = consensusResult.Match;
-            var candDur = consensus.LhsEndSeconds - consensus.LhsStartSeconds;
-            if (IsIsolatedShortSeasonOutlier(candDur, consensusResult.SupportingPartnerCount, establishedCreditsDurations))
-            {
-                continue;
-            }
+            var isOpAsEd = opAsEdFileIds.Contains(lhsFile.MediaFileId);
 
             var durSec = lhsFile.DurationMs / 1000.0;
             var credStart = lhsCred.WindowStart + consensus.LhsStartSeconds;
@@ -625,6 +703,11 @@ public sealed class ChromaprintSeasonAnalyzer(
                     blackMinDurSec,
                     ct)
                 : (credStart, credEnd, null);
+
+            if (isOpAsEd)
+            {
+                snapNote = string.IsNullOrWhiteSpace(snapNote) ? "op-as-ed" : $"op-as-ed|{snapNote}";
+            }
 
             var pinnedToEof = durSec - finalEnd <= 0.5;
             TailPreviewSplitCandidate? tailSplit = null;
@@ -1711,12 +1794,16 @@ public sealed class ChromaprintSeasonAnalyzer(
 
 public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : ISegmentAnalyzer
 {
-    public const string Version = "1.0.2";
+    public const string Version = "1.1.0";
     public const double MinimumCreditsSeconds = 25.0;
     public const double MaximumRunGapSeconds = 15.0;
     public const double MaximumBlackGapSeconds = 8.0;
     public const double MinimumBlackCoverageRatio = 0.60;
     public const double MaximumTailAfterCreditsSeconds = 45.0;
+    public const double StrongFinaleRollMinSpanSeconds = 55.0;
+    public const double StrongFinaleRollMinBlackSeconds = 35.0;
+    public const double StrongFinaleRollMinCoverageRatio = 0.65;
+    public const double StrongFinaleRollMaxTailSeconds = 135.0;
 
     public string PluginId => "analyzer.keyframe";
     public int ExecutionOrder => 30;
@@ -1856,11 +1943,6 @@ public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : IS
         {
             var cluster = clusters[i];
             var tailAfter = fileDurationSeconds - cluster.End;
-            if (tailAfter > MaximumTailAfterCreditsSeconds)
-            {
-                continue;
-            }
-
             var endSec = tailAfter <= 15.0 ? fileDurationSeconds : cluster.End;
             var span = endSec - cluster.Start;
             if (span < MinimumCreditsSeconds || span > maxCreditsSpan)
@@ -1869,6 +1951,20 @@ public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : IS
             }
 
             var coverage = cluster.BlackDuration / Math.Max(1.0, span);
+            var isStrongFinaleRoll =
+                fileDurationSeconds >= 1200.0 &&
+                span >= StrongFinaleRollMinSpanSeconds &&
+                cluster.BlackDuration >= StrongFinaleRollMinBlackSeconds &&
+                coverage >= StrongFinaleRollMinCoverageRatio;
+            var effectiveMaxTail = isStrongFinaleRoll
+                ? StrongFinaleRollMaxTailSeconds
+                : MaximumTailAfterCreditsSeconds;
+
+            if (tailAfter > effectiveMaxTail)
+            {
+                continue;
+            }
+
             if (cluster.BlackDuration >= 15.0 && coverage >= MinimumBlackCoverageRatio)
             {
                 return (cluster.Start, endSec, "analyzer.keyframe_roll", 0.78);
@@ -1889,9 +1985,11 @@ public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : IS
         }
 
         var maxCreditsSpan = GetMaxCreditsSpanSeconds(fileDurationSeconds, mediaKind);
-        var maxTail = mediaKind == MediaKind.Movie ? 120.0 : 65.0;
+        var defaultMaxTail = mediaKind == MediaKind.Movie ? 120.0 : 65.0;
 
-        // Pass A: Scrolling / Black-background lettered credits (must be truly dark & low-saturation)
+        // Pass A: Scrolling / Black-background lettered credits (collect all contiguous runs so a stray dark frame
+        // in a post-ED epilogue never overwrites a genuine 60-90s finale black-background staff roll).
+        var rollRuns = new List<(int StartIdx, int EndIdx, int LetteredCount)>();
         int? rollStartIdx = null;
         int rollEndIdx = -1;
         var letteredCount = 0;
@@ -1913,6 +2011,7 @@ public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : IS
                 }
                 else
                 {
+                    rollRuns.Add((rollStartIdx.Value, rollEndIdx, letteredCount));
                     rollStartIdx = i;
                     letteredCount = 1;
                 }
@@ -1921,21 +2020,42 @@ public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : IS
             }
         }
 
-        if (rollStartIdx is not null && rollEndIdx > rollStartIdx.Value && letteredCount >= 3)
+        if (rollStartIdx is not null)
         {
-            var spanPages = rollEndIdx - rollStartIdx.Value + 1;
-            var startSec = pages[rollStartIdx.Value].TimeSeconds;
-            var endSec = pages[rollEndIdx].TimeSeconds;
+            rollRuns.Add((rollStartIdx.Value, rollEndIdx, letteredCount));
+        }
+
+        for (var r = rollRuns.Count - 1; r >= 0; r--)
+        {
+            var run = rollRuns[r];
+            if (run.EndIdx <= run.StartIdx || run.LetteredCount < 3)
+            {
+                continue;
+            }
+
+            var spanPages = run.EndIdx - run.StartIdx + 1;
+            var startSec = pages[run.StartIdx].TimeSeconds;
+            var endSec = pages[run.EndIdx].TimeSeconds;
             if (fileDurationSeconds - endSec <= 15.0)
             {
                 endSec = fileDurationSeconds;
             }
 
             var span = endSec - startSec;
+            var tailAfter = fileDurationSeconds - endSec;
+            var isStrongFinaleRoll =
+                fileDurationSeconds >= 1200.0 &&
+                span >= StrongFinaleRollMinSpanSeconds &&
+                run.LetteredCount >= 6 &&
+                run.LetteredCount * 3 >= spanPages * 2;
+            var effectiveMaxTail = isStrongFinaleRoll
+                ? Math.Max(defaultMaxTail, StrongFinaleRollMaxTailSeconds)
+                : defaultMaxTail;
+
             if (span >= MinimumCreditsSeconds &&
                 span <= maxCreditsSpan &&
-                (fileDurationSeconds - endSec) <= maxTail &&
-                letteredCount * 2 >= spanPages)
+                tailAfter <= effectiveMaxTail &&
+                run.LetteredCount * 2 >= spanPages)
             {
                 return (startSec, endSec, "analyzer.keyframe_roll", 0.88);
             }
@@ -1978,7 +2098,7 @@ public sealed class KeyframeCreditsAnalyzer(FFmpegMediaProbeService ffmpeg) : IS
             var span = endSec - startSec;
             if (span >= MinimumCreditsSeconds &&
                 span <= maxCreditsSpan &&
-                (fileDurationSeconds - endSec) <= maxTail &&
+                (fileDurationSeconds - endSec) <= defaultMaxTail &&
                 (double)cardPages / spanCount >= 0.5)
             {
                 return (startSec, endSec, "analyzer.keyframe_card", 0.84);

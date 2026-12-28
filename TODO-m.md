@@ -203,3 +203,9 @@
 - 跨源冲突与多可信源仲裁：在 `ProvenanceArbiter` 引入跨层级可信源分歧阈值（`CrossTierConflictThresholdSec = 12s`，过滤旧 `.edl` 漂移噪声），并在 `TimeNotchEngine` 对疑似截断的本地片头/片尾自动补充社区源交叉核验；新增 `ArbitrationAdvisoryBuilder` 向 `GET /api/v1/files/{id}` 输出 `arbitrationAdvisories`（含多可信源首尾偏差与诊断摘要）。
 - 双 ED 识别与三档跳过方案：支持自动识别「宽组合源 + 窄常规 ED」及「两段相邻片尾」双 ED 结构并做窄窗口黑场+静音转场精确定界；在全局系统设置（`/settings`）新增 `DoubleCreditsSkipStrategy`（`PromptManual` / `SkipBoth` / `SkipFirstOnly` / `SkipSecondOnly`），并在精修台（`ArbitrationAndDoubleEdPanel`）提供多可信源一键预览/采纳锁定、双 ED 三档方案切换及播放头自定义分界点。
 - 验证与发版：新增 `DoubleCreditsAndArbitrationTests`，`.NET 10` 全套 **118/118 通过**，前端 typecheck/Vitest **6/6**/静态导出与中央库校验 **4/4** 全绿；发布 `v1.2.7`。
+
+## [已完成／全套单测与发版流水线已验证] T-036 — v1.2.8 OP-as-ED 跨窗口音频兜底、强黑底职员表长后日谈放宽与仲裁文案修正（2026-12-28）
+
+- OP-as-ED 跨窗口兜底：升级 `ChromaprintSeasonAnalyzer` 至 `v1.6.0`，当单集（典型如首集 OP 后置或最终话把 OP 当 ED 播）未命中常规片尾曲时，直接零解码复用内存中已缓存的同季 `introFingerprints` 做 `creditsWindow ↔ sibling.introWindow` 跨窗口匹配，并受搭档真实 OP 区间互认、`≥ 45s` 时长与多集背书护栏约束，来源注记 `op-as-ed`。
+- 视觉长后日谈与格式修正：升级 `KeyframeCreditsAnalyzer` 至 `v1.1.0`，修复后日谈偶发暗帧覆盖前序完整黑底滚动表的缺陷，并对强高密度长黑底滚动表（`≥ 55s`）放宽片尾后日谈容差至 `135s`（短片段保持 `45s`）；修正 `ArbitrationAdvisoryBuilder` 摘要中 `{ds:0.1}` 格式串笔误。
+- 验证与发版：新增 OP-as-ED（最终话/2 集首播/短 BGM 负例）及强黑底长后日谈单测，`.NET 10` 全套 **120/120 通过**，前端与中央库校验全绿；发布 `v1.2.8`。

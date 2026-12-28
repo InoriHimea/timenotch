@@ -391,6 +391,201 @@ public sealed class ChromaprintFalsePositiveGuardTests : IDisposable
         Assert.False(credits.ContainsKey(files[5].MediaFileId), "Credits-less finale must not emit false non-ED BGM match");
     }
 
+    [Fact]
+    public async Task OpAsEdFinaleAndPremiere_MatchesSiblingVerifiedOpIntoCredits_WhileRejectingShortBgm()
+    {
+        // 1. Finale OP-as-ED (reproduces 《和沒有信徒的女神大人一起攻略異世界》 S01E12):
+        // E01..E05 have 90s OP at 65..155s and 90s ED at 1325..1415s.
+        // E06 has NO OP and NO regular ED, instead plays the 90s OP song at 1229..1316s (offset 259..346s
+        // inside credits window 970..1420s), followed by a 103s post-ED epilogue.
+        var files = Enumerable.Range(1, 6)
+            .Select(ep => MakeEpisode(ep, durationMs: 1_420_000))
+            .ToList();
+
+        var analyzer = new ChromaprintSeasonAnalyzer(
+            new FFmpegMediaProbeService(),
+            fingerprintExtractorOverride: (file, windowKey, _, durSec, _) =>
+            {
+                var fp = BuildUniqueNoise(ToPoints(durSec), (uint)file.EpisodeNumber! * 8191u + (windowKey == "intro" ? 1u : 2u));
+                if (windowKey == "intro")
+                {
+                    if (file.EpisodeNumber <= 5)
+                    {
+                        StampRegion(fp, ToPoints(65.0), ToPoints(90.0), 0x0909A5E0u);
+                    }
+                }
+                else
+                {
+                    if (file.EpisodeNumber <= 5)
+                    {
+                        StampRegion(fp, ToPoints(355.0), ToPoints(90.0), 0xEDED1234u);
+                    }
+                    else
+                    {
+                        // E06 plays the OP song during credits window at 1229..1316s (970 + 259 = 1229s)
+                        StampRegion(fp, ToPoints(259.0), ToPoints(87.0), 0x0909A5E0u);
+                    }
+                }
+
+                return Task.FromResult(fp);
+            });
+
+        // Incremental single-episode scan (E01..E05 already persisted with OP + ED, E06 newly arrived)
+        var existing = files.Take(5).ToDictionary(
+            f => f.MediaFileId,
+            f => (IReadOnlyList<CanonicalSegment>)
+            [
+                new CanonicalSegment
+                {
+                    MediaFileId = f.MediaFileId,
+                    Kind = SegmentKind.Intro,
+                    StartSeconds = 65.0,
+                    EndSeconds = 155.0,
+                    DurationMs = f.DurationMs,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.LocalAnalysis, ProviderId = "analyzer.chromaprint", Confidence = 0.96 }
+                },
+                new CanonicalSegment
+                {
+                    MediaFileId = f.MediaFileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1325.0,
+                    EndSeconds = 1415.0,
+                    DurationMs = f.DurationMs,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.LocalAnalysis, ProviderId = "analyzer.chromaprint", Confidence = 0.96 }
+                }
+            ]);
+
+        var incRes = await analyzer.AnalyzeBatchAsync(new AnalysisBatchContext(
+            MakeSeries("ZeroBelievers"),
+            1,
+            files,
+            existing,
+            new Dictionary<string, string> { ["chromaprint.snapToCut"] = "false" },
+            TargetFileIds: new HashSet<Guid> { files[5].MediaFileId }));
+
+        Assert.DoesNotContain(incRes, c => c.MediaFileId == files[5].MediaFileId && c.Kind == SegmentKind.Intro);
+        var opAsEd = Assert.Single(incRes, c => c.MediaFileId == files[5].MediaFileId && c.Kind == SegmentKind.Credits);
+        Assert.InRange(opAsEd.StartSeconds, 1228.0, 1230.5);
+        Assert.InRange(opAsEd.EndSeconds, 1314.5, 1317.5);
+        Assert.Equal("op-as-ed", opAsEd.Provenance.UpstreamReference);
+
+        // 2. Two-episode airing premiere: E01 plays OP at the end as ED, E02 plays normal OP at start
+        var ep1 = MakeEpisode(1, durationMs: 1_420_000);
+        var ep2 = MakeEpisode(2, durationMs: 1_420_000);
+        var premiereAnalyzer = new ChromaprintSeasonAnalyzer(
+            new FFmpegMediaProbeService(),
+            fingerprintExtractorOverride: (file, windowKey, _, durSec, _) =>
+            {
+                var fp = BuildUniqueNoise(ToPoints(durSec), (uint)file.EpisodeNumber! * 1301u + (windowKey == "intro" ? 3u : 4u));
+                if (file.EpisodeNumber == 2 && windowKey == "intro")
+                {
+                    StampRegion(fp, ToPoints(60.0), ToPoints(90.0), 0x0909BBBBu);
+                }
+                else if (file.EpisodeNumber == 1 && windowKey == "credits")
+                {
+                    StampRegion(fp, ToPoints(350.0), ToPoints(90.0), 0x0909BBBBu);
+                }
+
+                return Task.FromResult(fp);
+            });
+
+        var ep2Existing = new Dictionary<Guid, IReadOnlyList<CanonicalSegment>>
+        {
+            [ep2.MediaFileId] =
+            [
+                new CanonicalSegment
+                {
+                    MediaFileId = ep2.MediaFileId,
+                    Kind = SegmentKind.Intro,
+                    StartSeconds = 60.0,
+                    EndSeconds = 150.0,
+                    DurationMs = ep2.DurationMs,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.LocalAnalysis, ProviderId = "analyzer.chromaprint", Confidence = 0.96 }
+                }
+            ]
+        };
+
+        var premRes = await premiereAnalyzer.AnalyzeBatchAsync(new AnalysisBatchContext(
+            MakeSeries("PremiereOpAsEd"),
+            1,
+            [ep1, ep2],
+            ep2Existing,
+            new Dictionary<string, string> { ["chromaprint.snapToCut"] = "false" },
+            TargetFileIds: new HashSet<Guid> { ep1.MediaFileId }));
+        var premEd = Assert.Single(premRes, c => c.MediaFileId == ep1.MediaFileId && c.Kind == SegmentKind.Credits);
+        Assert.Equal("op-as-ed", premEd.Provenance.UpstreamReference);
+
+        // 3. Negative guard: short 25s clip of OP/BGM in finale tail (< 45s) must NOT trigger OP-as-ED
+        var shortBgmAnalyzer = new ChromaprintSeasonAnalyzer(
+            new FFmpegMediaProbeService(),
+            fingerprintExtractorOverride: (file, windowKey, _, durSec, _) =>
+            {
+                var fp = BuildUniqueNoise(ToPoints(durSec), (uint)file.EpisodeNumber! * 9001u + (windowKey == "intro" ? 5u : 6u));
+                if (windowKey == "intro" && file.EpisodeNumber <= 5)
+                {
+                    StampRegion(fp, ToPoints(65.0), ToPoints(90.0), 0x0909CCCCu);
+                }
+                else if (windowKey == "credits" && file.EpisodeNumber == 6)
+                {
+                    StampRegion(fp, ToPoints(260.0), ToPoints(25.0), 0x0909CCCCu);
+                }
+
+                return Task.FromResult(fp);
+            });
+
+        var negRes = await shortBgmAnalyzer.AnalyzeBatchAsync(new AnalysisBatchContext(
+            MakeSeries("ShortBgmGuard"),
+            1,
+            files,
+            existing,
+            new Dictionary<string, string> { ["chromaprint.snapToCut"] = "false" },
+            TargetFileIds: new HashSet<Guid> { files[5].MediaFileId }));
+        Assert.DoesNotContain(negRes, c => c.MediaFileId == files[5].MediaFileId && c.Kind == SegmentKind.Credits);
+    }
+
+    [Fact]
+    public void KeyframeCreditsAnalyzer_StrongFinaleBlackRollWith103sEpilogue_IsDetectedWhileShortDarkSceneIsRejected()
+    {
+        const double dur = 1420.03;
+
+        // 1. Keyframe visual pages: 85s black-bg lettered roll (1231..1316s) + stray dark epilogue frame at 1390s
+        var pages = new List<KeyframeVisualPage>();
+        for (var t = 1231.0; t <= 1316.0; t += 8.5)
+        {
+            pages.Add(new KeyframeVisualPage(t, BlackPercentage: 92, LumaMin: 16, LumaLow: 16, LumaHigh: 20, LumaMax: 235, Saturation: 0.1, FrameDifference: 2.0));
+        }
+        // Bright epilogue frames + one stray dark transition at 1390s
+        pages.Add(new KeyframeVisualPage(1340.0, 5, 40, 80, 180, 230, 55.0, 12.0));
+        pages.Add(new KeyframeVisualPage(1390.0, 95, 16, 16, 18, 220, 0.1, 1.0));
+        pages.Add(new KeyframeVisualPage(1410.0, 10, 45, 90, 190, 235, 60.0, 10.0));
+
+        var rollDetected = KeyframeCreditsAnalyzer.DetectCreditsFromKeyframePages(pages, dur, MediaKind.Episode);
+        Assert.NotNull(rollDetected);
+        Assert.InRange(rollDetected.Value.StartSeconds, 1230.0, 1232.0);
+        Assert.InRange(rollDetected.Value.EndSeconds, 1315.0, 1317.0);
+
+        // 2. Dense black intervals covering 1231..1317s (103s epilogue tail) -> detected
+        var finaleBlacks = new[]
+        {
+            new BlackIntervalInfo(1231.4, 1245.0, 13.6),
+            new BlackIntervalInfo(1247.0, 1264.0, 17.0),
+            new BlackIntervalInfo(1268.0, 1289.0, 21.0),
+            new BlackIntervalInfo(1292.0, 1316.9, 24.9)
+        };
+        var blackDetected = KeyframeCreditsAnalyzer.DetectCreditsFromBlackIntervals(finaleBlacks, dur, MediaKind.Episode);
+        Assert.NotNull(blackDetected);
+        Assert.InRange(blackDetected.Value.StartSeconds, 1231.0, 1232.0);
+        Assert.InRange(blackDetected.Value.EndSeconds, 1316.0, 1317.5);
+
+        // 3. Short 30s dark scene far from EOF (110s tail) -> STILL rejected!
+        var shortDarkScene = new[]
+        {
+            new BlackIntervalInfo(1280.0, 1294.0, 14.0),
+            new BlackIntervalInfo(1296.0, 1310.0, 14.0)
+        };
+        Assert.Null(KeyframeCreditsAnalyzer.DetectCreditsFromBlackIntervals(shortDarkScene, dur, MediaKind.Episode));
+    }
+
     private static MediaSeries MakeSeries(string title) =>
         new()
         {

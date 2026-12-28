@@ -396,7 +396,9 @@ public static partial class ArbitrationAdvisoryBuilder
                     if (ds >= threshold || de >= threshold)
                     {
                         hasCrossSourceMismatch = true;
-                        var deltaKind = ds >= de ? $"起点相差 {ds:0.1}s" : $"终点相差 {de:0.1}s";
+                        var deltaKind = ds >= de
+                            ? string.Create(CultureInfo.InvariantCulture, $"起点相差 {ds:0.0}s")
+                            : string.Create(CultureInfo.InvariantCulture, $"终点相差 {de:0.0}s");
                         mismatchDetail ??= $"{GetProviderDisplayName(winner.Provenance.ProviderId)} ({FormatMmSs(winner.StartSeconds)}–{FormatMmSs(winner.EndSeconds)}) 与 {GetProviderDisplayName(peer.Provenance.ProviderId)} ({FormatMmSs(peer.StartSeconds)}–{FormatMmSs(peer.EndSeconds)}) {deltaKind}";
                     }
                 }

@@ -108,6 +108,7 @@ public sealed class DoubleCreditsAndArbitrationTests
         Assert.InRange(creditsAdv.DoubleCreditsPlan.Part2StartSeconds, 1337.9, 1338.1);
         Assert.Contains(creditsAdv.CredibleSources, s => s.ProviderId == "analyzer.chromaprint" && s.IsCurrentWinner);
         Assert.Contains(creditsAdv.CredibleSources, s => s.ProviderId == "community.theintrodb" && !s.IsCurrentWinner);
+        Assert.Contains("83.8s", creditsAdv.ReasonSummary ?? string.Empty);
         // Noisy 11s .edl fragment is filtered when stronger sources exist
         Assert.DoesNotContain(creditsAdv.CredibleSources, s => s.ProviderId == "seed.edl");
     }

@@ -2,6 +2,23 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.2.8] - 2026-12-28
+
+Automatic OP-as-ED cross-window audio detection for anime premieres & finales, extended epilogue tolerance for strong black-background visual credits rolls, and arbitration summary decimal formatting fix.
+
+### Added
+
+- **OP-as-ED Cross-Window Audio Fingerprint Fallback (`ChromaprintSeasonAnalyzer` v1.6.0)**:
+  - When an episode (commonly anime Episode 1 or Season Finale) omits the regular ED song and instead plays the season's OP theme over ending credits, `ChromaprintSeasonAnalyzer` now reuses already-cached sibling `intro` fingerprints at zero extra FFmpeg decode cost to match `creditsWindow ↔ sibling.introWindow`, strictly gated by sibling verified OP reciprocal overlap, `>= 45s` duration, and multi-partner corroboration (or 1 partner in 2-episode seasons), tagged `op-as-ed` in provenance.
+- **Extended Epilogue Tolerance & Multi-Run Roll Selection (`KeyframeCreditsAnalyzer` v1.1.0)**:
+  - Fixed `DetectCreditsFromKeyframePages` so a stray dark transition frame inside a post-ED epilogue no longer overwrites a preceding contiguous black-background staff roll.
+  - Extended post-credits epilogue tail tolerance from `45s` / `65s` to `135s` exclusively for strong, dense black-background finale rolls (`>= 55s` span, high roll-frame/black coverage on `>= 20m` episodes) while keeping strict `45s` limits for short runs.
+
+### Fixed
+
+- **Arbitration Mismatch Summary Decimal Formatting (`ArbitrationAdvisoryBuilder`)**:
+  - Fixed `{ds:0.1}` / `{de:0.1}` custom numeric format typo in `ReasonSummary` to `{ds:0.0}` / `{de:0.0}` (`CultureInfo.InvariantCulture`).
+
 ## [1.2.7] - 2026-12-27
 
 Cross-source mismatch detection with guided manual arbitration across credible sources, plus automatic double-ED (two-part finale credits) split detection and multi-mode skip strategies (`SkipBoth`, `SkipFirstOnly`, `SkipSecondOnly`, `PromptManual`).

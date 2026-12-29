@@ -220,4 +220,29 @@ public sealed class EdlAndNfoAndPathRemapperTests
         var inflatedFile = EdlSeedImporter.ParseEdlContent(legacyEdl, Guid.NewGuid(), 5_023_390, new EdlImportOptions(), "S01E03.edl");
         Assert.Empty(inflatedFile);
     }
+
+    [Theory]
+    [InlineData("[ANi] 被放逐的作弊賦予魔術師享受隨心所欲的第二人生。 - 12 [1080P][Baha][WEB-DL][AAC AVC][CHT]", "/media/Show/Season 1", 1, 12)]
+    [InlineData("[SubsPlease] Frieren - 28v2 (1080p) [ABCDEF12]", "/media/Show/Season 2", 2, 28)]
+    [InlineData("[LoliHouse] Some Anime - 05 [WebRip 1080p HEVC-10bit AAC]", "/media/Show/Season 1", 1, 5)]
+    [InlineData("[VCB-Studio] Show [04][Ma10p_1080p][x265_flac]", "/media/Show/Season 1", 1, 4)]
+    [InlineData("[2026] Show [07][1080P]", "/media/Show/Season 1", 1, 7)]
+    [InlineData("Show Name EP12 [1080P]", "/media/Show/Season 1", 1, 12)]
+    [InlineData("某番 第12话 [1080P]", "/media/Show/Season 1", 1, 12)]
+    [InlineData("Show - S02E09 - Title", "/media/Show/Season 2", 2, 9)]
+    [InlineData("Spirited Away (2001)", "/media/Movies", null, null)]
+    [InlineData("Movie - 2026 [1080P]", "/media/Movies", null, null)]
+    [InlineData("Show - 12.5 [1080P]", "/media/Show/Season 1", 1, null)]
+    [InlineData("Show - 2nd Anniversary [1080P]", "/media/Show/Season 1", 1, null)]
+    [InlineData("Show HEVC-10bit [1080P]", "/media/Show/Season 1", 1, null)]
+    public void FilenameParser_ParsesFansubFormatsAndRejectsYearsAndCodecs(
+        string baseName,
+        string dirPath,
+        int? expectedSeason,
+        int? expectedEpisode)
+    {
+        var (season, episode) = FilenameParser.ParseSeasonEpisode(baseName, dirPath);
+        Assert.Equal(expectedSeason, season);
+        Assert.Equal(expectedEpisode, episode);
+    }
 }

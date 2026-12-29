@@ -346,13 +346,19 @@ public sealed class FilenameFallbackMetadataProvider : IMetadataProvider
     }
 }
 
-internal static partial class FilenameParser
+public static partial class FilenameParser
 {
     [GeneratedRegex(@"[Ss](\d{1,3})\s*[Ee](\d{1,4})", RegexOptions.Compiled)]
     private static partial Regex StandardSxxExxRegex();
 
-    [GeneratedRegex(@"(?:-\s*|\[\s*)(\d{1,4})(?:\s*v\d)?(?:\s*\]|\s*-|\s*$)", RegexOptions.Compiled)]
-    private static partial Regex AnimeAbsoluteEpisodeRegex();
+    [GeneratedRegex(@"(?<=^|\s)-\s*(\d{1,4})(?:\s*v\d+)?(?=\s*(?:[\]\[\(\-]|$))", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex AnimeDashEpisodeRegex();
+
+    [GeneratedRegex(@"\[\s*(\d{1,4})(?:\s*v\d+)?\s*\]", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex AnimeBracketEpisodeRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:[Ee][Pp]?\.?\s*(\d{1,4})(?:\s*v\d+)?|第\s*(\d{1,4})\s*[话話集回])(?=\s*(?:[\]\[\(\-_]|$))", RegexOptions.Compiled)]
+    private static partial Regex AnimeExplicitEpisodeRegex();
 
     [GeneratedRegex(@"Season\s*(\d{1,3})", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex SeasonFolderRegex();
@@ -381,12 +387,35 @@ internal static partial class FilenameParser
             }
         }
 
-        var am = AnimeAbsoluteEpisodeRegex().Match(baseFileName);
-        if (am.Success && int.TryParse(am.Groups[1].Value, out var ep) && ep < 1900)
+        var ep = TryMatchValidEpisode(AnimeDashEpisodeRegex(), baseFileName)
+                 ?? TryMatchValidEpisode(AnimeBracketEpisodeRegex(), baseFileName)
+                 ?? TryMatchValidEpisode(AnimeExplicitEpisodeRegex(), baseFileName);
+        if (ep.HasValue)
         {
-            return (folderSeason ?? 1, ep);
+            return (folderSeason ?? 1, ep.Value);
         }
 
         return (folderSeason, null);
+    }
+
+    private static int? TryMatchValidEpisode(Regex regex, string input)
+    {
+        foreach (Match match in regex.Matches(input))
+        {
+            for (var g = 1; g < match.Groups.Count; g++)
+            {
+                if (!match.Groups[g].Success)
+                {
+                    continue;
+                }
+
+                if (int.TryParse(match.Groups[g].Value, out var ep) && ep is >= 0 and < 1900)
+                {
+                    return ep;
+                }
+            }
+        }
+
+        return null;
     }
 }

@@ -192,7 +192,8 @@ public sealed partial class TimeNotchEngine(
             }
 
             onProgress?.Invoke($"检查单集文件 {existing.Title}", 0, 1);
-            var mount = allMounts.FirstOrDefault(m => m.MountId == existing.StorageMountId);
+            var mount = allMounts.FirstOrDefault(m => m.MountId == existing.StorageMountId)
+                        ?? FindOwningMount(allMounts, existing.CanonicalPath);
             if (mount is not null && File.Exists(existing.CanonicalPath))
             {
                 var fi = new FileInfo(existing.CanonicalPath);
@@ -891,11 +892,16 @@ public sealed partial class TimeNotchEngine(
                         .Select(c => c.EndSeconds - c.StartSeconds)
                         .DefaultIfEmpty(0)
                         .Max();
-                    var needsTruncatedCrossCheck = fileDurSec >= 900.0 &&
-                        ((localCreditsMaxSpan > 0 && localCreditsMaxSpan < 70.0) ||
+                    var hasExtendedStitchCredits = currentFileCandidates.Any(c =>
+                        c.Kind == SegmentKind.Credits &&
+                        c.Provenance.OriginKind == SegmentOriginKind.LocalAnalysis &&
+                        c.Provenance.UpstreamReference?.Contains("extended-stitch", StringComparison.OrdinalIgnoreCase) == true);
+                    var needsBoundaryCrossCheck = fileDurSec >= 900.0 &&
+                        ((localCreditsMaxSpan > 0 && (localCreditsMaxSpan < 70.0 || localCreditsMaxSpan > 102.0)) ||
+                         hasExtendedStitchCredits ||
                          (localIntroMaxSpan > 0 && localIntroMaxSpan < 65.0));
 
-                    if (hasIntro && hasCredits && !needsTruncatedCrossCheck)
+                    if (hasIntro && hasCredits && !needsBoundaryCrossCheck)
                     {
                         continue;
                     }
@@ -1256,12 +1262,16 @@ public sealed partial class TimeNotchEngine(
         }
 
         var existingFile = await dataStore.MediaCatalog.FindMediaFileByPathAsync(fileItem.CanonicalPath, ct);
+        var resolvedMissingEpisodeOrSeason = existingFile is not null &&
+            ((fileItem.EpisodeNumber.HasValue && existingFile.EpisodeNumber != fileItem.EpisodeNumber) ||
+             (fileItem.SeasonNumber.HasValue && existingFile.SeasonNumber != fileItem.SeasonNumber));
         var changedOrNew = existingFile is null ||
                            existingFile.LastAnalyzedUtc is null ||
                            existingFile.FileSizeBytes != rawFile.SizeBytes ||
                            Math.Abs((existingFile.LastWriteUtc - rawFile.LastWriteUtc).TotalSeconds) > 2.0 ||
                            existingFile.HasSidecarEdl != fileItem.HasSidecarEdl ||
-                           existingFile.HasSidecarNfo != fileItem.HasSidecarNfo;
+                           existingFile.HasSidecarNfo != fileItem.HasSidecarNfo ||
+                           resolvedMissingEpisodeOrSeason;
 
         if (existingFile is not null)
         {
@@ -1269,6 +1279,9 @@ public sealed partial class TimeNotchEngine(
             {
                 MediaFileId = existingFile.MediaFileId,
                 DurationMs = fileItem.DurationMs > 0 ? fileItem.DurationMs : existingFile.DurationMs,
+                EpisodeProviderIds = fileItem.EpisodeProviderIds.HasAny
+                    ? MergeProviderIds(fileItem.EpisodeProviderIds, existingFile.EpisodeProviderIds)
+                    : existingFile.EpisodeProviderIds,
                 LastAnalyzedUtc = existingFile.LastAnalyzedUtc
             };
         }

@@ -586,6 +586,116 @@ public sealed class ChromaprintFalsePositiveGuardTests : IDisposable
         Assert.Null(KeyframeCreditsAnalyzer.DetectCreditsFromBlackIntervals(shortDarkScene, dur, MediaKind.Episode));
     }
 
+    [Fact]
+    public void FindSharedRegion_StitchesExtendedFinaleEdit_AcrossInsertedVerse2Bridge()
+    {
+        // Reference TV-size 90s song inside rhs at [30s..120s]
+        var rhs = BuildUniqueNoise(ToPoints(150), 9101);
+        var tvSong = BuildUniqueNoise(ToPoints(90), 55555);
+        Array.Copy(tvSong, 0, rhs, ToPoints(30), tvSong.Length);
+
+        // Target finale plays an extended 110s edit inside lhs:
+        //   [75s..142s] (67s) = tvSong[7s..74s] (Verse 1 + Chorus 1)
+        //   [142s..164s] (22s) = unique full-version Verse 2 / bridge (not in TV-size)
+        //   [164s..185s] (21s) = tvSong[65s..86s] (Final Chorus tail + Outro, +31s net shift)
+        var lhs = BuildUniqueNoise(ToPoints(260), 9202);
+        Array.Copy(tvSong, ToPoints(7), lhs, ToPoints(75), ToPoints(67));
+        Array.Copy(tvSong, ToPoints(65), lhs, ToPoints(164), ToPoints(21));
+
+        // Default (allowExtendedStitch: false, used for Intro): returns only the 67s primary run
+        var unstitched = ChromaprintSeasonAnalyzer.FindSharedRegion(lhs, rhs, 15.0, 180.0, allowExtendedStitch: false);
+        Assert.NotNull(unstitched);
+        Assert.False(unstitched!.Value.IsExtendedStitch);
+        Assert.InRange(unstitched.Value.LhsStartSeconds, 74.0, 76.0);
+        Assert.InRange(unstitched.Value.LhsEndSeconds, 141.0, 143.0);
+
+        // Extended stitch enabled (used for Credits / OP-as-ED): stitches across the 22s bridge to 185s!
+        var stitched = ChromaprintSeasonAnalyzer.FindSharedRegion(lhs, rhs, 15.0, 180.0, allowExtendedStitch: true);
+        Assert.NotNull(stitched);
+        Assert.True(stitched!.Value.IsExtendedStitch);
+        Assert.InRange(stitched.Value.LhsStartSeconds, 74.0, 76.0);
+        Assert.InRange(stitched.Value.LhsEndSeconds, 184.0, 186.0);
+        Assert.InRange(stitched.Value.Confidence, 0.90, 0.97);
+
+        // Symmetric backward stitch: shorter head (25s) + 20s bridge + longer tail (50s)
+        var lhsBack = BuildUniqueNoise(ToPoints(260), 9303);
+        Array.Copy(tvSong, ToPoints(0), lhsBack, ToPoints(60), ToPoints(25));
+        Array.Copy(tvSong, ToPoints(35), lhsBack, ToPoints(105), ToPoints(50));
+        var backStitched = ChromaprintSeasonAnalyzer.FindSharedRegion(lhsBack, rhs, 15.0, 180.0, allowExtendedStitch: true);
+        Assert.NotNull(backStitched);
+        Assert.True(backStitched!.Value.IsExtendedStitch);
+        Assert.InRange(backStitched.Value.LhsStartSeconds, 59.0, 61.0);
+        Assert.InRange(backStitched.Value.LhsEndSeconds, 154.0, 156.0);
+
+        // Negative guard: repeating Verse 1 from the start (not advancing into rhs tail) must NOT stitch
+        var lhsRepeatHead = BuildUniqueNoise(ToPoints(260), 9404);
+        Array.Copy(tvSong, ToPoints(0), lhsRepeatHead, ToPoints(60), ToPoints(60));
+        Array.Copy(tvSong, ToPoints(0), lhsRepeatHead, ToPoints(140), ToPoints(22));
+        var noStitchRepeat = ChromaprintSeasonAnalyzer.FindSharedRegion(lhsRepeatHead, rhs, 15.0, 180.0, allowExtendedStitch: true);
+        Assert.NotNull(noStitchRepeat);
+        Assert.False(noStitchRepeat!.Value.IsExtendedStitch);
+        Assert.InRange(noStitchRepeat.Value.LhsEndSeconds, 119.0, 121.0);
+    }
+
+    [Fact]
+    public async Task FinaleExtendedOpAsEd_StitchesFullCreditsAndTagsExtendedStitch()
+    {
+        var series = MakeSeries("Extended Finale OP-as-ED Anime");
+        const long durationMs = 1_420_000; // 1420s
+        var ep1 = MakeEpisode(1, durationMs);
+        var ep2 = MakeEpisode(2, durationMs);
+        var ep3 = MakeEpisode(3, durationMs);
+        var ep12 = MakeEpisode(12, durationMs); // Finale: no OP, extended OP-as-ED + 87s epilogue
+
+        var opSong = BuildUniqueNoise(ToPoints(90), 80801);
+        var edSong = BuildUniqueNoise(ToPoints(90), 80802);
+
+        var fps = new Dictionary<(Guid, string), uint[]>();
+        var (introEnd, credStart) = ChromaprintSeasonAnalyzer.ComputeSearchWindows(1420.0);
+        var introLen = ToPoints(introEnd);
+        var credLen = ToPoints(1420.0 - credStart);
+
+        foreach (var (ep, seed) in new[] { (ep1, 101u), (ep2, 202u), (ep3, 303u) })
+        {
+            var introFp = BuildUniqueNoise(introLen, seed * 11);
+            Array.Copy(opSong, 0, introFp, ToPoints(45), opSong.Length);
+            fps[(ep.MediaFileId, "intro")] = introFp;
+
+            var credFp = BuildUniqueNoise(credLen, seed * 29);
+            Array.Copy(edSong, 0, credFp, ToPoints(1330 - credStart), edSong.Length);
+            fps[(ep.MediaFileId, "credits")] = credFp;
+        }
+
+        // E12 has no OP; credits window plays extended OP-as-ED:
+        //   1222..1289s (67s) = opSong[7..74s], 22s unique bridge, 1311..1332s (21s) = opSong[65..86s]
+        fps[(ep12.MediaFileId, "intro")] = BuildUniqueNoise(introLen, 99911);
+        var ep12CredFp = BuildUniqueNoise(credLen, 99929);
+        Array.Copy(opSong, ToPoints(7), ep12CredFp, ToPoints(1222 - credStart), ToPoints(67));
+        Array.Copy(opSong, ToPoints(65), ep12CredFp, ToPoints(1311 - credStart), ToPoints(21));
+        fps[(ep12.MediaFileId, "credits")] = ep12CredFp;
+
+        var analyzer = new ChromaprintSeasonAnalyzer(
+            new FFmpegMediaProbeService { FFmpegExecutable = "/nonexistent/ffmpeg" },
+            fingerprintExtractorOverride: (file, key, _, _, _) => Task.FromResult(fps[(file.MediaFileId, key)]));
+
+        var ctx = new AnalysisBatchContext(
+            series,
+            1,
+            [ep1, ep2, ep3, ep12],
+            new Dictionary<Guid, IReadOnlyList<CanonicalSegment>>(),
+            new Dictionary<string, string> { ["chromaprint.snapToCut"] = "false" },
+            new HashSet<Guid> { ep12.MediaFileId });
+
+        var results = await analyzer.AnalyzeBatchAsync(ctx);
+        Assert.DoesNotContain(results, c => c.MediaFileId == ep12.MediaFileId && c.Kind == SegmentKind.Intro);
+
+        var e12Credits = Assert.Single(results, c => c.MediaFileId == ep12.MediaFileId && c.Kind == SegmentKind.Credits);
+        Assert.InRange(e12Credits.StartSeconds, 1221.0, 1223.5);
+        Assert.InRange(e12Credits.EndSeconds, 1331.0, 1333.5);
+        Assert.Contains("op-as-ed", e12Credits.Provenance.UpstreamReference ?? "", StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("extended-stitch", e12Credits.Provenance.UpstreamReference ?? "", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static MediaSeries MakeSeries(string title) =>
         new()
         {

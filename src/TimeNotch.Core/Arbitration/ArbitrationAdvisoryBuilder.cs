@@ -185,6 +185,20 @@ public static partial class ArbitrationAdvisoryBuilder
 
             if (part2Candidate is not null)
             {
+                // When local pure-audio Chromaprint starts earlier than a community/curated visual source
+                // (e.g. an extended finale OP-as-ED song fading in over the final scene or title logo before
+                // the visual staff roll begins), treat it as a normal boundary arbitration conflict rather than
+                // fabricating a two-part Double-ED plan whose "Part 1" would skip plot/title scenes.
+                var isAudioLeadInVsCurated =
+                    broad.Provenance.ProviderId.Equals("analyzer.chromaprint", StringComparison.OrdinalIgnoreCase) &&
+                    (part2Candidate.Provenance.OriginKind is SegmentOriginKind.ThirdPartyPlatform or SegmentOriginKind.CentralRegistry ||
+                     part2Candidate.Provenance.ProviderId.Equals("analyzer.chapter", StringComparison.OrdinalIgnoreCase) ||
+                     broad.Provenance.UpstreamReference?.Contains("extended-stitch", StringComparison.OrdinalIgnoreCase) == true);
+                if (isAudioLeadInVsCurated)
+                {
+                    continue;
+                }
+
                 var part1Start = broad.StartSeconds;
                 // When broad is a human-curated source (TheIntroDB/Chapter/Registry) and narrow is Chromaprint
                 // whose audio bleeds into an epilogue, prefer broad.EndSeconds as the visual credits end.

@@ -209,3 +209,9 @@
 - OP-as-ED 跨窗口兜底：升级 `ChromaprintSeasonAnalyzer` 至 `v1.6.0`，当单集（典型如首集 OP 后置或最终话把 OP 当 ED 播）未命中常规片尾曲时，直接零解码复用内存中已缓存的同季 `introFingerprints` 做 `creditsWindow ↔ sibling.introWindow` 跨窗口匹配，并受搭档真实 OP 区间互认、`≥ 45s` 时长与多集背书护栏约束，来源注记 `op-as-ed`。
 - 视觉长后日谈与格式修正：升级 `KeyframeCreditsAnalyzer` 至 `v1.1.0`，修复后日谈偶发暗帧覆盖前序完整黑底滚动表的缺陷，并对强高密度长黑底滚动表（`≥ 55s`）放宽片尾后日谈容差至 `135s`（短片段保持 `45s`）；修正 `ArbitrationAdvisoryBuilder` 摘要中 `{ds:0.1}` 格式串笔误。
 - 验证与发版：新增 OP-as-ED（最终话/2 集首播/短 BGM 负例）及强黑底长后日谈单测，`.NET 10` 全套 **120/120 通过**，前端与中央库校验全绿；发布 `v1.2.8`。
+
+## [已完成／全套单测与发版流水线已验证] T-037 — v1.2.9 最终话加长曲多偏移续接、字幕组集号解析修复与扩展片尾跨源核验（2026-12-30）
+
+- 字幕组集号解析与元数据自愈：重构 `FilenameParser`（支持 `[ANi] ... - 12 [1080P]` / `- 28v2 (1080p)` / `[04]` / `EP12` / `第12话` 且跳过 `[2026]` 等年份并避开码率/小数误判），同时在单集与增量扫描中支持挂载路径回退、`EpisodeProviderIds` 合并及缺失集号补全触发重分析，自动恢复社区源查询与 Jellyfin 匹配。
+- 加长曲多偏移续接与仲裁护栏：升级 `ChromaprintSeasonAnalyzer` 至 `v1.7.0`，在片尾与 `OP-as-ED` 路径启用 `allowExtendedStitch`，复用既有偏移集合双向续接插入完整版第二段/间奏后的高置信尾段（注记 `extended-stitch`）；`TimeNotchEngine` 对 `extended-stitch` 或 `> 102s` 本地片尾主动拉取社区源交叉核验，且 `ArbitrationAdvisoryBuilder` 避免将音频提前渐入标题卡与视觉片尾起点的分歧误判为双段式 ED。
+- 验证与发版：新增 17 条单测覆盖字幕组命名、加长曲多偏移续接、增量集号自愈与仲裁防误判，`.NET 10` 全套 **137/137 通过**，前端 typecheck/Vitest/静态导出与中央库校验全绿；发布 `v1.2.9`。

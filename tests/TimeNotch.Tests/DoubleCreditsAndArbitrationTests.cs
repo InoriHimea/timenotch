@@ -209,4 +209,43 @@ public sealed class DoubleCreditsAndArbitrationTests
         var winner = Assert.Single(outcome.WinningSegments);
         Assert.NotEqual(SegmentVerificationState.Conflicted, winner.Provenance.VerificationState);
     }
+
+    [Fact]
+    public void ExtendedAudioLeadInVsCommunityVisualCredits_FlagsConflictWithoutFakeDoubleEdPlan()
+    {
+        // Real-world finale pattern: extended OP-as-ED song fades in over the closing scene + title logo (1214s),
+        // while the visual black-background staff roll starts at 1239.3s and ends at 1332.8s.
+        // Should prompt manual arbitration between local audio & community visual timestamps, NOT fabricate a Double-ED plan.
+        var file = MakeFinaleFile();
+        var chromaprintCand = new SegmentCandidate
+        {
+            MediaFileId = file.MediaFileId,
+            Kind = SegmentKind.Credits,
+            StartSeconds = 1214.0,
+            EndSeconds = 1335.5,
+            DurationMs = file.DurationMs,
+            Provenance = new SegmentProvenance
+            {
+                OriginKind = SegmentOriginKind.LocalAnalysis,
+                ProviderId = "analyzer.chromaprint",
+                Confidence = 0.92,
+                UpstreamReference = "extended-stitch|snap:end=black(+2.90s)|raw=1214.00-1332.60"
+            }
+        };
+        var introDbCand = MakeCandidate(file.MediaFileId, SegmentKind.Credits, 1239.3, 1332.8, SegmentOriginKind.ThirdPartyPlatform, "community.introdb", 0.88);
+        var theIntroDbCand = MakeCandidate(file.MediaFileId, SegmentKind.Credits, 1239.9, 1333.8, SegmentOriginKind.ThirdPartyPlatform, "community.theintrodb", 0.80);
+
+        var candidates = new[] { chromaprintCand, introDbCand, theIntroDbCand };
+        var outcome = ProvenanceArbiter.ArbitrateForFile(file, [], candidates, new HashSet<SegmentKind>());
+        var winner = Assert.Single(outcome.WinningSegments);
+        Assert.Equal(SegmentVerificationState.Conflicted, winner.Provenance.VerificationState);
+
+        var advisories = ArbitrationAdvisoryBuilder.BuildForFile(file, outcome.WinningSegments, candidates);
+        var creditsAdv = Assert.Single(advisories);
+        Assert.True(creditsAdv.NeedsManualArbitration);
+        Assert.True(creditsAdv.HasCrossSourceMismatch);
+        Assert.Null(creditsAdv.DoubleCreditsPlan);
+        Assert.Equal(3, creditsAdv.CredibleSources.Count);
+        Assert.Contains("起点相差 25.3s", creditsAdv.ReasonSummary ?? "");
+    }
 }

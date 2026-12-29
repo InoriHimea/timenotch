@@ -212,7 +212,7 @@ public sealed class ChromaprintSeasonAnalyzer(
     IDataStoreProvider? dataStore = null,
     Func<MediaFileItem, string, double, double, CancellationToken, Task<uint[]>>? fingerprintExtractorOverride = null) : ISegmentAnalyzer
 {
-    public const string Version = "1.6.0";
+    public const string Version = "1.7.0";
     public const int MaxPointBitDifferences = 6;
     public const int InvertedIndexShift = 2;
     public const double MaximumTimeSkipSeconds = 3.5;
@@ -222,6 +222,16 @@ public sealed class ChromaprintSeasonAnalyzer(
     public const double MaximumIntroSeconds = 120.0;
     public const double MinimumCreditsSeconds = 15.0;
     public const double OpAsEdMinimumDurationSeconds = 45.0;
+    public const double ExtendedStitchMinExtensionSeconds = 12.0;
+    public const double ExtendedStitchMinConfidence = 0.82;
+    public const double ExtendedStitchMinGapSeconds = 5.0;
+    public const double ExtendedStitchMaxGapSeconds = 65.0;
+    public const double ExtendedStitchMinInsertedSeconds = 8.0;
+    public const double ExtendedStitchMaxInsertedSeconds = 80.0;
+    public const double ExtendedStitchMinRhsProgressionSeconds = 4.0;
+    public const double ExtendedStitchMaxRhsJumpGapSeconds = 15.0;
+    public const double ExtendedStitchMinRhsStartFraction = 0.40;
+    public const double ExtendedStitchMaxCombinedSeconds = 180.0;
     public const double MaximumCreditsWindowSeconds = 450.0;
     public const double CreditsEofSnapToleranceSeconds = 4.0;
     public const double CreditsEofFingerprintMarginSeconds = 1.25;
@@ -537,7 +547,7 @@ public sealed class ChromaprintSeasonAnalyzer(
                     continue;
                 }
 
-                var match = FindSharedRegion(lhsCred.Points, rhsCred.Points, MinimumCreditsSeconds, maxDur);
+                var match = FindSharedRegion(lhsCred.Points, rhsCred.Points, MinimumCreditsSeconds, maxDur, allowExtendedStitch: true);
                 if (match is not null)
                 {
                     var credStart = lhsCred.WindowStart + match.Value.LhsStartSeconds;
@@ -635,7 +645,7 @@ public sealed class ChromaprintSeasonAnalyzer(
                         continue;
                     }
 
-                    var match = FindSharedRegion(lhsCred.Points, rhsIntroFp, OpAsEdMinimumDurationSeconds, MaximumIntroSeconds);
+                    var match = FindSharedRegion(lhsCred.Points, rhsIntroFp, OpAsEdMinimumDurationSeconds, MaximumIntroSeconds, allowExtendedStitch: true);
                     if (match is not null)
                     {
                         var credStart = lhsCred.WindowStart + match.Value.LhsStartSeconds;
@@ -707,6 +717,11 @@ public sealed class ChromaprintSeasonAnalyzer(
             if (isOpAsEd)
             {
                 snapNote = string.IsNullOrWhiteSpace(snapNote) ? "op-as-ed" : $"op-as-ed|{snapNote}";
+            }
+
+            if (consensus.IsExtendedStitch)
+            {
+                snapNote = string.IsNullOrWhiteSpace(snapNote) ? "extended-stitch" : $"extended-stitch|{snapNote}";
             }
 
             var pinnedToEof = durSec - finalEnd <= 0.5;
@@ -897,7 +912,8 @@ public sealed class ChromaprintSeasonAnalyzer(
         double LhsEndSeconds,
         double RhsStartSeconds,
         double RhsEndSeconds,
-        double Confidence);
+        double Confidence,
+        bool IsExtendedStitch = false);
 
     public readonly record struct PartnerRegionMatch(
         Guid PartnerId,
@@ -1051,7 +1067,13 @@ public sealed class ChromaprintSeasonAnalyzer(
             if (resolvedEnd > resolvedStart)
             {
                 var boostedConf = Math.Clamp(Math.Round(bestCluster.Average(m => m.Confidence) + 0.015, 3), 0.75, 0.98);
-                return new ConsensusMatchResult(new SharedRegionMatch(resolvedStart, resolvedEnd, 0, 0, boostedConf), bestCluster.Count);
+                var isStitched = bestCluster.Any(m =>
+                    m.IsExtendedStitch &&
+                    Math.Abs(m.LhsStartSeconds - resolvedStart) <= 5.0 &&
+                    Math.Abs(m.LhsEndSeconds - resolvedEnd) <= 5.0);
+                return new ConsensusMatchResult(
+                    new SharedRegionMatch(resolvedStart, resolvedEnd, 0, 0, boostedConf, isStitched),
+                    bestCluster.Count);
             }
         }
 
@@ -1630,12 +1652,16 @@ public sealed class ChromaprintSeasonAnalyzer(
 
     /// <summary>
     /// Pure algorithmic entry point (directly unit-testable without FFmpeg).
+    /// When <paramref name="allowExtendedStitch"/> is true (used for Credits / OP-as-ED matching),
+    /// detects special finale extended song edits (e.g. Verse 1 + inserted full-version Verse 2/bridge + Outro)
+    /// by stitching a high-confidence shifted tail/head continuation from the same inverted-index shift set.
     /// </summary>
     public static SharedRegionMatch? FindSharedRegion(
         ReadOnlySpan<uint> lhs,
         ReadOnlySpan<uint> rhs,
         double minDurationSec = MinimumIntroSeconds,
-        double maxDurationSec = MaximumIntroSeconds)
+        double maxDurationSec = MaximumIntroSeconds,
+        bool allowExtendedStitch = false)
     {
         if (lhs.Length == 0 || rhs.Length == 0)
         {
@@ -1643,24 +1669,127 @@ public sealed class ChromaprintSeasonAnalyzer(
         }
 
         var shifts = DiscoverIndexShifts(lhs, rhs);
+        var searchMinDur = allowExtendedStitch
+            ? Math.Min(minDurationSec, ExtendedStitchMinExtensionSeconds)
+            : minDurationSec;
+        var shiftRuns = allowExtendedStitch ? new List<SharedRegionMatch>() : null;
+
         SharedRegionMatch? best = null;
         double bestLen = 0;
 
         foreach (var shift in shifts)
         {
-            var contiguous = FindContiguousAtShift(lhs, rhs, shift, minDurationSec, maxDurationSec);
-            if (contiguous is not null)
+            var contiguous = FindContiguousAtShift(lhs, rhs, shift, searchMinDur, maxDurationSec);
+            if (contiguous is null)
             {
-                var len = contiguous.Value.LhsEndSeconds - contiguous.Value.LhsStartSeconds;
-                if (len > bestLen)
-                {
-                    bestLen = len;
-                    best = contiguous;
-                }
+                continue;
+            }
+
+            shiftRuns?.Add(contiguous.Value);
+
+            var len = contiguous.Value.LhsEndSeconds - contiguous.Value.LhsStartSeconds;
+            if (len >= minDurationSec && len <= maxDurationSec && len > bestLen)
+            {
+                bestLen = len;
+                best = contiguous;
             }
         }
 
-        return best;
+        if (best is null || !allowExtendedStitch || shiftRuns is null || shiftRuns.Count < 2)
+        {
+            return best;
+        }
+
+        var maxStitchedDur = Math.Min(
+            lhs.Length * FFmpegMediaProbeService.ChromaprintSampleDuration,
+            Math.Max(maxDurationSec, ExtendedStitchMaxCombinedSeconds));
+        return TryStitchExtendedMatch(best.Value, shiftRuns, Math.Min(maxStitchedDur, ExtendedStitchMaxCombinedSeconds))
+               ?? best;
+    }
+
+    private static SharedRegionMatch? TryStitchExtendedMatch(
+        SharedRegionMatch primary,
+        IReadOnlyList<SharedRegionMatch> candidateRuns,
+        double maxCombinedSeconds)
+    {
+        SharedRegionMatch? bestExt = null;
+        double bestExtConf = 0;
+        double bestExtDur = 0;
+
+        foreach (var candidate in candidateRuns)
+        {
+            var extDur = candidate.LhsEndSeconds - candidate.LhsStartSeconds;
+            if (extDur < ExtendedStitchMinExtensionSeconds ||
+                candidate.Confidence < ExtendedStitchMinConfidence)
+            {
+                continue;
+            }
+
+            var (first, second) = primary.LhsStartSeconds <= candidate.LhsStartSeconds
+                ? (primary, candidate)
+                : (candidate, primary);
+
+            var lhsGap = second.LhsStartSeconds - first.LhsEndSeconds;
+            if (lhsGap < ExtendedStitchMinGapSeconds || lhsGap > ExtendedStitchMaxGapSeconds)
+            {
+                continue;
+            }
+
+            var insertedSec = (second.LhsStartSeconds - first.LhsStartSeconds) -
+                              (second.RhsStartSeconds - first.RhsStartSeconds);
+            if (insertedSec < ExtendedStitchMinInsertedSeconds || insertedSec > ExtendedStitchMaxInsertedSeconds)
+            {
+                continue;
+            }
+
+            var firstRhsDur = first.RhsEndSeconds - first.RhsStartSeconds;
+            if (second.RhsEndSeconds < first.RhsEndSeconds + ExtendedStitchMinRhsProgressionSeconds ||
+                first.RhsStartSeconds > second.RhsStartSeconds - ExtendedStitchMinRhsProgressionSeconds ||
+                second.RhsStartSeconds > first.RhsEndSeconds + ExtendedStitchMaxRhsJumpGapSeconds ||
+                second.RhsStartSeconds < first.RhsStartSeconds + firstRhsDur * ExtendedStitchMinRhsStartFraction)
+            {
+                continue;
+            }
+
+            var combinedDur = second.LhsEndSeconds - first.LhsStartSeconds;
+            if (combinedDur > maxCombinedSeconds)
+            {
+                continue;
+            }
+
+            // Prefer the exact sample-aligned shift (highest bit similarity); break ties within 0.02 by longer extension.
+            var better = bestExt is null ||
+                         candidate.Confidence > bestExtConf + 0.02 ||
+                         (Math.Abs(candidate.Confidence - bestExtConf) <= 0.02 && extDur > bestExtDur);
+            if (better)
+            {
+                bestExt = candidate;
+                bestExtConf = candidate.Confidence;
+                bestExtDur = extDur;
+            }
+        }
+
+        if (bestExt is null)
+        {
+            return null;
+        }
+
+        var (head, tail) = primary.LhsStartSeconds <= bestExt.Value.LhsStartSeconds
+            ? (primary, bestExt.Value)
+            : (bestExt.Value, primary);
+        var primaryDur = primary.LhsEndSeconds - primary.LhsStartSeconds;
+        var weightedConf = Math.Clamp(
+            Math.Round((primary.Confidence * primaryDur + bestExt.Value.Confidence * bestExtDur) / Math.Max(1.0, primaryDur + bestExtDur), 3),
+            0.75,
+            0.97);
+
+        return new SharedRegionMatch(
+            head.LhsStartSeconds,
+            tail.LhsEndSeconds,
+            head.RhsStartSeconds,
+            tail.RhsEndSeconds,
+            weightedConf,
+            IsExtendedStitch: true);
     }
 
     private static HashSet<int> DiscoverIndexShifts(ReadOnlySpan<uint> lhs, ReadOnlySpan<uint> rhs)

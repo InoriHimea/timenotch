@@ -2,6 +2,25 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.2.9] - 2026-12-30
+
+Extended finale song multi-lag Chromaprint stitching (for Verse 2 / bridge insertions), fansub absolute episode filename parsing & self-healing metadata refresh, and broader community boundary cross-checking.
+
+### Added
+
+- **Multi-Lag Extended Song Stitching (`ChromaprintSeasonAnalyzer` v1.7.0)**:
+  - Enabled `allowExtendedStitch` on Credits and OP-as-ED matching so finale episodes that play an extended full-version edit of the OP/ED (e.g. Verse 1 + Chorus 1 → 20–55s inserted Verse 2/bridge → Final Chorus tail + Outro shifted by +10–80s) automatically stitch both high-confidence lag runs (`>= 12s`, `Confidence >= 0.82`, monotonic progression toward the reference song tail/head) instead of truncating halfway through the credits roll, tagged `extended-stitch` in provenance.
+- **Extended Credits Community Cross-Check (`TimeNotchEngine`)**:
+  - Expanded community source cross-checking beyond short local segments (`< 70s` Credits / `< 65s` Intro) to also cross-verify unusually long (`> 102s`) or `extended-stitch` local Credits against community sources.
+
+### Fixed
+
+- **Fansub Filename Episode Parsing & Self-Healing Metadata Refresh (`NfoMetadataPlugin` / `TimeNotchEngine`)**:
+  - Fixed `FilenameParser` so common fansub release names like `[ANi] Title - 12 [1080P][Baha]...`, `[SubsPlease] Title - 28v2 (1080p)`, `[VCB-Studio] Title [04]`, `EP12`, and `第12话` reliably extract `EpisodeNumber` before `.nfo` sidecars exist, while iterating past year tags (`[2026]`) and rejecting resolution/codec/decimal tokens (`1080P`, `HEVC-10bit`, `12.5`, `2nd`).
+  - Added mount fallback on scoped single-file scans, `EpisodeProviderIds` preservation on re-ingest, and change detection whenever a previously `null` `SeasonNumber`/`EpisodeNumber` resolves to a concrete value so incremental scans self-heal missing metadata, community lookups, and Jellyfin bindings automatically.
+- **Audio Lead-In vs Visual Credits Arbitration Guard (`ArbitrationAdvisoryBuilder`)**:
+  - Prevented extended pure-audio Chromaprint matches starting over a closing scene or title card from being misclassified as a two-part Double-ED plan when compared against community/curated visual credits; they now cleanly surface as standard cross-source manual arbitration options.
+
 ## [1.2.8] - 2026-12-28
 
 Automatic OP-as-ED cross-window audio detection for anime premieres & finales, extended epilogue tolerance for strong black-background visual credits rolls, and arbitration summary decimal formatting fix.

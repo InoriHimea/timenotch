@@ -604,4 +604,197 @@ public sealed class Batch1UpstreamSyncAndBackfillTests : IDisposable
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             => Task.FromResult(responder(request));
     }
+
+    private sealed class StubExtendedCreditsAnalyzer : ISegmentAnalyzer
+    {
+        public string PluginId => "analyzer.chromaprint";
+        public int ExecutionOrder => 20;
+        public IReadOnlyList<SegmentKind> SupportedKinds { get; } = [SegmentKind.Intro, SegmentKind.Credits];
+
+        public Task<IReadOnlyList<SegmentCandidate>> AnalyzeBatchAsync(AnalysisBatchContext context, CancellationToken ct = default)
+        {
+            var list = new List<SegmentCandidate>();
+            foreach (var f in context.Files)
+            {
+                if (context.TargetFileIds is not null && !context.TargetFileIds.Contains(f.MediaFileId))
+                {
+                    continue;
+                }
+
+                list.Add(new SegmentCandidate
+                {
+                    MediaFileId = f.MediaFileId,
+                    Kind = SegmentKind.Intro,
+                    StartSeconds = 45.0,
+                    EndSeconds = 135.0,
+                    DurationMs = f.DurationMs,
+                    Provenance = new SegmentProvenance
+                    {
+                        OriginKind = SegmentOriginKind.LocalAnalysis,
+                        ProviderId = "analyzer.chromaprint",
+                        Confidence = 0.95
+                    }
+                });
+                list.Add(new SegmentCandidate
+                {
+                    MediaFileId = f.MediaFileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1222.4,
+                    EndSeconds = 1335.5,
+                    DurationMs = f.DurationMs,
+                    Provenance = new SegmentProvenance
+                    {
+                        OriginKind = SegmentOriginKind.LocalAnalysis,
+                        ProviderId = "analyzer.chromaprint",
+                        Confidence = 0.92,
+                        UpstreamReference = "extended-stitch|snap:end=black(+2.90s)|raw=1222.40-1332.60"
+                    }
+                });
+            }
+
+            return Task.FromResult<IReadOnlyList<SegmentCandidate>>(list);
+        }
+    }
+
+    private sealed class StubCommunityCreditsSource : ICommunitySegmentSource
+    {
+        public string PluginId => "community.introdb";
+        public int Priority => 10;
+        public int QueryCount { get; private set; }
+
+        public Task<IReadOnlyList<SegmentCandidate>> QueryAsync(MediaSeries? series, MediaFileItem file, CancellationToken ct = default)
+        {
+            QueryCount++;
+            if (file.EpisodeNumber != 12)
+            {
+                return Task.FromResult<IReadOnlyList<SegmentCandidate>>([]);
+            }
+
+            return Task.FromResult<IReadOnlyList<SegmentCandidate>>([
+                new SegmentCandidate
+                {
+                    MediaFileId = file.MediaFileId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1239.3,
+                    EndSeconds = 1332.8,
+                    DurationMs = file.DurationMs,
+                    Provenance = new SegmentProvenance
+                    {
+                        OriginKind = SegmentOriginKind.ThirdPartyPlatform,
+                        ProviderId = PluginId,
+                        Confidence = 0.88
+                    }
+                }
+            ]);
+        }
+    }
+
+    private sealed class CustomCommunityPlugin(ICommunitySegmentSource source) : ITimeNotchPlugin
+    {
+        public PluginManifest Manifest { get; } = new()
+        {
+            Id = "test.community-stub",
+            Name = "Test Community Stub",
+            Version = "1.0.0",
+            Axes = [PluginExtensionAxis.CommunitySource]
+        };
+
+        public void Register(IPluginRegistrar registrar) => registrar.RegisterCommunitySource(source);
+    }
+
+    [Fact]
+    public async Task ScopedIncrementalScan_SelfHealsNullEpisodeNumber_AndCrossChecksExtendedStitchCredits()
+    {
+        var dbPath = Path.Combine(_tempRoot, "self-heal-e12.db");
+        var mediaRoot = Path.Combine(_tempRoot, "media");
+        var seasonDir = Path.Combine(mediaRoot, "CheatMage (2026)", "Season 1");
+        Directory.CreateDirectory(seasonDir);
+
+        var videoPath = Path.Combine(seasonDir, "[ANi] CheatMage - 12 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4");
+        await File.WriteAllBytesAsync(videoPath, new byte[2048]);
+        var fi = new FileInfo(videoPath);
+
+        var store = new SqliteDataStoreProvider($"Data Source={dbPath}");
+        await store.InitializeAsync();
+
+        var mount = new StorageMountConfig
+        {
+            MountId = "m-selfheal",
+            Name = "Anime",
+            Kind = StorageKind.Local,
+            LocalMountPath = mediaRoot,
+            Enabled = true
+        };
+        await store.Settings.UpsertStorageMountAsync(mount);
+        await store.Settings.SaveRegistryConfigAsync(new RegistrySyncConfig { Enabled = false, AutoPullBeforeLocalAnalysis = false });
+
+        var series = await store.MediaCatalog.UpsertSeriesAsync(new MediaSeries
+        {
+            Title = "CheatMage",
+            IsAnime = true,
+            StorageMountId = mount.MountId,
+            RootPath = Path.Combine(mediaRoot, "CheatMage (2026)"),
+            ProviderIds = new ExternalProviderIds { TmdbId = "313346" }
+        });
+
+        // Pre-seed legacy DB row where EpisodeNumber was NULL and LastAnalyzedUtc was already set
+        var existingRow = await store.MediaCatalog.UpsertMediaFileAsync(new MediaFileItem
+        {
+            SeriesId = series.SeriesId,
+            SeriesTitle = series.Title,
+            MediaKind = MediaKind.Episode,
+            SeasonNumber = 1,
+            EpisodeNumber = null,
+            Title = Path.GetFileNameWithoutExtension(videoPath),
+            StorageMountId = mount.MountId,
+            RelativePath = Path.GetRelativePath(mediaRoot, videoPath),
+            CanonicalPath = videoPath,
+            DurationMs = 1_420_000,
+            FileSizeBytes = fi.Length,
+            LastWriteUtc = new DateTimeOffset(fi.LastWriteTimeUtc, TimeSpan.Zero),
+            HasSidecarNfo = false,
+            HasSidecarEdl = false,
+            LastAnalyzedUtc = DateTimeOffset.UtcNow.AddDays(-7)
+        });
+
+        var communityStub = new StubCommunityCreditsSource();
+        var reg = new TimeNotchPluginRegistry(NullLogger<TimeNotchPluginRegistry>.Instance);
+        reg.LoadPlugin(new BuiltInStoragePlugin(new AesGcmSecretProtector(Path.Combine(_tempRoot, ".key-sh"))));
+        reg.LoadPlugin(new NfoMetadataPlugin());
+        reg.LoadPlugin(new CustomAnalyzerPlugin(new StubExtendedCreditsAnalyzer()));
+        reg.LoadPlugin(new CustomCommunityPlugin(communityStub));
+
+        var engine = new TimeNotchEngine(reg, store, new BidirectionalPathRemapper(), NullLogger<TimeNotchEngine>.Instance);
+        await engine.SaveGlobalAnalyzerSettingsAsync(new GlobalAnalyzerSettings
+        {
+            EnableBoundarySnapToCut = false,
+            EnableCommunitySources = true,
+            EnableEdlSeedImport = false
+        });
+
+        var summary = await engine.ScanAndAnalyzeScopedAsync(new ScanScopeRequest
+        {
+            Scope = ScanScopeKind.File,
+            Mode = ScanExecutionMode.Incremental,
+            MediaFileId = existingRow.MediaFileId,
+            ImportEdlSeeds = false,
+            QueryCommunity = true,
+            ProjectAfterScan = false
+        });
+
+        // 1. EpisodeNumber self-healed from NULL -> 12 via fixed fansub FilenameParser (even without .nfo)
+        var refreshed = await store.MediaCatalog.GetMediaFileAsync(existingRow.MediaFileId);
+        Assert.NotNull(refreshed);
+        Assert.Equal(12, refreshed!.EpisodeNumber);
+
+        // 2. Incremental scan recognized the resolved episode number and did NOT skip analysis
+        Assert.Equal(1, summary.AnalyzedFiles);
+        Assert.Equal(0, summary.SkippedUnchangedFiles);
+
+        // 3. Community cross-check ran despite both Intro & Credits existing locally (triggered by extended-stitch / >102s)
+        Assert.Equal(1, communityStub.QueryCount);
+        var segments = await store.Segments.GetSegmentsForFileAsync(existingRow.MediaFileId);
+        var credits = Assert.Single(segments, s => s.Kind == SegmentKind.Credits);
+        Assert.Equal(SegmentVerificationState.Conflicted, credits.Provenance.VerificationState);
+    }
 }

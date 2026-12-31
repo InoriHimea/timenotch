@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using TimeNotch.Analyzers.BuiltIn.Analyzers;
 using TimeNotch.Analyzers.BuiltIn.FFmpeg;
 using TimeNotch.Contracts.Models;
+using TimeNotch.Contracts.Spi;
 using TimeNotch.Core.Orchestration;
 using TimeNotch.Core.PluginHost;
 using TimeNotch.Data.Sqlite;
@@ -254,12 +255,158 @@ public sealed class AnalyzerSettingsAndSnapTests
         Assert.InRange(tanmoshiSplit!.Value.SplitSeconds, 1415.0, 1415.5);
         Assert.InRange(tanmoshiSplit.Value.PreviewDurationSeconds, 4.5, 5.0);
 
-        // 3. Normal 90s ED fading to EOF silence (no audio after silence) must NOT split
+        // 3. Real-world pattern C (dialogue-overlaid ED start): ~3.5s or ~10s of ED intro masked by
+        //    episode dialogue lowers combined Credits+Preview span to 85.7s–92.48s (< legacy 92.5s cap),
+        //    while silence-separated ~6s next-episode title card still cleanly splits with >=75s ED before it.
+        var dialogueOverlaidSilences = new[]
+        {
+            new SilenceIntervalInfo(1412.712, 1414.499, 1.787),
+            new SilenceIntervalInfo(1419.884, 1419.989, 0.105)
+        };
+        var nearThresholdSplit = ChromaprintSeasonAnalyzer.TrySplitSwallowedTailPreview(1327.514, 1419.989, dialogueOverlaidSilences);
+        Assert.NotNull(nearThresholdSplit);
+        Assert.InRange(nearThresholdSplit!.Value.SplitSeconds, 1413.9, 1414.2);
+        Assert.InRange(nearThresholdSplit.Value.PreviewDurationSeconds, 5.8, 6.1);
+
+        var heavyOverlapSplit = ChromaprintSeasonAnalyzer.TrySplitSwallowedTailPreview(1334.326, 1419.989, dialogueOverlaidSilences);
+        Assert.NotNull(heavyOverlapSplit);
+        Assert.InRange(heavyOverlapSplit!.Value.SplitSeconds, 1413.9, 1414.2);
+        Assert.InRange(heavyOverlapSplit.Value.PreviewDurationSeconds, 5.8, 6.1);
+
+        // 4. Too-short ED (< 75s before split) must still NOT split even if total span >= 82s
+        var shortEdBeforeSplitSilences = new[]
+        {
+            new SilenceIntervalInfo(1408.0, 1409.8, 1.8)
+        };
+        Assert.Null(ChromaprintSeasonAnalyzer.TrySplitSwallowedTailPreview(1336.0, 1420.0, shortEdBeforeSplitSilences));
+
+        // 5. Normal 90s ED fading to EOF silence (no audio after silence) must NOT split
         var normalEdSilences = new[]
         {
             new SilenceIntervalInfo(1418.195, 1420.032, 1.837)
         };
         Assert.Null(ChromaprintSeasonAnalyzer.TrySplitSwallowedTailPreview(1330.117, 1420.032, normalEdSilences));
+    }
+
+    [Fact]
+    public async Task SingleFileRebuild_CorroboratesTailPreviewAgainstLegacyUnsplitEofSiblingsWithoutMutatingSiblings()
+    {
+        var seriesId = Guid.NewGuid();
+        var ep9Id = Guid.NewGuid();
+        var ep10Id = Guid.NewGuid();
+        var ep11Id = Guid.NewGuid();
+
+        MediaFileItem MakeEp(Guid id, int epNum, long durationMs) => new()
+        {
+            MediaFileId = id,
+            SeriesId = seriesId,
+            MediaKind = MediaKind.Episode,
+            SeasonNumber = 2,
+            EpisodeNumber = epNum,
+            Title = $"S02E{epNum:00}",
+            StorageMountId = "mnt-1",
+            RelativePath = $"sword/S02E{epNum:00}.mp4",
+            CanonicalPath = $"/media/sword/S02E{epNum:00}.mp4",
+            DurationMs = durationMs
+        };
+
+        var ep9 = MakeEp(ep9Id, 9, 1_420_075);
+        var ep10 = MakeEp(ep10Id, 10, 1_419_989);
+        var ep11 = MakeEp(ep11Id, 11, 1_420_075);
+
+        // Build deterministic Chromaprint credits window (970s..1417.3s) sharing ED + recurring 6s preview sting from 1327.5s..EOF
+        var hop = FFmpegMediaProbeService.ChromaprintSampleDuration;
+        uint[] BuildCreditsFp(int seedOffset, double durSec)
+        {
+            var winStart = durSec - ChromaprintSeasonAnalyzer.MaximumCreditsWindowSeconds;
+            var fpLen = (int)Math.Floor((durSec - 2.75 - winStart) / hop) + 1;
+            var pts = new uint[fpLen];
+            var sharedStartIdx = (int)Math.Round((1327.5 - winStart) / hop);
+            for (var i = 0; i < fpLen; i++)
+            {
+                pts[i] = i >= sharedStartIdx
+                    ? unchecked((uint)(0x1000_0001u + i * 2654435761u))
+                    : unchecked((uint)(0x7000_0000u + (seedOffset * 10_000 + i) * 40503u));
+            }
+            return pts;
+        }
+
+        var probedSilenceIds = new List<Guid>();
+        var analyzer = new ChromaprintSeasonAnalyzer(
+            new FFmpegMediaProbeService(),
+            fingerprintExtractorOverride: (file, windowKey, _, _, _) =>
+            {
+                if (windowKey == "intro") return Task.FromResult(Array.Empty<uint>());
+                var seed = file.EpisodeNumber ?? 1;
+                return Task.FromResult(BuildCreditsFp(seed, file.DurationMs / 1000.0));
+            },
+            tailSilenceProbeOverride: (file, _, _, _, _, _) =>
+            {
+                probedSilenceIds.Add(file.MediaFileId);
+                IReadOnlyList<SilenceIntervalInfo> silences =
+                [
+                    new SilenceIntervalInfo(1412.795, 1414.582, 1.787),
+                    new SilenceIntervalInfo(1419.884, file.DurationMs / 1000.0, 0.19)
+                ];
+                return Task.FromResult(silences);
+            });
+
+        // Legacy siblings (E09 & E10) still hold unsplit EOF Credits (no Preview) in DB
+        var existingByFile = new Dictionary<Guid, IReadOnlyList<CanonicalSegment>>
+        {
+            [ep9Id] =
+            [
+                new CanonicalSegment
+                {
+                    MediaFileId = ep9Id,
+                    SeriesId = seriesId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1327.538,
+                    EndSeconds = 1420.075,
+                    DurationMs = ep9.DurationMs,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.LocalAnalysis, ProviderId = "analyzer.chromaprint", Confidence = 0.95 }
+                }
+            ],
+            [ep10Id] =
+            [
+                new CanonicalSegment
+                {
+                    MediaFileId = ep10Id,
+                    SeriesId = seriesId,
+                    Kind = SegmentKind.Credits,
+                    StartSeconds = 1327.514,
+                    EndSeconds = 1419.989,
+                    DurationMs = ep10.DurationMs,
+                    Provenance = new SegmentProvenance { OriginKind = SegmentOriginKind.LocalAnalysis, ProviderId = "analyzer.chromaprint", Confidence = 0.95 }
+                }
+            ]
+        };
+
+        var ctx = new AnalysisBatchContext(
+            Series: new MediaSeries { SeriesId = seriesId, Title = "Sword", IsAnime = true, StorageMountId = "mnt-1", RootPath = "/media/sword" },
+            SeasonNumber: 2,
+            Files: [ep9, ep10, ep11],
+            ExistingSegmentsByFile: existingByFile,
+            Options: new Dictionary<string, string>(),
+            TargetFileIds: new HashSet<Guid> { ep11Id });
+
+        var candidates = await analyzer.AnalyzeBatchAsync(ctx);
+
+        // Only target E11 gets emitted candidates; E09/E10 are NOT mutated
+        Assert.All(candidates, c => Assert.Equal(ep11Id, c.MediaFileId));
+
+        var credits = Assert.Single(candidates, c => c.Kind == SegmentKind.Credits);
+        var preview = Assert.Single(candidates, c => c.Kind == SegmentKind.Preview);
+
+        Assert.InRange(credits.EndSeconds, 1413.9, 1414.3);
+        Assert.Equal(credits.EndSeconds, preview.StartSeconds, 3);
+        Assert.Equal(1420.075, preview.EndSeconds, 3);
+        Assert.Contains("tail-split:", credits.Provenance.UpstreamReference);
+
+        // Verified E11 probed itself + nearest legacy EOF sibling (E10) and stopped once corroborated
+        Assert.Contains(ep11Id, probedSilenceIds);
+        Assert.Contains(ep10Id, probedSilenceIds);
+        Assert.DoesNotContain(ep9Id, probedSilenceIds);
     }
 
     [Fact]

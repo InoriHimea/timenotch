@@ -210,9 +210,10 @@ public sealed partial class EmbeddedChapterAnalyzer(
 public sealed class ChromaprintSeasonAnalyzer(
     FFmpegMediaProbeService ffmpeg,
     IDataStoreProvider? dataStore = null,
-    Func<MediaFileItem, string, double, double, CancellationToken, Task<uint[]>>? fingerprintExtractorOverride = null) : ISegmentAnalyzer
+    Func<MediaFileItem, string, double, double, CancellationToken, Task<uint[]>>? fingerprintExtractorOverride = null,
+    Func<MediaFileItem, double, double, double, double, CancellationToken, Task<IReadOnlyList<SilenceIntervalInfo>>>? tailSilenceProbeOverride = null) : ISegmentAnalyzer
 {
-    public const string Version = "1.7.0";
+    public const string Version = "1.7.1";
     public const int MaxPointBitDifferences = 6;
     public const int InvertedIndexShift = 2;
     public const double MaximumTimeSkipSeconds = 3.5;
@@ -246,7 +247,7 @@ public sealed class ChromaprintSeasonAnalyzer(
     public const double DefaultSilenceNoiseDb = -40.0;
     public const double DefaultSilenceMinDurationSeconds = 0.25;
     public const double DefaultBlackMinDurationSeconds = 0.15;
-    public const double TailPreviewMinCombinedCreditsSeconds = 92.5;
+    public const double TailPreviewMinCombinedCreditsSeconds = 82.0;
     public const double TailPreviewMaxCombinedCreditsSeconds = 115.0;
     public const double TailPreviewMinCreditsBeforeSplitSeconds = 75.0;
     public const double TailPreviewMaxCreditsBeforeSplitSeconds = 100.0;
@@ -477,6 +478,7 @@ public sealed class ChromaprintSeasonAnalyzer(
             bool PinnedToEof,
             TailPreviewSplitCandidate? TailPreviewSplit)>();
         var priorSiblingsTailPreviews = new Dictionary<Guid, TailPreviewSplitCandidate>();
+        var priorUncheckedEofSiblings = new List<(MediaFileItem File, double DurationSeconds, double CreditsStartSeconds)>();
         var priorSiblingsEofCreditsCount = 0;
 
         var isAnimeSeason = context.Series?.IsAnime != false;
@@ -520,6 +522,15 @@ public sealed class ChromaprintSeasonAnalyzer(
                 else if (durSec - existingCredits.EndSeconds <= 1.0)
                 {
                     priorSiblingsEofCreditsCount++;
+                    var existingSpan = durSec - existingCredits.StartSeconds;
+                    if (isAnimeSeason &&
+                        lhsFile.MediaKind == MediaKind.Episode &&
+                        durSec < 2200.0 &&
+                        existingSpan >= TailPreviewMinCombinedCreditsSeconds &&
+                        existingSpan <= TailPreviewMaxCombinedCreditsSeconds)
+                    {
+                        priorUncheckedEofSiblings.Add((lhsFile, durSec, existingCredits.StartSeconds));
+                    }
                 }
 
                 continue;
@@ -737,7 +748,7 @@ public sealed class ChromaprintSeasonAnalyzer(
                 pinnedToEof &&
                 totalCreditsSpan >= TailPreviewMinCombinedCreditsSeconds &&
                 totalCreditsSpan <= TailPreviewMaxCombinedCreditsSeconds &&
-                File.Exists(lhsFile.CanonicalPath))
+                (tailSilenceProbeOverride is not null || File.Exists(lhsFile.CanonicalPath)))
             {
                 var tailWindowStart = Math.Max(finalStart + 70.0, durSec - 22.0);
                 var tailWindowDur = durSec - tailWindowStart;
@@ -745,13 +756,15 @@ public sealed class ChromaprintSeasonAnalyzer(
                 {
                     try
                     {
-                        var tailSilences = await ffmpeg.DetectSilenceIntervalsAsync(
-                            lhsFile.CanonicalPath,
-                            tailWindowStart,
-                            tailWindowDur,
-                            noiseDb: silenceNoiseDb,
-                            minDurationSeconds: TailPreviewMinSilenceGapSeconds,
-                            ct: ct);
+                        var tailSilences = tailSilenceProbeOverride is not null
+                            ? await tailSilenceProbeOverride(lhsFile, tailWindowStart, tailWindowDur, silenceNoiseDb, TailPreviewMinSilenceGapSeconds, ct)
+                            : await ffmpeg.DetectSilenceIntervalsAsync(
+                                lhsFile.CanonicalPath,
+                                tailWindowStart,
+                                tailWindowDur,
+                                noiseDb: silenceNoiseDb,
+                                minDurationSeconds: TailPreviewMinSilenceGapSeconds,
+                                ct: ct);
                         tailSplit = TrySplitSwallowedTailPreview(finalStart, durSec, tailSilences);
                     }
                     catch
@@ -772,12 +785,76 @@ public sealed class ChromaprintSeasonAnalyzer(
                 tailSplit));
         }
 
-        // Require season-level corroboration before committing silence-separated tail preview splits
+        // Require season-level corroboration before committing silence-separated tail preview splits.
+        // During single-file or incremental rebuilds where prior siblings still hold legacy unsplit EOF
+        // Credits (no Preview yet), probe up to 3 nearby EOF siblings' final 22s for corroboration
+        // without emitting candidates for non-target files.
         var eofCreditsCount = priorSiblingsEofCreditsCount + creditsEntries.Count(e => e.PinnedToEof);
         var combinedRawSplits = new Dictionary<Guid, TailPreviewSplitCandidate>(priorSiblingsTailPreviews);
         foreach (var entry in creditsEntries.Where(e => e.TailPreviewSplit.HasValue))
         {
             combinedRawSplits[entry.File.MediaFileId] = entry.TailPreviewSplit!.Value;
+        }
+
+        if (enableSnapToCut &&
+            combinedRawSplits.Count == 1 &&
+            eofCreditsCount >= 2 &&
+            priorUncheckedEofSiblings.Count > 0)
+        {
+            var seedEntry = creditsEntries.FirstOrDefault(e => e.TailPreviewSplit.HasValue);
+            var seedSplit = combinedRawSplits.Values.First();
+            var probedSiblings = 0;
+
+            foreach (var sib in priorUncheckedEofSiblings
+                .Where(s => seedEntry.File is null || !IsSameLogicalEpisode(seedEntry.File, s.File))
+                .OrderBy(s => seedEntry.File?.EpisodeNumber is int targetEp && s.File.EpisodeNumber is int sibEp
+                    ? Math.Abs(sibEp - targetEp)
+                    : int.MaxValue))
+            {
+                if (probedSiblings >= 3)
+                {
+                    break;
+                }
+
+                if (tailSilenceProbeOverride is null && !File.Exists(sib.File.CanonicalPath))
+                {
+                    continue;
+                }
+
+                var tailWindowStart = Math.Max(sib.CreditsStartSeconds + 70.0, sib.DurationSeconds - 22.0);
+                var tailWindowDur = sib.DurationSeconds - tailWindowStart;
+                if (tailWindowDur < 6.0)
+                {
+                    continue;
+                }
+
+                probedSiblings++;
+                try
+                {
+                    var sibSilences = tailSilenceProbeOverride is not null
+                        ? await tailSilenceProbeOverride(sib.File, tailWindowStart, tailWindowDur, silenceNoiseDb, TailPreviewMinSilenceGapSeconds, ct)
+                        : await ffmpeg.DetectSilenceIntervalsAsync(
+                            sib.File.CanonicalPath,
+                            tailWindowStart,
+                            tailWindowDur,
+                            noiseDb: silenceNoiseDb,
+                            minDurationSeconds: TailPreviewMinSilenceGapSeconds,
+                            ct: ct);
+                    var sibSplit = TrySplitSwallowedTailPreview(sib.CreditsStartSeconds, sib.DurationSeconds, sibSilences);
+                    if (sibSplit.HasValue)
+                    {
+                        combinedRawSplits[sib.File.MediaFileId] = sibSplit.Value;
+                        if (Math.Abs(sibSplit.Value.PreviewDurationSeconds - seedSplit.PreviewDurationSeconds) <= 2.0)
+                        {
+                            break;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Non-fatal: continue probing remaining siblings
+                }
+            }
         }
 
         var confirmedTailSplits = ConfirmSeasonTailPreviews(
@@ -1269,9 +1346,9 @@ public sealed class ChromaprintSeasonAnalyzer(
     }
 
     /// <summary>
-    /// Detects when a Chromaprint EOF Credits block (~92.5–115s) has swallowed a short (3–20s)
-    /// recurring post-ED preview title card separated by a clean silence valley (>= 0.8s)
-    /// followed by substantial non-silent audio (>= 1.8s).
+    /// Detects when a Chromaprint EOF Credits block (~82–115s, allowing for dialogue overlap at ED start)
+    /// has swallowed a short (3–20s) recurring post-ED preview title card separated by a clean silence
+    /// valley (>= 0.8s) followed by substantial non-silent audio (>= 1.8s).
     /// </summary>
     public static TailPreviewSplitCandidate? TrySplitSwallowedTailPreview(
         double creditsStartSeconds,

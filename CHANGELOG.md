@@ -2,6 +2,16 @@
 
 All notable changes to **TimeNotch** are documented in this file.
 
+## [1.2.10] - 2026-12-31
+
+Improved post-ED preview title-card splitting for dialogue-overlaid endings and single-file incremental rebuilds.
+
+### Fixed
+
+- **Dialogue-Overlaid ED Tail-Preview Split & Single-File Corroboration (`ChromaprintSeasonAnalyzer` v1.7.1)**:
+  - Lowered `TailPreviewMinCombinedCreditsSeconds` from `92.5s` to `82.0s` (while keeping the `>= 75.0s` pre-split Credits guardrail, `>= 0.8s` silence valley, `>= 1.8s` post-silence active audio, and multi-episode duration consistency check) so episodes whose opening 3–10 seconds of ED music are masked by dialogue still cleanly split out recurring 3–20s post-ED next-episode preview cards instead of swallowing them to EOF (which caused `-5s` end offsets to land past the real ED end).
+  - Added lightweight bounded sibling tail-silence corroboration (probing up to 3 nearby EOF-pinned siblings' final 22s without mutating non-target files) when a single-file or incremental rebuild detects a swallowed tail preview while prior siblings still hold legacy unsplit EOF Credits.
+
 ## [1.2.9] - 2026-12-30
 
 Extended finale song multi-lag Chromaprint stitching (for Verse 2 / bridge insertions), fansub absolute episode filename parsing & self-healing metadata refresh, and broader community boundary cross-checking.
